@@ -1,0 +1,26 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net4.8</TargetFramework>
+    <AssemblyName>OpenWorldPracticeMod</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Libs Include="libs\*.dll" Exclude="libs\System.*.dll" />
+
+    <Reference Include="@(Libs)">
+      <HintPath>%(Libs.FullPath)</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <PropertyGroup>
+    <buildDir>C:\Program Files (x86)\Steam\steamapps\common\Puck\Plugins\OpenWorldPracticeMod\</buildDir>
+  </PropertyGroup>
+
+  <Target Name="PostBuild" AfterTargets="Build">
+    <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir)" />
+    <Copy SourceFiles="libs\Puck.dll;libs\Assembly-CSharp-firstpass.dll" DestinationFolder="$(buildDir)" />
+  </Target>
+
+</Project>

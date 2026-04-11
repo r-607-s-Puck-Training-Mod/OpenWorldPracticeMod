@@ -1,0 +1,20 @@
+## Build directories
+bin/
+obj/
+
+## User files
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln.docstates
+
+## OS files
+.DS_Store
+Thumbs.db
+
+## Plugins directory (don't commit build output to plugins)
+.git/
+
+## IDLs and generated files
+*.lock.json
