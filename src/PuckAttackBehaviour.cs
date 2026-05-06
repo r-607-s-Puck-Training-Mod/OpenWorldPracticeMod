@@ -1,0 +1,366 @@
+using System.Collections;
+using System.Collections.Generic;
+using MyPuckMod.Net;
+using Unity.Collections;
+using UnityEngine;
+using UnityEngine.InputSystem;
+
+namespace MyPuckMod
+{
+    /// <summary>
+    /// Main mod controller — split across several partial files for clarity:
+    ///   PuckAttackBehaviour.cs           — fields, lifecycle, init helpers
+    ///   PuckAttackBehaviour.Bundle.cs    — asset bundle loading
+    ///   PuckAttackBehaviour.Commands.cs  — chat command handler
+    ///   PuckAttackBehaviour.Spawning.cs  — puck/target/preset spawning helpers
+    ///   PuckAttackBehaviour.OpenWorld.cs — server/client open-world spawn + return
+    /// </summary>
+    public partial class PuckAttackBehaviour : MonoBehaviour
+    {
+        // ── Asset bundle prefabs ───────────────────────────────────────
+        AssetBundle bundle;
+        GameObject zigzagPrefab;
+        GameObject gridReferencePrefab;
+        GameObject preset1Prefab;
+        GameObject preset1CPrefab;
+        GameObject targetPrefab;
+        GameObject cgatePrefab;
+        GameObject ncgatePrefab;
+        GameObject platformPrefab;
+        GameObject platformNCPrefab;
+        GameObject platformsPrefab;
+        GameObject platformTPrefab;
+
+        // ── Open world tracking ────────────────────────────────────────
+        private GameObject sunLightObject;
+        // Spawned game objects we own and clean up.  We split these so that
+        // /co (clear) doesn't accidentally tear down the open world for
+        // remote players still standing in it.
+        public static List<GameObject> spawnedObjects = new List<GameObject>();
+        public static List<GameObject> openWorldServerObjects = new List<GameObject>();
+        public static List<GameObject> openWorldClientObjects = new List<GameObject>();
+
+        // True once /openworld has been processed in this session.  We keep
+        // the world persistent so multiple players can use it concurrently.
+        private static bool _openWorldSpawnedServer;
+        private static bool _openWorldSpawnedClient;
+
+        // ── Player + puck refs ─────────────────────────────────────────
+        float warmupTimer = 0f;
+        private Rigidbody puckBody;
+        private Rigidbody playerBody;
+        private bool scrollChatNextFrame = false;
+        private bool initialized;
+        private bool clampEnabled = true;
+
+        // Spawn point handling moved to PerPlayerPuckManager (per-client, server-authoritative).
+
+        // Captured the very first spawn — used by /return.
+        Vector3 originalSpawnPosition;
+        Quaternion originalSpawnRotation;
+        bool hasCapturedOriginalSpawn = false;
+
+        // Chat / warmup helper state
+        private GameObject currentTarget;
+        bool sentWarmupMessage = false;
+        bool timerRunning = true;
+
+        // Event manager listeners
+        private System.Action<Dictionary<string, object>> onSceneLoadedAction;
+        private System.Action<Dictionary<string, object>> onChatCommandAction;
+
+        // ── Lifecycle ──────────────────────────────────────────────────
+
+        void Awake()
+        {
+            Debug.Log("PuckAttackBehaviour started");
+            LoadBundle();
+
+            // Apply Harmony patches that need to be live on both server and
+            // client whenever the open world is in use.  Doing this in Awake
+            // is fine because the patches default to vanilla precision and
+            // only switch when /openworld is invoked.
+            NetworkBoundsPatch.EnsurePatched();
+        }
+
+        void OnEnable()
+        {
+            onSceneLoadedAction = new System.Action<Dictionary<string, object>>(OnSceneLoaded);
+            EventManager.AddEventListener("Event_OnSceneLoaded", onSceneLoadedAction);
+
+            onChatCommandAction = new System.Action<Dictionary<string, object>>(OnChatCommand);
+            EventManager.AddEventListener("Event_Server_OnChatCommand", onChatCommandAction);
+        }
+
+        void OnDisable()
+        {
+            if (onSceneLoadedAction != null)
+            {
+                EventManager.RemoveEventListener("Event_OnSceneLoaded", onSceneLoadedAction);
+                onSceneLoadedAction = null;
+            }
+
+            if (onChatCommandAction != null)
+            {
+                EventManager.RemoveEventListener("Event_Server_OnChatCommand", onChatCommandAction);
+                onChatCommandAction = null;
+            }
+        }
+
+        void OnApplicationQuit()
+        {
+            if (playerBody != null && hasCapturedOriginalSpawn)
+            {
+                clampEnabled = true;
+                ReturnToSpawn();
+                Debug.Log("/return executed automatically on quit/disconnect");
+            }
+        }
+
+        // ── Scene management ───────────────────────────────────────────
+
+        private void OnSceneLoaded(Dictionary<string, object> message)
+        {
+            if (!message.ContainsKey("scene")) return;
+
+            UnityEngine.SceneManagement.Scene scene = (UnityEngine.SceneManagement.Scene)message["scene"];
+
+            // Locker room scene → reset clamp + restore scoreboard.
+            if (scene.buildIndex == 1)
+            {
+                RemoveSunlight();
+                clampEnabled = true;
+
+                Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
+                if (scoreboard != null)
+                {
+                    scoreboard.TurnOn();
+                    Debug.Log("Scoreboard turned back on");
+                }
+            }
+
+            // Every scene transition destroys the GameObjects we spawned, so
+            // the spawn-guard flags become stale.  Reset them so the next
+            // level_default load can repopulate the world from scratch.
+            ResetOpenWorldSpawnState();
+            Net.OpenWorldNetworkSync.ServerOpenWorldActive = false;
+            hasCapturedOriginalSpawn = false;
+
+            // Gameplay scene → auto-spawn the open world.  No more /openworld
+            // chat command; the level IS the open world.  AutoSpawnOpenWorld
+            // gates itself to NetworkRoles.IsServer, so pure clients here
+            // just wait for the server's CMM Enter and don't do anything.
+            if (scene.name == "level_default")
+            {
+                StartCoroutine(AutoSpawnOpenWorld());
+            }
+        }
+
+        private static void ResetOpenWorldSpawnState()
+        {
+            _openWorldSpawnedServer = false;
+            _openWorldSpawnedClient = false;
+            openWorldServerObjects.Clear();
+            openWorldClientObjects.Clear();
+            // Tracked rink renderers/colliders belong to the unloaded scene —
+            // forget them so the next level_default load walks fresh.
+            Net.ArenaHider.RestoreAll();
+            // Same idea for the smoothing override: the next scene's
+            // SynchronizedObjectManager instance starts from the player's
+            // saved setting, so we need to capture that fresh on re-entry.
+            Net.NetworkSmoothingTweak.Restore();
+        }
+
+        private void RemoveSunlight()
+        {
+            if (sunLightObject != null)
+            {
+                Destroy(sunLightObject);
+                sunLightObject = null;
+                Debug.Log("Sunlight removed for Changing Room scene");
+            }
+        }
+
+        private void OnSceneUnloaded(UnityEngine.SceneManagement.Scene scene)
+        {
+            if (playerBody != null && hasCapturedOriginalSpawn)
+            {
+                clampEnabled = true;
+                ReturnToSpawn();
+                Debug.Log("/return executed automatically on scene unload: " + scene.name);
+            }
+        }
+
+        // ── Player / puck initialisation ───────────────────────────────
+
+        void InitializeIfNeeded()
+        {
+            if (puckBody == null || playerBody == null)
+                initialized = false;
+
+            if (initialized)
+                return;
+
+            Rigidbody[] bodies = Object.FindObjectsByType<Rigidbody>(FindObjectsSortMode.None);
+
+            foreach (Rigidbody rb in bodies)
+            {
+                string name = rb.gameObject.name.ToLower();
+
+                if (name.Contains("puck"))
+                    puckBody = rb;
+
+                if (name.Contains("player") && !name.Contains("goalie"))
+                    playerBody = rb;
+            }
+
+            if (puckBody != null && playerBody != null)
+                initialized = true;
+
+            if (puckBody != null)
+            {
+                Collider puckCollider = puckBody.GetComponent<Collider>();
+                if (puckCollider != null && puckCollider.material == null)
+                {
+                    PhysicsMaterial puckMat = new PhysicsMaterial();
+                    puckMat.bounciness = 1f;
+                    puckMat.bounceCombine = PhysicsMaterialCombine.Maximum;
+                    puckMat.dynamicFriction = 0f;
+                    puckMat.staticFriction = 0f;
+                    puckMat.frictionCombine = PhysicsMaterialCombine.Minimum;
+                    puckCollider.material = puckMat;
+                }
+            }
+        }
+
+        bool IsWarmupByPuckCount()
+        {
+            Rigidbody[] bodies = Object.FindObjectsByType<Rigidbody>(FindObjectsSortMode.None);
+            int puckCount = 0;
+            foreach (Rigidbody rb in bodies)
+                if (rb.gameObject.name.ToLower().Contains("puck"))
+                    puckCount++;
+            return puckCount > 1;
+        }
+
+        bool IsAtLeastOnePuck()
+        {
+            Rigidbody[] bodies = Object.FindObjectsByType<Rigidbody>(FindObjectsSortMode.None);
+            int puckCount = 0;
+            foreach (Rigidbody rb in bodies)
+                if (rb.gameObject.name.ToLower().Contains("puck"))
+                    puckCount++;
+            return puckCount >= 1;
+        }
+
+        Vector3 ClampToRink(Vector3 pos)
+        {
+            if (!clampEnabled)
+                return pos;
+
+            float minX = -25f;
+            float maxX = 25f;
+            float minZ = -50f;
+            float maxZ = 50f;
+
+            pos.x = Mathf.Clamp(pos.x, minX, maxX);
+            pos.z = Mathf.Clamp(pos.z, minZ, maxZ);
+
+            return pos;
+        }
+
+        // ── Update loop (input + cross-network sync poll) ──────────────
+
+        void Update()
+        {
+            // CMM may not be available until NetworkManager is up — keep
+            // re-trying registration each frame until it succeeds.
+            OpenWorldNetworkSync.EnsureRegistered();
+
+            // Apply pending client-side open-world events triggered by
+            // server CMM messages.
+            if (OpenWorldNetworkSync.PendingClientEnter)
+            {
+                OpenWorldNetworkSync.PendingClientEnter = false;
+                ApplyOpenWorldClientSide();
+            }
+            if (OpenWorldNetworkSync.PendingClientLeave)
+            {
+                OpenWorldNetworkSync.PendingClientLeave = false;
+                ApplyReturnClientSide();
+            }
+
+            if (Keyboard.current == null)
+                return;
+
+            if (!hasCapturedOriginalSpawn)
+            {
+                InitializeIfNeeded();
+                if (initialized && playerBody != null)
+                {
+                    originalSpawnPosition = playerBody.position;
+                    originalSpawnRotation = playerBody.rotation;
+                    hasCapturedOriginalSpawn = true;
+                    Debug.Log("Original spawn captured");
+                }
+            }
+
+            if (IsWarmupByPuckCount() && timerRunning)
+            {
+                warmupTimer += Time.deltaTime;
+
+                if (!sentWarmupMessage && warmupTimer >= 5f)
+                {
+                    SendChatMessage("🔴FROM r_607`s Puck Training Mod🔴");
+                    SendChatMessage("Type /modhelp for commands and hotkeys");
+                    SendChatMessage("WARNING /rg and /randomgates dont work as expected");
+
+                    Invoke(nameof(ScrollChatToBottom), 0.01f);
+                    sentWarmupMessage = true;
+                    Debug.Log("Warmup help message sent after 5 seconds");
+                }
+            }
+            else if (!timerRunning)
+            {
+                // Paused — do nothing.
+            }
+            else
+            {
+                warmupTimer = 0f;
+                sentWarmupMessage = false;
+            }
+
+            // Client-side key binds are handled by UI.OWPUI (via the
+            // keybind manager), which sends chat commands that the server
+            // routes to PerPlayerPuckManager.  No local puck writes here.
+        }
+
+        // ── Chat helpers ───────────────────────────────────────────────
+
+        private void SendChatMessage(string text)
+        {
+            var chat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
+            if (chat == null) return;
+            chat.AddChatMessage(new ChatMessage
+            {
+                Content = new FixedString512Bytes(text),
+                IsSystem = true
+            }, SettingsManager.Units, false);
+        }
+
+        private void ScrollChatToBottom()
+        {
+            var uiChat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
+            if (uiChat == null) return;
+            var method = typeof(UIChat).GetMethod("ScrollToBottom",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            method?.Invoke(uiChat, null);
+        }
+
+        IEnumerator SpawnPuckDelayed()
+        {
+            yield return new WaitForSeconds(0.2f);
+            SpawnPuckInFront();
+        }
+    }
+}

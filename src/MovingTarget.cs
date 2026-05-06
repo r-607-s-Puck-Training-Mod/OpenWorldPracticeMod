@@ -1,0 +1,91 @@
+using UnityEngine;
+
+namespace MyPuckMod
+{
+    public class MovingTarget : MonoBehaviour
+    {
+        public Rigidbody playerBody;
+        public PuckAttackBehaviour mod;
+        private bool clampEnabled = true;
+
+        void OnCollisionEnter(Collision collision)
+        {
+            if (collision.rigidbody != null && collision.rigidbody == playerBody)
+                return;
+
+            if (collision.gameObject.name.ToLower().Contains("puck"))
+            {
+                mod.SpawnPuckInFront();
+                Respawn();
+            }
+        }
+
+        Vector3 ClampToRink(Vector3 pos)
+        {
+            if (!clampEnabled)
+                return pos;
+
+            // Region in which clamping is enforced (only when player is inside the rink area)
+            float regionMinX = -25f;
+            float regionMaxX = 25f;
+            float regionMinZ = -50f;
+            float regionMaxZ = 50f;
+
+            if (playerBody != null)
+            {
+                Vector3 playerPos = playerBody.position;
+                if (playerPos.x < regionMinX || playerPos.x > regionMaxX ||
+                    playerPos.z < regionMinZ || playerPos.z > regionMaxZ)
+                {
+                    return pos;
+                }
+            }
+
+            float minX = -22f;
+            float maxX = 22f;
+            float minZ = -43f;
+            float maxZ = 43f;
+
+            pos.x = Mathf.Clamp(pos.x, minX, maxX);
+            pos.z = Mathf.Clamp(pos.z, minZ, maxZ);
+
+            return pos;
+        }
+
+        void Respawn()
+        {
+            if (playerBody == null) return;
+
+            Vector3 forward = playerBody.transform.forward;
+            forward.y = 0f;
+            forward.Normalize();
+
+            float randomAngle = Random.Range(-60f, 60f);
+            float randomDistance = Random.Range(8f, 18f);
+
+            Quaternion rot = Quaternion.Euler(0f, randomAngle, 0f);
+            Vector3 direction = rot * forward;
+
+            Vector3 spawnPos = playerBody.position + direction * randomDistance;
+
+            if (Physics.Raycast(spawnPos + Vector3.up * 5f, Vector3.down, out RaycastHit hit, 20f))
+                spawnPos.y = hit.point.y + 0.05f;
+            else
+                spawnPos.y = 0.05f;
+
+            spawnPos = ClampToRink(spawnPos);
+
+            transform.position = spawnPos;
+        }
+
+        void Update()
+        {
+            if (playerBody == null) return;
+
+            float distance = Vector3.Distance(transform.position, playerBody.position);
+
+            if (distance > 25f)
+                Respawn();
+        }
+    }
+}

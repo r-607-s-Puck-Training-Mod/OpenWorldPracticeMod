@@ -1,0 +1,239 @@
+using System;
+using Unity.Collections;
+using Unity.Netcode;
+using UnityEngine;
+
+namespace MyPuckMod.Net
+{
+    /// <summary>
+    /// Cross-network communication for the open world.  /openworld is typed
+    /// in chat by a client; chat commands fire only on the server.  We need
+    /// every client to also know about it so each one can spawn the visual
+    /// half of the world locally.  We use Netcode's CustomMessagingManager
+    /// to send a tiny named message from server → all clients (and vice
+    /// versa for handshake).
+    /// </summary>
+    public static class OpenWorldNetworkSync
+    {
+        // Server → clients: "spawn the visual half of the open world".
+        private const string CMM_OPEN_WORLD_ENTER  = "OWPMOD/Enter";
+        // Server → clients: "tear down the open world visuals".
+        private const string CMM_OPEN_WORLD_LEAVE  = "OWPMOD/Leave";
+
+        // Cached so we can re-register if the NetworkManager singleton swaps
+        // (host migration, server restart, etc).
+        private static CustomMessagingManager _cmm;
+        private static bool _registered;
+        private static NetworkManager _nmForCallback;
+        private static bool _connectCallbackHooked;
+
+        // Server tracks whether the open world is live, so late-joining
+        // clients can be brought up to speed when they connect.
+        public static bool ServerOpenWorldActive;
+
+        // Set by the receiver so the PuckAttackBehaviour can apply visuals
+        // on its next Update tick (we cannot directly call into the behaviour
+        // from a Netcode callback because we may not be on the main thread).
+        public static bool PendingClientEnter;
+        public static bool PendingClientLeave;
+
+        // ────────────────────────────────────────────────────────────────
+        // Lifecycle
+        // ────────────────────────────────────────────────────────────────
+
+        /// <summary>Re-registers handlers if NetworkManager has come up since last call.</summary>
+        public static void EnsureRegistered()
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null)
+            {
+                _cmm = null;
+                _registered = false;
+                return;
+            }
+
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+
+            if (_cmm != cmm)
+            {
+                Unregister();
+                _cmm = cmm;
+            }
+
+            if (!_registered)
+            {
+                try
+                {
+                    _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_ENTER, OnEnterMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE, OnLeaveMessage);
+                    _registered = true;
+                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave).");
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[OWP] Failed to register CMM handlers: " + ex.Message);
+                }
+            }
+
+            // Server-only: hook OnClientConnectedCallback so late joiners can
+            // be told to spawn the open world visuals.  (Without this, a
+            // player who joins AFTER /openworld was invoked will see the
+            // server colliders but no renderers.)
+            if (nm.IsServer && (_nmForCallback != nm || !_connectCallbackHooked))
+            {
+                UnhookConnectCallback();
+                try
+                {
+                    nm.OnClientConnectedCallback += OnClientConnected_Server;
+                    _nmForCallback = nm;
+                    _connectCallbackHooked = true;
+                    Debug.Log("[OWP] OnClientConnectedCallback hooked (server).");
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[OWP] Failed to hook OnClientConnectedCallback: " + ex.Message);
+                }
+            }
+        }
+
+        public static void Shutdown()
+        {
+            Unregister();
+            UnhookConnectCallback();
+            _cmm = null;
+            PendingClientEnter = false;
+            PendingClientLeave = false;
+            ServerOpenWorldActive = false;
+        }
+
+        private static void Unregister()
+        {
+            if (!_registered || _cmm == null) return;
+            try
+            {
+                _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_ENTER);
+                _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE);
+            }
+            catch { }
+            _registered = false;
+        }
+
+        private static void UnhookConnectCallback()
+        {
+            if (!_connectCallbackHooked || _nmForCallback == null) return;
+            try { _nmForCallback.OnClientConnectedCallback -= OnClientConnected_Server; } catch { }
+            _connectCallbackHooked = false;
+            _nmForCallback = null;
+        }
+
+        private static void OnClientConnected_Server(ulong clientId)
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer) return;
+            if (!ServerOpenWorldActive) return;
+            // Host's own clientId doesn't need a CMM message — it already
+            // spawned visuals locally when /openworld ran.
+            if (nm.IsHost && clientId == nm.LocalClientId) return;
+
+            SendEnterToClient(clientId);
+        }
+
+        // ────────────────────────────────────────────────────────────────
+        // Server → all clients broadcasts
+        // ────────────────────────────────────────────────────────────────
+
+        /// <summary>Server: broadcast "enter open world" to every connected client.</summary>
+        public static void BroadcastEnter()
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            // Avoid the "clientIds is empty" error from SendNamedMessageToAll
+            // when only the host is connected.
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0)
+            {
+                Debug.Log("[OWP] BroadcastEnter: no remote clients, nothing to send.");
+                return;
+            }
+
+            try
+            {
+                var writer = new FastBufferWriter(1, Allocator.Temp);
+                cmm.SendNamedMessageToAll(CMM_OPEN_WORLD_ENTER, writer);
+                Debug.Log("[OWP] Sent OpenWorld ENTER to " + remoteClients + " clients.");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastEnter failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>Server: send "enter open world" to a single client (late joiner).</summary>
+        public static void SendEnterToClient(ulong clientId)
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(1, Allocator.Temp);
+                cmm.SendNamedMessage(CMM_OPEN_WORLD_ENTER, clientId, writer);
+                Debug.Log("[OWP] Sent OpenWorld ENTER to late-joining client " + clientId + ".");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendEnterToClient failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>Server: broadcast "leave open world" to every connected client.</summary>
+        public static void BroadcastLeave()
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(1, Allocator.Temp);
+                cmm.SendNamedMessageToAll(CMM_OPEN_WORLD_LEAVE, writer);
+                Debug.Log("[OWP] Sent OpenWorld LEAVE to " + remoteClients + " clients.");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastLeave failed: " + ex.Message);
+            }
+        }
+
+        // ────────────────────────────────────────────────────────────────
+        // Receiver-side callbacks
+        // ────────────────────────────────────────────────────────────────
+
+        private static void OnEnterMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Clients only — the server already spawned its half before broadcasting.
+            if (NetworkRoles.IsServer && !NetworkRoles.IsHost) return;
+            PendingClientEnter = true;
+            Debug.Log("[OWP] CMM: open-world ENTER received.");
+        }
+
+        private static void OnLeaveMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer && !NetworkRoles.IsHost) return;
+            PendingClientLeave = true;
+            Debug.Log("[OWP] CMM: open-world LEAVE received.");
+        }
+
+        private static bool TryGetServerCmm(out CustomMessagingManager cmm, out NetworkManager nm)
+        {
+            cmm = null;
+            nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer)
+                return false;
+
+            cmm = nm.CustomMessagingManager;
+            return cmm != null;
+        }
+    }
+}

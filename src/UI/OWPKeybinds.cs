@@ -1,0 +1,334 @@
+// OWPKeybinds.cs — keybind manager for the Open World Practice Mod.
+// Ported from MaxPractice (chord capture + JSON config + display).
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using UnityEngine;
+
+namespace MyPuckMod.UI
+{
+    [Serializable]
+    public class OWPKeybindConfig
+    {
+        // "command:keyspec" entries, e.g. "/owp_spawn:Mouse2", "/owp_fpfwd:G".
+        public List<string> commandBinds = new List<string>();
+    }
+
+    public static class OWPKeybindManager
+    {
+        public static OWPKeybindConfig Config { get; private set; } = new OWPKeybindConfig();
+
+        private static string GameDir        => Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+        private static string ConfigDir      => Path.Combine(GameDir, "config");
+        private static string ModHubDir      => Path.Combine(ConfigDir, "ModHub");
+        private static string OWPConfigDir   => Path.Combine(ModHubDir, "OpenWorldPractice");
+        private static string BindsPath      => Path.Combine(OWPConfigDir, "OpenWorldPractice.Keybinds.json");
+
+        private static readonly Dictionary<KeyChord, string> _chordToCommand = new Dictionary<KeyChord, string>();
+
+        public struct KeyChord : IEquatable<KeyChord>
+        {
+            public KeyCode[] Keys;
+            public bool Ctrl, Shift, Alt;
+
+            public override int GetHashCode()
+            {
+                int h = (Ctrl ? 1 : 0) ^ (Shift ? 2 : 0) ^ (Alt ? 4 : 0);
+                if (Keys != null)
+                    for (int i = 0; i < Keys.Length; i++) h = (h * 397) ^ (int)Keys[i];
+                return h;
+            }
+
+            public bool Equals(KeyChord other)
+            {
+                if (Ctrl != other.Ctrl || Shift != other.Shift || Alt != other.Alt) return false;
+                if (Keys == null && other.Keys == null) return true;
+                if (Keys == null || other.Keys == null) return false;
+                if (Keys.Length != other.Keys.Length) return false;
+                for (int i = 0; i < Keys.Length; i++) if (Keys[i] != other.Keys[i]) return false;
+                return true;
+            }
+
+            public override bool Equals(object obj) => obj is KeyChord kc && Equals(kc);
+        }
+
+        public static void Initialize()
+        {
+            EnsureConfigs();
+            LoadConfig();
+            RebuildLookups();
+        }
+
+        public static List<string> DefaultBinds()
+        {
+            // Match the original mod's hotkeys as close as possible.
+            return new List<string>
+            {
+                "/owp_spawn:Mouse2",       // MMB → spawn puck in front
+                "/owp_fpfwd:G",            // ground pass forward
+                "/owp_fpback:F",           // ground pass back
+                "/owp_apfwd:C",            // high pass forward
+                "/owp_apback:X",           // high pass back
+                "/owp_lift:Z",             // lift puck
+                "/owp_rhit:R",             // random hit
+                "/owp_setspawn:Ctrl+Tab",
+                "/owp_tpspawn:Ctrl+CapsLock",
+            };
+        }
+
+        private static void EnsureConfigs()
+        {
+            try
+            {
+                Directory.CreateDirectory(ConfigDir);
+                Directory.CreateDirectory(ModHubDir);
+                Directory.CreateDirectory(OWPConfigDir);
+
+                if (!File.Exists(BindsPath))
+                {
+                    var c = new OWPKeybindConfig { commandBinds = DefaultBinds() };
+                    AtomicWrite(BindsPath, JsonUtility.ToJson(c, true));
+                    Debug.Log("[OWP] Created default keybind config: " + BindsPath);
+                }
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        public static void LoadConfig()
+        {
+            try
+            {
+                if (File.Exists(BindsPath))
+                    Config = JsonUtility.FromJson<OWPKeybindConfig>(File.ReadAllText(BindsPath)) ?? new OWPKeybindConfig();
+                if (Config == null) Config = new OWPKeybindConfig();
+                if (Config.commandBinds == null) Config.commandBinds = new List<string>();
+            }
+            catch (Exception e)
+            {
+                Debug.LogError("[OWP] Failed to load keybind config: " + e);
+                Config = new OWPKeybindConfig();
+            }
+        }
+
+        public static void SaveConfig()
+        {
+            try
+            {
+                Directory.CreateDirectory(OWPConfigDir);
+                AtomicWrite(BindsPath, JsonUtility.ToJson(Config, true));
+                RebuildLookups();
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        private static void AtomicWrite(string path, string content)
+        {
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, content);
+            if (File.Exists(path)) File.Replace(tmp, path, null);
+            else File.Move(tmp, path);
+        }
+
+        public static void RebuildLookups()
+        {
+            _chordToCommand.Clear();
+            foreach (var entry in Config.commandBinds)
+            {
+                if (!ParseCommandEntry(entry, out string cmd, out string keySpec)) continue;
+                if (TryParseChord(keySpec, out KeyChord kc))
+                    _chordToCommand[kc] = cmd;
+            }
+        }
+
+        public static Dictionary<KeyChord, string> GetBindings() => _chordToCommand;
+
+        public static bool ParseCommandEntry(string raw, out string command, out string keySpec)
+        {
+            command = null; keySpec = null;
+            if (string.IsNullOrEmpty(raw)) return false;
+            int colonIdx = raw.LastIndexOf(':');
+            if (colonIdx < 1) return false;
+            command = raw.Substring(0, colonIdx).Trim();
+            keySpec = raw.Substring(colonIdx + 1).Trim();
+            return !string.IsNullOrEmpty(command) && !string.IsNullOrEmpty(keySpec);
+        }
+
+        public static bool TryParseChord(string spec, out KeyChord kc)
+        {
+            kc = default;
+            if (string.IsNullOrEmpty(spec)) return false;
+
+            spec = spec.Trim();
+            bool ctrl = false, shift = false, alt = false;
+            var keys = new List<KeyCode>();
+
+            var tokens = spec.Split(new[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string token = tokens[i].Trim();
+                string up = token.ToUpperInvariant();
+
+                if (up == "CTRL" || up == "CONTROL" || up == "CTL") { ctrl = true; continue; }
+                if (up == "SHIFT") { shift = true; continue; }
+                if (up == "ALT" || up == "OPTION" || up == "OPT") { alt = true; continue; }
+
+                if (TryParseKeyCode(token, out var parsed))
+                    keys.Add(parsed);
+            }
+
+            if (keys.Count == 0 && (ctrl || shift || alt))
+            {
+                kc = new KeyChord { Keys = Array.Empty<KeyCode>(), Ctrl = ctrl, Shift = shift, Alt = alt };
+                return true;
+            }
+
+            if (keys.Count == 0) return false;
+
+            keys.Sort((a, b) => a.CompareTo(b));
+            kc = new KeyChord { Keys = keys.ToArray(), Ctrl = ctrl, Shift = shift, Alt = alt };
+            return true;
+        }
+
+        public static bool IsModifierKey(KeyCode k)
+        {
+            return k == KeyCode.LeftShift || k == KeyCode.RightShift ||
+                   k == KeyCode.LeftControl || k == KeyCode.RightControl ||
+                   k == KeyCode.LeftAlt || k == KeyCode.RightAlt;
+        }
+
+        public static bool IsAllowedKey(KeyCode k)
+        {
+            if (k >= KeyCode.A && k <= KeyCode.Z) return true;
+            if (k >= KeyCode.Alpha0 && k <= KeyCode.Alpha9) return true;
+            if (k >= KeyCode.F1 && k <= KeyCode.F12) return true;
+
+            switch (k)
+            {
+                case KeyCode.Space:
+                case KeyCode.Tab:
+                case KeyCode.Escape:
+                case KeyCode.CapsLock:
+                case KeyCode.LeftShift:
+                case KeyCode.RightShift:
+                case KeyCode.LeftControl:
+                case KeyCode.RightControl:
+                case KeyCode.LeftAlt:
+                case KeyCode.RightAlt:
+                case KeyCode.UpArrow:
+                case KeyCode.DownArrow:
+                case KeyCode.LeftArrow:
+                case KeyCode.RightArrow:
+                case KeyCode.BackQuote:
+                case KeyCode.Minus:
+                case KeyCode.Equals:
+                case KeyCode.LeftBracket:
+                case KeyCode.RightBracket:
+                case KeyCode.Semicolon:
+                case KeyCode.Quote:
+                case KeyCode.Comma:
+                case KeyCode.Period:
+                case KeyCode.Slash:
+                case KeyCode.Backslash:
+                case KeyCode.Mouse0:
+                case KeyCode.Mouse1:
+                case KeyCode.Mouse2:
+                case KeyCode.Mouse3:
+                case KeyCode.Mouse4:
+                case KeyCode.Keypad0:
+                case KeyCode.Keypad1:
+                case KeyCode.Keypad2:
+                case KeyCode.Keypad3:
+                case KeyCode.Keypad4:
+                case KeyCode.Keypad5:
+                case KeyCode.Keypad6:
+                case KeyCode.Keypad7:
+                case KeyCode.Keypad8:
+                case KeyCode.Keypad9:
+                    return true;
+            }
+            return false;
+        }
+
+        public static string GetFriendlyKeyName(KeyCode k)
+        {
+            // Alpha0..Alpha9 → "0".."9" (the row digits).  Without this the
+            // chip shows "Alpha1" instead of just "1".
+            if (k >= KeyCode.Alpha0 && k <= KeyCode.Alpha9)
+                return ((int)(k - KeyCode.Alpha0)).ToString();
+            // Keypad0..Keypad9 → "Num0".."Num9" so they don't collide with
+            // the row digits visually.
+            if (k >= KeyCode.Keypad0 && k <= KeyCode.Keypad9)
+                return "Num" + ((int)(k - KeyCode.Keypad0));
+
+            switch (k)
+            {
+                case KeyCode.Mouse0: return "LMB";
+                case KeyCode.Mouse1: return "RMB";
+                case KeyCode.Mouse2: return "MMB";
+                case KeyCode.Mouse3: return "MB4";
+                case KeyCode.Mouse4: return "MB5";
+                default: return k.ToString();
+            }
+        }
+
+        private static bool TryParseKeyCode(string s, out KeyCode key)
+        {
+            key = KeyCode.None;
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            s = s.Trim();
+
+            if (s.Length == 1)
+            {
+                char c = s[0];
+                char up = char.ToUpperInvariant(c);
+                if (up >= 'A' && up <= 'Z') { key = (KeyCode)Enum.Parse(typeof(KeyCode), up.ToString()); return true; }
+                if (c >= '0' && c <= '9')   { key = (KeyCode)Enum.Parse(typeof(KeyCode), "Alpha" + c); return true; }
+                switch (c)
+                {
+                    case '`': key = KeyCode.BackQuote;     return true;
+                    case '-': key = KeyCode.Minus;         return true;
+                    case '=': key = KeyCode.Equals;        return true;
+                    case '[': key = KeyCode.LeftBracket;   return true;
+                    case ']': key = KeyCode.RightBracket;  return true;
+                    case ';': key = KeyCode.Semicolon;     return true;
+                    case '\'':key = KeyCode.Quote;         return true;
+                    case ',': key = KeyCode.Comma;         return true;
+                    case '.': key = KeyCode.Period;        return true;
+                    case '/': key = KeyCode.Slash;         return true;
+                    case '\\':key = KeyCode.Backslash;     return true;
+                    case ' ': key = KeyCode.Space;         return true;
+                }
+            }
+
+            if (string.Equals(s, "LMB", StringComparison.OrdinalIgnoreCase)) { key = KeyCode.Mouse0; return true; }
+            if (string.Equals(s, "RMB", StringComparison.OrdinalIgnoreCase)) { key = KeyCode.Mouse1; return true; }
+            if (string.Equals(s, "MMB", StringComparison.OrdinalIgnoreCase)) { key = KeyCode.Mouse2; return true; }
+            if (string.Equals(s, "MB4", StringComparison.OrdinalIgnoreCase)) { key = KeyCode.Mouse3; return true; }
+            if (string.Equals(s, "MB5", StringComparison.OrdinalIgnoreCase)) { key = KeyCode.Mouse4; return true; }
+
+            // "Num0".."Num9" → KeyCode.Keypad0..9 (matches GetFriendlyKeyName).
+            if (s.Length == 4 && s.StartsWith("Num", StringComparison.OrdinalIgnoreCase)
+                && char.IsDigit(s[3]))
+            {
+                key = (KeyCode)((int)KeyCode.Keypad0 + (s[3] - '0'));
+                return true;
+            }
+
+            if (Enum.TryParse<KeyCode>(s, true, out key)) return IsAllowedKey(key);
+            return false;
+        }
+
+        public static string ChordToString(KeyChord kc)
+        {
+            string result = "";
+            if (kc.Ctrl)  result += "Ctrl+";
+            if (kc.Shift) result += "Shift+";
+            if (kc.Alt)   result += "Alt+";
+            if (kc.Keys != null && kc.Keys.Length > 0)
+                result += string.Join("+", kc.Keys.Select(GetFriendlyKeyName).ToArray());
+            return result;
+        }
+    }
+}

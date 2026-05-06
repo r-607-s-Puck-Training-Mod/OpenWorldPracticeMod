@@ -1,0 +1,105 @@
+using System.IO;
+using UnityEngine;
+
+namespace MyPuckMod
+{
+    /// <summary>
+    /// Asset bundle loading. Tries Windows / Linux / root paths in order.
+    /// </summary>
+    public partial class PuckAttackBehaviour
+    {
+        void LoadBundle()
+        {
+            string modPath = Path.GetDirectoryName(
+                System.Reflection.Assembly.GetExecutingAssembly().Location
+            );
+
+            string windowsPath = Path.Combine(modPath, "Windows", "puckobjects");
+            string linuxPath = Path.Combine(modPath, "Linux", "puckobjects");
+            string rootPath = Path.Combine(modPath, "puckobjects");
+
+            Debug.Log("modPath: " + modPath);
+            Debug.Log("Windows path: " + windowsPath + " | Exists: " + File.Exists(windowsPath));
+            Debug.Log("Linux path: " + linuxPath + " | Exists: " + File.Exists(linuxPath));
+            Debug.Log("Root path: " + rootPath + " | Exists: " + File.Exists(rootPath));
+
+            if (File.Exists(windowsPath))
+            {
+                bundle = AssetBundle.LoadFromFile(windowsPath);
+                Debug.Log("Loaded Windows bundle");
+            }
+            else if (File.Exists(linuxPath))
+            {
+                bundle = AssetBundle.LoadFromFile(linuxPath);
+                Debug.Log("Loaded Linux bundle");
+            }
+            else if (File.Exists(rootPath))
+            {
+                bundle = AssetBundle.LoadFromFile(rootPath);
+                Debug.Log("Loaded ROOT bundle");
+            }
+            else
+            {
+                Debug.LogError("NO BUNDLE FOUND ANYWHERE");
+                return;
+            }
+
+            if (bundle == null)
+            {
+                Debug.LogError("Bundle failed to load!");
+                return;
+            }
+
+            Debug.Log("Bundle loaded successfully!");
+            LoadAssetsFromBundle();
+        }
+
+        void LoadAssetsFromBundle()
+        {
+            if (bundle == null)
+            {
+                Debug.LogError("Bundle is null in LoadAssetsFromBundle!");
+                return;
+            }
+
+            foreach (string asset in bundle.GetAllAssetNames())
+            {
+                Debug.Log("FOUND ASSET: " + asset);
+
+                string lower = asset.ToLower();
+                string assetName = Path.GetFileNameWithoutExtension(asset).ToLower();
+
+                if (lower.Contains("zigzag"))
+                    zigzagPrefab = bundle.LoadAsset<GameObject>(asset);
+
+                if (lower.Contains("gridrefrence"))
+                    gridReferencePrefab = bundle.LoadAsset<GameObject>(asset);
+
+                if (assetName.Contains("target"))
+                    targetPrefab = bundle.LoadAsset<GameObject>(asset);
+
+                if (assetName.Contains("cgate"))
+                    cgatePrefab = bundle.LoadAsset<GameObject>(asset);
+
+                if (assetName.Contains("ncgate"))
+                    ncgatePrefab = bundle.LoadAsset<GameObject>(asset);
+
+                if (assetName.Contains("ncpreset1"))
+                    preset1Prefab = bundle.LoadAsset<GameObject>(asset);
+                else if (assetName.Contains("cpreset1"))
+                    preset1CPrefab = bundle.LoadAsset<GameObject>(asset);
+
+                // Order matters: "platformnc" / "platforms" / "platformt" must
+                // each match before the bare "platform" fallback.
+                if (assetName.Contains("platformnc"))
+                    platformNCPrefab = bundle.LoadAsset<GameObject>(asset);
+                else if (assetName.Contains("platforms"))
+                    platformsPrefab = bundle.LoadAsset<GameObject>(asset);
+                else if (assetName.Contains("platformt"))
+                    platformTPrefab = bundle.LoadAsset<GameObject>(asset);
+                else if (assetName.Contains("platform"))
+                    platformPrefab = bundle.LoadAsset<GameObject>(asset);
+            }
+        }
+    }
+}
