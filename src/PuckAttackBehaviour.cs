@@ -107,6 +107,19 @@ namespace MyPuckMod
             }
         }
 
+        void Start()
+        {
+            // Re-enabling the mod mid-session lands here without an
+            // OnSceneLoaded trigger.  If we're already in level_default, kick
+            // off the auto-spawn ourselves so the open world reappears
+            // without the user having to scene-cycle.
+            var activeScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+            if (activeScene.IsValid() && activeScene.name == "level_default")
+            {
+                StartCoroutine(AutoSpawnOpenWorld());
+            }
+        }
+
         void OnApplicationQuit()
         {
             if (playerBody != null && hasCapturedOriginalSpawn)

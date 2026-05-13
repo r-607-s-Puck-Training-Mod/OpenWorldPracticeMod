@@ -396,9 +396,49 @@ namespace MyPuckMod
         }
 
         /// <summary>
-        /// Client-side handler for an explicit CMM "Leave" message.  Currently
-        /// unused (we keep the world persistent), but wired in case we ever
-        /// want to fully tear down the open world from the server.
+        /// Full teardown used on mod disable.  Server-side: broadcast Leave to
+        /// every connected client and destroy the spawned collider platforms.
+        /// Client-side (or host): destroy the local visuals, kill the sunlight,
+        /// and restore reverb / smoothing / arena renderers.
+        ///
+        /// MUST be called BEFORE <see cref="Net.NetworkBoundsPatch.Disable"/> —
+        /// otherwise platform GameObjects stay in the scene with the wide-range
+        /// network precision torn out from under them, leaving them mid-air on
+        /// the next sync tick.
+        /// </summary>
+        public void TeardownOpenWorldInstance()
+        {
+            if (NetworkRoles.IsServer)
+            {
+                try { OpenWorldNetworkSync.BroadcastLeave(); }
+                catch (System.Exception ex) { Debug.LogWarning("[OWP] Teardown: BroadcastLeave failed: " + ex.Message); }
+
+                foreach (GameObject obj in openWorldServerObjects)
+                {
+                    if (obj != null) Destroy(obj);
+                }
+                openWorldServerObjects.Clear();
+                _openWorldSpawnedServer = false;
+                OpenWorldNetworkSync.ServerOpenWorldActive = false;
+            }
+
+            // Host case: ShouldRenderVisuals is true and we already cleaned up
+            // server colliders above.  Pure clients: this branch runs alone.
+            // Pure dedicated servers: ShouldRenderVisuals is false so this is
+            // skipped (nothing visual to destroy).
+            if (NetworkRoles.ShouldRenderVisuals)
+            {
+                ApplyReturnClientSide();
+            }
+
+            // Per-player practice props live on top of the platforms — drop them
+            // too so we don't leave orphaned colliders around.
+            ClearObjects();
+        }
+
+        /// <summary>
+        /// Client-side handler for an explicit CMM "Leave" message.  Also
+        /// invoked from <see cref="TeardownOpenWorldInstance"/> on mod disable.
         /// </summary>
         public void ApplyReturnClientSide()
         {

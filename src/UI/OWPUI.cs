@@ -440,19 +440,14 @@ namespace MyPuckMod.UI
 
                 var footer = new UITK.VisualElement();
                 footer.style.flexDirection = UITK.FlexDirection.Row;
-                footer.style.justifyContent = UITK.Justify.SpaceBetween;
+                footer.style.justifyContent = UITK.Justify.FlexEnd;
                 footer.style.marginTop = 8;
-
-                var coffee = MakeFooterButton("COFFEE?", () => Application.OpenURL("https://buymeacoffee.com/amikiir"));
-                var rightButtons = new UITK.VisualElement();
-                rightButtons.style.flexDirection = UITK.FlexDirection.Row;
 
                 var reset = MakeFooterButton("RESET TO DEFAULT", () =>
                 {
                     ResetDefaults();
                     LoadRowsFromConfig();
                 });
-                reset.style.marginLeft = 8;
 
                 var close = MakeFooterButton("CLOSE", () =>
                 {
@@ -462,11 +457,8 @@ namespace MyPuckMod.UI
                 });
                 close.style.marginLeft = 8;
 
-                rightButtons.Add(reset);
-                rightButtons.Add(close);
-
-                footer.Add(coffee);
-                footer.Add(rightButtons);
+                footer.Add(reset);
+                footer.Add(close);
                 _panel.Add(footer);
 
                 ShowTab(UiTab.Commands);
@@ -694,16 +686,18 @@ namespace MyPuckMod.UI
             // us the click event + automatic focus handling without writing a
             // PointerUp callback manually.
             var pill = new UITK.Button();
-            pill.style.height = 28; pill.style.minWidth = 64; pill.style.maxWidth = 64;
+            pill.style.height = 32; pill.style.minWidth = 72; pill.style.maxWidth = 72;
             pill.style.paddingLeft = 0; pill.style.paddingRight = 0;
             pill.style.paddingTop = 0; pill.style.paddingBottom = 0;
             pill.style.marginLeft = 8;
-            pill.style.borderTopLeftRadius = 14; pill.style.borderTopRightRadius = 14;
-            pill.style.borderBottomLeftRadius = 14; pill.style.borderBottomRightRadius = 14;
+            pill.style.borderTopLeftRadius = 16; pill.style.borderTopRightRadius = 16;
+            pill.style.borderBottomLeftRadius = 16; pill.style.borderBottomRightRadius = 16;
             SetBorderWidth(pill, 1f);
             pill.style.unityFontStyleAndWeight = FontStyle.Bold;
             pill.style.fontSize = 12;
             pill.style.letterSpacing = 2;
+            pill.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            pill.style.whiteSpace = UITK.WhiteSpace.NoWrap;
             ForceUIFont(pill);
             row.Add(pill);
 
@@ -1325,7 +1319,9 @@ namespace MyPuckMod.UI
             dd.style.marginRight = GAP;
             dd.style.flexGrow = 0; dd.style.flexShrink = 1; dd.style.flexBasis = 0;
             dd.style.minWidth = 220;
-            dd.style.paddingLeft = 4; dd.style.paddingRight = 4;
+            // Pad right enough to leave room for the chevron we add below
+            // without it overlapping the centered label text.
+            dd.style.paddingLeft = 12; dd.style.paddingRight = 28;
             dd.style.backgroundColor = new UITK.StyleColor(TextFieldBg);
             dd.style.color = TextPrimary;
             dd.style.borderTopLeftRadius = BTN_RADIUS; dd.style.borderTopRightRadius = BTN_RADIUS;
@@ -1341,6 +1337,27 @@ namespace MyPuckMod.UI
                 lbl.style.unityFontStyleAndWeight = FontStyle.Bold;
                 lbl.style.letterSpacing = 1;
                 lbl.style.unityFont = GetUIFont();
+                lbl.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+                lbl.style.flexGrow = 1;
+            }
+
+            // Append a visible chevron so the dropdown reads as a dropdown.
+            // We position it absolutely on the right edge so it doesn't push
+            // the centered label off-center.  The DropdownField's built-in
+            // arrow element is hard to style reliably across Unity versions;
+            // overlaying our own keeps it consistent.
+            if (dd.Q<UITK.Label>("OWP_DropdownChevron") == null)
+            {
+                var chevron = new UITK.Label("▼") { name = "OWP_DropdownChevron" };
+                chevron.style.position = UITK.Position.Absolute;
+                chevron.style.right = 8;
+                chevron.style.top = 0; chevron.style.bottom = 0;
+                chevron.style.color = TextMuted;
+                chevron.style.fontSize = 10;
+                chevron.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+                chevron.pickingMode = UITK.PickingMode.Ignore;
+                ForceUIFont(chevron);
+                dd.Add(chevron);
             }
         }
 

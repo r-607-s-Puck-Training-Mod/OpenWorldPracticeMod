@@ -1,16 +1,32 @@
 using System;
 using HarmonyLib;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace MyPuckMod.Net
 {
     /// <summary>
-    /// Hide the in-game UIMinimap while the mod is enabled.  Naive Hide()
-    /// alone wasn't enough — UIManagerController.Event_Everyone_OnPlayerGameStateChanged
-    /// re-shows it whenever the local player's PlayerPhase transitions to
-    /// <c>Play</c> (after team/position select), so we also Harmony-prefix
-    /// <c>UIMinimap.Show</c> to short-circuit those re-shows.  On disable
-    /// the patch is reversed and the minimap is explicitly Show()'d once.
+    /// Hide the in-game UIMinimap while the mod is enabled.  We do this three
+    /// ways at once because the game has multiple paths that re-show it:
+    ///
+    ///   1. Harmony prefix on <c>UIMinimap.Show</c> — short-circuits future
+    ///      Show() calls (UIManagerController calls this when the local
+    ///      player's <c>PlayerPhase</c> transitions to <c>Play</c>, plus
+    ///      Event_OnShowMinimapChanged etc.).  We patch the DECLARED override
+    ///      on UIMinimap (not the inherited UIView.Show) so virtual dispatch
+    ///      hits our prefix.
+    ///
+    ///   2. <see cref="Apply"/> calls Hide() AND forces
+    ///      <c>View.style.display = None</c> directly.  Hide() alone wasn't
+    ///      enough if IsVisible got out of sync, and the direct display
+    ///      override survives any harmless re-Show that slipped through.
+    ///
+    ///   3. <see cref="Reapply"/> is called on every scene transition since
+    ///      each scene spawns a fresh UIMinimap.
+    ///
+    /// On disable the patch is reversed, the display override is cleared, and
+    /// the minimap is explicitly <see cref="UIMinimap.Show"/>'d to bring it
+    /// back to normal play state.
     /// </summary>
     public static class MinimapToggle
     {
@@ -33,11 +49,6 @@ namespace MyPuckMod.Net
             Apply();
         }
 
-        /// <summary>
-        /// Re-assert the current intent against the live minimap instance.
-        /// Each scene transition spawns a fresh UIMinimap, so callers (e.g.
-        /// OnSceneLoaded) need a way to hide that new instance.
-        /// </summary>
         public static void Reapply() => Apply();
 
         private static void Apply()
@@ -47,13 +58,19 @@ namespace MyPuckMod.Net
 
             if (_intentHidden)
             {
-                // Call the base UIView.Hide directly via reflection-free path:
-                // our prefix on UIMinimap.Show short-circuits *future* shows,
-                // but the current visibility state has to be flipped off too.
+                // Sync the IsVisible flag (so subsequent Toggle/Hide checks
+                // are correct) AND force display:None on the actual VisualElement
+                // — the patch on Show prevents future flips back to Flex.
                 minimap.Hide();
+                if (minimap.View != null)
+                    minimap.View.style.display = DisplayStyle.None;
             }
             else
             {
+                // Clear our direct display override first, then ask UIMinimap
+                // to Show via its normal path so SettingsManager checks run.
+                if (minimap.View != null)
+                    minimap.View.style.display = DisplayStyle.Flex;
                 minimap.Show();
             }
         }
@@ -67,12 +84,19 @@ namespace MyPuckMod.Net
             try
             {
                 _harmony = new Harmony(HARMONY_ID);
-                var target = AccessTools.Method(typeof(UIMinimap), "Show");
+
+                // DeclaredMethod returns the UIMinimap-specific override, not
+                // the inherited UIView.Show.  Virtual dispatch hits the override
+                // so patching the base wouldn't intercept anything.
+                var target = AccessTools.DeclaredMethod(typeof(UIMinimap), "Show", new Type[0])
+                             ?? AccessTools.Method(typeof(UIMinimap), "Show");
+
                 if (target == null)
                 {
                     Debug.LogWarning("[OWP] MinimapToggle: UIMinimap.Show not found — minimap may flicker back on phase changes.");
                     return;
                 }
+
                 var prefix = new HarmonyMethod(typeof(MinimapToggle), nameof(SkipShowPrefix));
                 _harmony.Patch(target, prefix: prefix);
                 Debug.Log("[OWP] MinimapToggle: UIMinimap.Show patched (suppressed while mod enabled).");
@@ -91,9 +115,6 @@ namespace MyPuckMod.Net
             _harmony = null;
         }
 
-        // Returning false from a Harmony prefix skips the original.  We also
-        // populate __result so callers that check the return get a clean
-        // "couldn't show" reply rather than uninitialized data.
         // ReSharper disable once UnusedMember.Global
         public static bool SkipShowPrefix(ref bool __result)
         {
