@@ -2,7 +2,7 @@ using UnityEngine;
 
 namespace MyPuckMod
 {
-    public class Class1 : IPuckMod
+    public class Class1 : IPuckPlugin
     {
         private static GameObject controllerObject;
 
