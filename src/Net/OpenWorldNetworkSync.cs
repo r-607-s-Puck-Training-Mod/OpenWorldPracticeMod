@@ -23,6 +23,10 @@ namespace MyPuckMod.Net
         // ChatManager so per-frame keybind spam doesn't blow the chat-ticket
         // rate limit ("Chat disabled for 3 seconds").
         private const string CMM_OPEN_WORLD_CMD    = "OWPMOD/Cmd";
+        // Server → clients: "this server has OWP installed".  Pure clients
+        // gate ModPresence on receipt — vanilla servers never send this, so
+        // the client stays inert.  Sent on OnClientConnectedCallback.
+        private const string CMM_HELLO             = "OWPMOD/Hello";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -30,6 +34,12 @@ namespace MyPuckMod.Net
         private static bool _registered;
         private static NetworkManager _nmForCallback;
         private static bool _connectCallbackHooked;
+        private static bool _disconnectCallbackHooked;
+
+        // Tracks the local NetworkManager state across Update ticks so we can
+        // notice transitions (connected → disconnected) and tear down ModPresence.
+        private static bool _wasClient;
+        private static bool _wasServer;
 
         // Server tracks whether the open world is live, so late-joining
         // clients can be brought up to speed when they connect.
@@ -53,6 +63,14 @@ namespace MyPuckMod.Net
             {
                 _cmm = null;
                 _registered = false;
+                // Lost the NetworkManager entirely (returned to main menu, etc).
+                // Tear down ModPresence so any client-side patches revert.
+                if (_wasClient || _wasServer)
+                {
+                    _wasClient = false;
+                    _wasServer = false;
+                    ModPresence.Deactivate();
+                }
                 return;
             }
 
@@ -72,8 +90,9 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_ENTER, OnEnterMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE, OnLeaveMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_CMD,   OnCommandMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_HELLO,            OnHelloMessage);
                     _registered = true;
-                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd).");
+                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello).");
                 }
                 catch (Exception ex)
                 {
@@ -100,13 +119,50 @@ namespace MyPuckMod.Net
                     Debug.LogWarning("[OWP] Failed to hook OnClientConnectedCallback: " + ex.Message);
                 }
             }
+
+            // Local-client disconnect notification.  When the local NM stops
+            // being a client (kicked / left server) we want to tear down
+            // ModPresence — the polling fallback below also covers it but the
+            // event-driven path is snappier.
+            if (nm.IsClient && !_disconnectCallbackHooked)
+            {
+                try
+                {
+                    nm.OnClientDisconnectCallback += OnClientDisconnect_Local;
+                    _disconnectCallbackHooked = true;
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[OWP] Failed to hook OnClientDisconnectCallback: " + ex.Message);
+                }
+            }
+
+            // ─ ModPresence state machine ───────────────────────────────
+            // Server side: we authored the mod, so we're always "modded".
+            // Activate as soon as IsServer goes true.
+            if (nm.IsServer)
+            {
+                ModPresence.Activate();
+            }
+            // Transition detection: we WERE a client/server and now we're not.
+            // This happens on disconnect — make the mod inert again.
+            if ((_wasClient && !nm.IsClient) || (_wasServer && !nm.IsServer))
+            {
+                if (!nm.IsServer && !nm.IsClient)
+                    ModPresence.Deactivate();
+            }
+            _wasClient = nm.IsClient;
+            _wasServer = nm.IsServer;
         }
 
         public static void Shutdown()
         {
             Unregister();
             UnhookConnectCallback();
+            UnhookDisconnectCallback();
             _cmm = null;
+            _wasClient = false;
+            _wasServer = false;
             PendingClientEnter = false;
             PendingClientLeave = false;
             ServerOpenWorldActive = false;
@@ -120,6 +176,7 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_ENTER);
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE);
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_CMD);
+                _cmm.UnregisterNamedMessageHandler(CMM_HELLO);
             }
             catch { }
             _registered = false;
@@ -133,10 +190,41 @@ namespace MyPuckMod.Net
             _nmForCallback = null;
         }
 
+        private static void UnhookDisconnectCallback()
+        {
+            if (!_disconnectCallbackHooked) return;
+            var nm = NetworkManager.Singleton;
+            if (nm != null)
+            {
+                try { nm.OnClientDisconnectCallback -= OnClientDisconnect_Local; } catch { }
+            }
+            _disconnectCallbackHooked = false;
+        }
+
+        private static void OnClientDisconnect_Local(ulong clientId)
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null) return;
+            // Only deactivate when the LOCAL client is the one disconnecting.
+            // On a server, this callback also fires for remote clients leaving —
+            // we don't care about those for ModPresence.
+            if (!nm.IsServer && clientId == nm.LocalClientId)
+            {
+                ModPresence.Deactivate();
+            }
+        }
+
         private static void OnClientConnected_Server(ulong clientId)
         {
             var nm = NetworkManager.Singleton;
             if (nm == null || !nm.IsServer) return;
+
+            // Always send Hello first — this is the signal pure clients use to
+            // gate ModPresence.  Hosts skip self-send (no point) since the
+            // host already activates via IsServer.
+            if (!(nm.IsHost && clientId == nm.LocalClientId))
+                SendHelloToClient(clientId);
+
             if (!ServerOpenWorldActive) return;
             // Host's own clientId doesn't need a CMM message — it already
             // spawned visuals locally when /openworld ran.
@@ -172,6 +260,26 @@ namespace MyPuckMod.Net
             catch (Exception ex)
             {
                 Debug.LogWarning("[OWP] BroadcastEnter failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server: announce "this server has the mod" to a single client.
+        /// Sent on every client connect.  Vanilla servers never send this,
+        /// so client-side ModPresence stays inactive there.
+        /// </summary>
+        public static void SendHelloToClient(ulong clientId)
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+            try
+            {
+                var writer = new FastBufferWriter(1, Allocator.Temp);
+                cmm.SendNamedMessage(CMM_HELLO, clientId, writer);
+                Debug.Log("[OWP] Sent Hello to client " + clientId + ".");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendHelloToClient failed: " + ex.Message);
             }
         }
 
@@ -261,6 +369,15 @@ namespace MyPuckMod.Net
         // ────────────────────────────────────────────────────────────────
         // Receiver-side callbacks
         // ────────────────────────────────────────────────────────────────
+
+        private static void OnHelloMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Server already activates ModPresence on its own (IsServer in
+            // EnsureRegistered) — ignore self-loopback on the host.
+            if (NetworkRoles.IsServer) return;
+            ModPresence.Activate();
+            Debug.Log("[OWP] CMM: Hello received from server — mod is live.");
+        }
 
         private static void OnEnterMessage(ulong senderId, FastBufferReader reader)
         {

@@ -76,11 +76,9 @@ namespace MyPuckMod
             Debug.Log("PuckAttackBehaviour started");
             LoadBundle();
 
-            // Apply Harmony patches that need to be live on both server and
-            // client whenever the open world is in use.  Doing this in Awake
-            // is fine because the patches default to vanilla precision and
-            // only switch when /openworld is invoked.
-            NetworkBoundsPatch.EnsurePatched();
+            // NetworkBoundsPatch used to be installed here unconditionally.
+            // It's now installed by ModPresence.Activate(), so vanilla servers
+            // never see our transpiler in SynchronizedObjectManager.
         }
 
         void OnEnable()
@@ -161,8 +159,10 @@ namespace MyPuckMod
 
             // Re-hide minimap on every scene transition: a fresh UIMinimap is
             // initialized per-scene, so the "intent=hidden" flag has to be
-            // re-applied or the new instance shows up.
-            Net.MinimapToggle.Reapply();
+            // re-applied or the new instance shows up.  Skipped when the mod
+            // is inert so vanilla servers see vanilla UI.
+            if (Net.ModPresence.Active)
+                Net.MinimapToggle.Reapply();
 
             // Gameplay scene → auto-spawn the open world.  No more /openworld
             // chat command; the level IS the open world.  AutoSpawnOpenWorld
@@ -316,8 +316,11 @@ namespace MyPuckMod
             }
 
             // Periodic minimap re-assert.  Cheap (~2 calls/sec, each is a
-            // FindFirstObjectByType + a style.display write).
-            if (Time.unscaledTime >= _nextMinimapCheck)
+            // FindFirstObjectByType + a style.display write).  Skipped on
+            // vanilla servers / while offline — MinimapToggle is unpatched
+            // then, so Reapply would just keep restoring the minimap to its
+            // game-default state every tick, which is fine but pointless.
+            if (Net.ModPresence.Active && Time.unscaledTime >= _nextMinimapCheck)
             {
                 _nextMinimapCheck = Time.unscaledTime + 0.5f;
                 Net.MinimapToggle.Reapply();
@@ -338,7 +341,7 @@ namespace MyPuckMod
                 }
             }
 
-            if (IsWarmupByPuckCount() && timerRunning)
+            if (Net.ModPresence.Active && IsWarmupByPuckCount() && timerRunning)
             {
                 warmupTimer += Time.deltaTime;
 

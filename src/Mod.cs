@@ -20,10 +20,13 @@ namespace MyPuckMod
             }
 
             PerPlayerPuckManager.Initialize();
-            Net.WarmupPuckSuppressor.Enable();
-            Net.TimerPausePatch.Enable();
-            Net.ChatBypassPatch.Enable();
-            Net.MinimapToggle.Enable();
+
+            // Client-side patches (minimap hide, warmup-puck suppression, timer
+            // pause, chat bypass) used to be unconditional, which meant the mod
+            // also altered behavior on vanilla servers.  They're now routed
+            // through Net.ModPresence — it flips ON when we're the server (host
+            // / local practice) or when a connected server announces itself via
+            // CMM Hello, and OFF on disconnect or against a vanilla server.
             return true;
         }
 
@@ -47,15 +50,16 @@ namespace MyPuckMod
             // NetworkBoundsPatch.Disable last among the patches so the
             // precision restore happens after the open world is gone.
             PerPlayerPuckManager.Shutdown();
-            Net.WarmupPuckSuppressor.Disable();
-            Net.TimerPausePatch.Disable();
-            Net.ChatBypassPatch.Disable();
+            // ModPresence.Deactivate covers MinimapToggle / WarmupPuckSuppressor /
+            // TimerPausePatch / ChatBypassPatch — those four don't need to be
+            // unwound again below.  Done before the rest so client-side state
+            // is restored before any networking shutdown.
+            Net.ModPresence.Deactivate();
             Net.NetworkBoundsPatch.Disable();
             Net.NetworkSmoothingTweak.Restore();
             Net.AudioEnvironmentTweaks.Restore();
             Net.ArenaHider.RestoreAll();
             Net.OpenWorldNetworkSync.Shutdown();
-            Net.MinimapToggle.Restore();
 
             if (controllerObject != null)
             {

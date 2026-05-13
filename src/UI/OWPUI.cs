@@ -280,6 +280,16 @@ namespace MyPuckMod.UI
 
         private void Update()
         {
+            // Mod is inert on vanilla servers / when offline.  Force-hide the
+            // panel if it happened to be open when ModPresence flipped off, and
+            // ignore F1 / keybind dispatch entirely until we're back on a
+            // server that has the mod (or hosting one ourselves).
+            if (!Net.ModPresence.Active)
+            {
+                if (_isVisible) HideUI();
+                return;
+            }
+
             // Toggle UI with F1 (works even when panel is closed).
             var kb = Keyboard.current;
             if (kb != null && !IsChatOpen() && kb[ToggleKey].wasPressedThisFrame && !_isCapturing)
