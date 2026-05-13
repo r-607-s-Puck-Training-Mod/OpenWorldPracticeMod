@@ -184,7 +184,10 @@ CTRL+CapsLock - Teleport to Spawn Point
             {
                 var chatMgr = NetworkBehaviourSingleton<ChatManager>.Instance;
                 if (chatMgr == null) return;
-                chatMgr.Server_SendChatMessageToClients(msg, new[] { clientId });
+                // Wrap in <size=75%> so mod-authored status pings sit visually
+                // below regular chat — Puck's UIChat doesn't strip rich text
+                // from system messages, so this just works.
+                chatMgr.Server_SendChatMessageToClients("<size=75%>" + msg + "</size>", new[] { clientId });
             }
             catch (System.Exception ex)
             {

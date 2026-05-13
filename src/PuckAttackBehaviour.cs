@@ -374,9 +374,11 @@ namespace MyPuckMod
         {
             var chat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
             if (chat == null) return;
+            // Wrap in <size=75%> so mod-authored messages render below the
+            // regular chat type — matches the SendOwpFeedback path.
             chat.AddChatMessage(new ChatMessage
             {
-                Content = new FixedString512Bytes(text),
+                Content = new FixedString512Bytes("<size=75%>" + text + "</size>"),
                 IsSystem = true
             }, SettingsManager.Units, false);
         }
