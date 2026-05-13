@@ -61,10 +61,13 @@ namespace MyPuckMod.UI
         private readonly List<CmdRow> _cmdRows = new List<CmdRow>();
 
         // ── Bindable command list ──────────────────────────────────────
-        // Display label → command string.  These are the commands the
-        // COMMANDS tab can rebind to keys.
+        // Display label → command string.  Every entry here renders as one
+        // row in the COMMANDS tab.  /owp_* commands ride the CMM channel;
+        // everything else falls through to chat (server-side IsChatAvailable
+        // patch defangs the rate limiter so this still works on heavy spam).
         private static readonly Dictionary<string, string> LABEL_TO_COMMAND = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
+            // Per-player puck binds (CMM-routed)
             { "SPAWN PUCK",        "/owp_spawn"   },
             { "GROUND PASS FWD",   "/owp_fpfwd"   },
             { "GROUND PASS BACK",  "/owp_fpback"  },
@@ -74,6 +77,19 @@ namespace MyPuckMod.UI
             { "RANDOM HIT",        "/owp_rhit"    },
             { "SET SPAWN POINT",   "/owp_setspawn"},
             { "TELEPORT TO SPAWN", "/owp_tpspawn" },
+
+            // Movement / scene
+            { "RETURN HOME",       "/return"      },
+
+            // Practice props (chat-routed; only fully visible on host)
+            { "CLEAR PROPS",       "/clearobjects"},
+            { "TARGET",            "/target"      },
+            { "TARGET EASY",       "/targeteasy"  },
+            { "TARGET HARD",       "/targethard"  },
+            { "OBSTACLE COURSE",   "/p1"          },
+            { "GRID REFERENCE",    "/gr"          },
+            { "ZIGZAG DRILL",      "/spawnzigzag" },
+            { "RANDOM GATES",      "/randomgates" },
         };
 
         private static readonly Dictionary<string, string> COMMAND_TO_LABEL = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -87,6 +103,15 @@ namespace MyPuckMod.UI
             { "/owp_rhit",     "RANDOM HIT"        },
             { "/owp_setspawn", "SET SPAWN POINT"   },
             { "/owp_tpspawn",  "TELEPORT TO SPAWN" },
+            { "/return",       "RETURN HOME"       },
+            { "/clearobjects", "CLEAR PROPS"       },
+            { "/target",       "TARGET"            },
+            { "/targeteasy",   "TARGET EASY"       },
+            { "/targethard",   "TARGET HARD"       },
+            { "/p1",           "OBSTACLE COURSE"   },
+            { "/gr",           "GRID REFERENCE"    },
+            { "/spawnzigzag",  "ZIGZAG DRILL"      },
+            { "/randomgates",  "RANDOM GATES"      },
         };
 
         private static readonly List<string> ALL_COMMAND_LABELS = new List<string>
@@ -95,6 +120,11 @@ namespace MyPuckMod.UI
             "HIGH PASS FWD", "HIGH PASS BACK",
             "LIFT PUCK", "RANDOM HIT",
             "SET SPAWN POINT", "TELEPORT TO SPAWN",
+            "RETURN HOME",
+            "CLEAR PROPS",
+            "TARGET", "TARGET EASY", "TARGET HARD",
+            "OBSTACLE COURSE", "GRID REFERENCE",
+            "ZIGZAG DRILL", "RANDOM GATES",
         };
 
         // ── Styling ─────────────────────────────────────────────────────

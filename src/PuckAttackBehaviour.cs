@@ -289,6 +289,13 @@ namespace MyPuckMod
 
         // ── Update loop (input + cross-network sync poll) ──────────────
 
+        // Throttle for the defensive minimap re-hide.  The Harmony patch on
+        // UIMinimap.Show + the OnSceneLoaded reapply already cover the common
+        // paths, but the main-menu scene still managed to leave the minimap
+        // visible in one report.  This periodic re-apply is the belt and
+        // suspenders that costs nothing.
+        private float _nextMinimapCheck;
+
         void Update()
         {
             // CMM may not be available until NetworkManager is up — keep
@@ -306,6 +313,14 @@ namespace MyPuckMod
             {
                 OpenWorldNetworkSync.PendingClientLeave = false;
                 ApplyReturnClientSide();
+            }
+
+            // Periodic minimap re-assert.  Cheap (~2 calls/sec, each is a
+            // FindFirstObjectByType + a style.display write).
+            if (Time.unscaledTime >= _nextMinimapCheck)
+            {
+                _nextMinimapCheck = Time.unscaledTime + 0.5f;
+                Net.MinimapToggle.Reapply();
             }
 
             if (Keyboard.current == null)

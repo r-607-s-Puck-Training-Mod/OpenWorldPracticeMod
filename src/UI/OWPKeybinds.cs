@@ -69,6 +69,8 @@ namespace MyPuckMod.UI
         public static List<string> DefaultBinds()
         {
             // Match the original mod's hotkeys as close as possible.
+            // Commands without a default in this list are still bindable from
+            // the COMMANDS tab — they just start unbound.
             return new List<string>
             {
                 "/owp_spawn:Mouse2",       // MMB → spawn puck in front
