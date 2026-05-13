@@ -133,22 +133,51 @@ CTRL+CapsLock - Teleport to Spawn Point
             Player player = pm != null ? pm.GetPlayerByClientId(clientId) : null;
             if (player == null) { Debug.LogWarning("[OWP] No Player for clientId " + clientId); return; }
 
+            string feedback = null;
             switch (command)
             {
-                case "/owp_spawn":    PerPlayerPuckManager.SpawnInFront(player);                     break;
-                case "/owp_fpfwd":    PerPlayerPuckManager.GroundPass(player, true);                 break;
-                case "/owp_fpback":   PerPlayerPuckManager.GroundPass(player, false);                break;
-                case "/owp_apfwd":    PerPlayerPuckManager.AirPass(player, true,  180f, 0.65f);      break;
-                case "/owp_apback":   PerPlayerPuckManager.AirPass(player, false, 100f, 1f);         break;
-                case "/owp_lift":     PerPlayerPuckManager.LiftPuck(player);                         break;
-                case "/owp_rhit":     PerPlayerPuckManager.RandomHitPuck(player);                    break;
-                case "/owp_setspawn": PerPlayerPuckManager.SetSpawnPoint(player);                    break;
+                case "/owp_spawn":    PerPlayerPuckManager.SpawnInFront(player);                     feedback = "Puck spawned";          break;
+                case "/owp_fpfwd":    PerPlayerPuckManager.GroundPass(player, true);                 feedback = "Ground pass forward";   break;
+                case "/owp_fpback":   PerPlayerPuckManager.GroundPass(player, false);                feedback = "Ground pass back";      break;
+                case "/owp_apfwd":    PerPlayerPuckManager.AirPass(player, true,  180f, 0.65f);      feedback = "High pass forward";     break;
+                case "/owp_apback":   PerPlayerPuckManager.AirPass(player, false, 100f, 1f);         feedback = "High pass back";        break;
+                case "/owp_lift":     PerPlayerPuckManager.LiftPuck(player);                         feedback = "Lift puck";             break;
+                case "/owp_rhit":     PerPlayerPuckManager.RandomHitPuck(player);                    feedback = "Random hit";            break;
+                case "/owp_setspawn": PerPlayerPuckManager.SetSpawnPoint(player);                    feedback = "Spawn point set";       break;
                 case "/owp_tpspawn":
                     if (!PerPlayerPuckManager.TryTeleportToSpawnPoint(player))
+                    {
                         Debug.Log("[OWP] No spawn point set for client " + clientId);
+                        feedback = "No spawn point set — use SET SPAWN POINT first";
+                    }
                     else
+                    {
                         PerPlayerPuckManager.SpawnInFront(player);
+                        feedback = "Teleported to spawn point";
+                    }
                     break;
+            }
+
+            if (feedback != null) SendOwpFeedback(feedback, clientId);
+        }
+
+        /// <summary>
+        /// Send a server-authored system chat message to a single client.
+        /// Used to acknowledge /owp_* binds in chat (they no longer round-trip
+        /// through ChatManager.Client_SendChatMessageRpc so they wouldn't show
+        /// up otherwise).
+        /// </summary>
+        private static void SendOwpFeedback(string msg, ulong clientId)
+        {
+            try
+            {
+                var chatMgr = NetworkBehaviourSingleton<ChatManager>.Instance;
+                if (chatMgr == null) return;
+                chatMgr.Server_SendChatMessageToClients(msg, new[] { clientId });
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] feedback chat failed: " + ex.Message);
             }
         }
     }

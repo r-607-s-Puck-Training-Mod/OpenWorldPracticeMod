@@ -20,6 +20,7 @@ namespace MyPuckMod
 
             PerPlayerPuckManager.Initialize();
             Net.WarmupPuckSuppressor.Enable();
+            Net.TimerPausePatch.Enable();
             Net.MinimapToggle.Enable();
             return true;
         }
@@ -29,6 +30,7 @@ namespace MyPuckMod
             // Make sure any patches/audio tweaks are reverted before tearing down.
             PerPlayerPuckManager.Shutdown();
             Net.WarmupPuckSuppressor.Disable();
+            Net.TimerPausePatch.Disable();
             Net.NetworkBoundsPatch.Disable();
             Net.NetworkSmoothingTweak.Restore();
             Net.AudioEnvironmentTweaks.Restore();
