@@ -14,6 +14,11 @@ namespace MyPuckMod.UI
     {
         // "command:keyspec" entries, e.g. "/owp_spawn:Mouse2", "/owp_fpfwd:G".
         public List<string> commandBinds = new List<string>();
+
+        // When true, /owp_spawn drops the puck right over the stick (carrying
+        // player velocity) — MaxPractice-style.  When false (default), the
+        // legacy "2.1m in front, ice-raycast" behaviour is used.
+        public bool SpawnPuckOverStick = false;
     }
 
     public static class OWPKeybindManager

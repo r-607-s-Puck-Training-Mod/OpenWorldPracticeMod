@@ -42,8 +42,13 @@ namespace MyPuckMod.UI
         private int _captureBestWeight;
         private OWPKeybindManager.KeyChord _captureBestChord;
 
-        private enum UiTab { Commands, Help }
+        private enum UiTab { Commands, Settings, Help }
         private UiTab _activeTab = UiTab.Commands;
+
+        // SETTINGS tab references — built once, kept in sync with config.
+        private UITK.VisualElement _settingsSectionVE;
+        private UITK.Button _tabSettings;
+        private bool _spawnModeOverStickUI;
 
         private class CmdRow
         {
@@ -405,10 +410,13 @@ namespace MyPuckMod.UI
                 ForceUIFont(_panel);
 
                 _tabCommands = MakeTab("COMMANDS", () => ShowTab(UiTab.Commands));
+                _tabSettings = MakeTab("SETTINGS", () => ShowTab(UiTab.Settings));
                 _tabHelp     = MakeTab("HELP",     () => ShowTab(UiTab.Help));
                 tabBar.Add(_tabCommands);
+                tabBar.Add(_tabSettings);
                 tabBar.Add(_tabHelp);
                 AddTabHover(_tabCommands, () => _activeTab == UiTab.Commands);
+                AddTabHover(_tabSettings, () => _activeTab == UiTab.Settings);
                 AddTabHover(_tabHelp,     () => _activeTab == UiTab.Help);
 
                 var scroll = new UITK.ScrollView
@@ -420,11 +428,14 @@ namespace MyPuckMod.UI
                 _panel.Add(scroll);
 
                 _commandsSectionVE = new UITK.VisualElement();
+                _settingsSectionVE = new UITK.VisualElement();
                 _helpSectionVE     = new UITK.VisualElement();
                 scroll.Add(_commandsSectionVE);
+                scroll.Add(_settingsSectionVE);
                 scroll.Add(_helpSectionVE);
 
                 BuildCommandsSection();
+                BuildSettingsSection();
                 BuildHelpSection();
 
                 var footer = new UITK.VisualElement();
@@ -613,6 +624,106 @@ namespace MyPuckMod.UI
             ForceUIFont(addCmd);
             AddButtonFlash(addCmd);
             _commandsSectionVE.Add(addCmd);
+        }
+
+        // ── SETTINGS tab ───────────────────────────────────────────────
+        private void BuildSettingsSection()
+        {
+            _settingsSectionVE.Clear();
+            _settingsSectionVE.Add(MakeSectionHeader("PREFERENCES",
+                "Tweak how the bound actions behave."));
+
+            // Read latest persisted value from config so the toggle reflects
+            // saved state when the panel re-opens.
+            OWPKeybindManager.LoadConfig();
+            _spawnModeOverStickUI = OWPKeybindManager.Config.SpawnPuckOverStick;
+
+            _settingsSectionVE.Add(BuildToggleRow(
+                "SPAWN PUCK OVER STICK",
+                "When on, SPAWN PUCK drops the puck right over your stick "
+              + "carrying your velocity — MaxPractice-style.  When off, the "
+              + "puck spawns 2 m in front of you on the ice.",
+                () => _spawnModeOverStickUI,
+                v =>
+                {
+                    _spawnModeOverStickUI = v;
+                    OWPKeybindManager.Config.SpawnPuckOverStick = v;
+                    OWPKeybindManager.SaveConfig();
+                }));
+        }
+
+        // Reusable bool toggle row — label + description on the left, a
+        // tap-to-flip indicator on the right that re-styles based on state.
+        private UITK.VisualElement BuildToggleRow(string label, string description,
+            System.Func<bool> getter, System.Action<bool> setter)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 8;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 14; row.style.paddingRight = 10;
+            row.style.paddingTop  = 10; row.style.paddingBottom = 10;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 12;
+
+            var title = new UITK.Label(label);
+            title.style.fontSize = 14;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            ForceUIFont(title);
+            textCol.Add(title);
+
+            var desc = new UITK.Label(description);
+            desc.style.fontSize = 11;
+            desc.style.color = TextMuted;
+            desc.style.marginTop = 2;
+            desc.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(desc);
+            textCol.Add(desc);
+
+            row.Add(textCol);
+
+            // Toggle pill — flips colour on click.  Wrapping in a Button gives
+            // us the click event + automatic focus handling without writing a
+            // PointerUp callback manually.
+            var pill = new UITK.Button();
+            pill.style.height = 28; pill.style.minWidth = 64; pill.style.maxWidth = 64;
+            pill.style.paddingLeft = 0; pill.style.paddingRight = 0;
+            pill.style.paddingTop = 0; pill.style.paddingBottom = 0;
+            pill.style.marginLeft = 8;
+            pill.style.borderTopLeftRadius = 14; pill.style.borderTopRightRadius = 14;
+            pill.style.borderBottomLeftRadius = 14; pill.style.borderBottomRightRadius = 14;
+            SetBorderWidth(pill, 1f);
+            pill.style.unityFontStyleAndWeight = FontStyle.Bold;
+            pill.style.fontSize = 12;
+            pill.style.letterSpacing = 2;
+            ForceUIFont(pill);
+            row.Add(pill);
+
+            void Refresh()
+            {
+                bool v = getter();
+                pill.text = v ? "ON" : "OFF";
+                pill.style.backgroundColor = new UITK.StyleColor(v ? AccentDim : ButtonBg);
+                pill.style.color = v ? TextPrimary : TextMuted;
+                SetBorderColor(pill, v ? Accent : PanelBorder);
+            }
+            Refresh();
+
+            pill.clicked += () =>
+            {
+                setter(!getter());
+                Refresh();
+            };
+
+            return row;
         }
 
         // Section header used by both tabs.
@@ -1074,8 +1185,25 @@ namespace MyPuckMod.UI
                     if (!modPressed) continue;
                 }
 
-                TrySendChat(kvp.Value);
+                TrySendChat(DecorateCommand(kvp.Value));
             }
+        }
+
+        /// <summary>
+        /// Per-config decoration for /owp_* commands sent over the wire.
+        /// Currently only /owp_spawn carries an optional " stick" arg that
+        /// flips the server-side spawn behaviour to MaxPractice-style.
+        /// </summary>
+        private static string DecorateCommand(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return raw;
+            if (string.Equals(raw, "/owp_spawn", StringComparison.OrdinalIgnoreCase)
+                && OWPKeybindManager.Config != null
+                && OWPKeybindManager.Config.SpawnPuckOverStick)
+            {
+                return "/owp_spawn stick";
+            }
+            return raw;
         }
 
         private static bool IsKeyPressed(KeyCode kc)
@@ -1156,8 +1284,10 @@ namespace MyPuckMod.UI
         {
             _activeTab = t;
             _commandsSectionVE.style.display = (t == UiTab.Commands) ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            _settingsSectionVE.style.display = (t == UiTab.Settings) ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             _helpSectionVE.style.display     = (t == UiTab.Help)     ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             SetTabVisual(_tabCommands, _activeTab == UiTab.Commands);
+            SetTabVisual(_tabSettings, _activeTab == UiTab.Settings);
             SetTabVisual(_tabHelp,     _activeTab == UiTab.Help);
         }
 

@@ -179,9 +179,22 @@ namespace MyPuckMod
 
         // ── High-level actions (equivalents of the old local binds) ────
 
-        public static void SpawnInFront(Player player)
+        public static void SpawnInFront(Player player, bool overStick = false)
         {
             if (!NetworkRoles.IsServer || player == null || player.PlayerBody == null) return;
+
+            // MaxPractice-style: drop 0.5 m directly over the stick blade,
+            // inheriting the player's velocity exactly.  No raycast, no
+            // forward bias.  Falls back to legacy mode if the stick isn't
+            // spawned (e.g. spectator / pre-character-spawn).
+            if (overStick && player.Stick != null)
+            {
+                Vector3 stickSpawnPos = player.Stick.BladeHandlePosition + Vector3.up * 0.5f;
+                Rigidbody stickRb = player.PlayerBody.GetComponent<Rigidbody>();
+                Vector3 stickVel = stickRb != null ? stickRb.linearVelocity : Vector3.zero;
+                TeleportPuck(player, stickSpawnPos, stickVel, Vector3.zero);
+                return;
+            }
 
             var pb = player.PlayerBody.transform;
             Vector3 forward = pb.forward; forward.y = 0f; forward.Normalize();

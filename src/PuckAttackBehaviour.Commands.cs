@@ -133,10 +133,21 @@ CTRL+CapsLock - Teleport to Spawn Point
             Player player = pm != null ? pm.GetPlayerByClientId(clientId) : null;
             if (player == null) { Debug.LogWarning("[OWP] No Player for clientId " + clientId); return; }
 
+            // Allow "command arg1 arg2..." syntax — e.g. "/owp_spawn stick"
+            // opts into MaxPractice-style spawning.  Unknown args are ignored.
+            string[] parts = command.Split(' ');
+            string cmd = parts[0];
+
             string feedback = null;
-            switch (command)
+            switch (cmd)
             {
-                case "/owp_spawn":    PerPlayerPuckManager.SpawnInFront(player);                     feedback = "Puck spawned";          break;
+                case "/owp_spawn":
+                {
+                    bool overStick = parts.Length > 1 && string.Equals(parts[1], "stick", System.StringComparison.OrdinalIgnoreCase);
+                    PerPlayerPuckManager.SpawnInFront(player, overStick);
+                    feedback = overStick ? "Puck spawned over stick" : "Puck spawned";
+                    break;
+                }
                 case "/owp_fpfwd":    PerPlayerPuckManager.GroundPass(player, true);                 feedback = "Ground pass forward";   break;
                 case "/owp_fpback":   PerPlayerPuckManager.GroundPass(player, false);                feedback = "Ground pass back";      break;
                 case "/owp_apfwd":    PerPlayerPuckManager.AirPass(player, true,  180f, 0.65f);      feedback = "High pass forward";     break;
