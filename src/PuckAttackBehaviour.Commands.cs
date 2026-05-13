@@ -70,7 +70,8 @@ namespace MyPuckMod
             if (command == "/return")
             {
                 clampEnabled = true;
-                SetMinimapEnabled(true);
+                // Minimap stays hidden while the mod is enabled — see
+                // MinimapToggle (wired from Mod.OnEnable/OnDisable).
                 ReturnToSpawn();
             }
 
@@ -124,7 +125,7 @@ CTRL+CapsLock - Teleport to Spawn Point
         // spawning a new one.
         // ────────────────────────────────────────────────────────────────
 
-        private void HandleOwpBindCommand(string command, ulong clientId)
+        internal static void HandleOwpBindCommand(string command, ulong clientId)
         {
             if (!NetworkRoles.IsServer) return;
 

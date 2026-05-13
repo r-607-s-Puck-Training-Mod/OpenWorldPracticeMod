@@ -19,6 +19,10 @@ namespace MyPuckMod.Net
         private const string CMM_OPEN_WORLD_ENTER  = "OWPMOD/Enter";
         // Server → clients: "tear down the open world visuals".
         private const string CMM_OPEN_WORLD_LEAVE  = "OWPMOD/Leave";
+        // Client → server: "run this /owp_* bind command for me".  Bypasses
+        // ChatManager so per-frame keybind spam doesn't blow the chat-ticket
+        // rate limit ("Chat disabled for 3 seconds").
+        private const string CMM_OPEN_WORLD_CMD    = "OWPMOD/Cmd";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -67,8 +71,9 @@ namespace MyPuckMod.Net
                 {
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_ENTER, OnEnterMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE, OnLeaveMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_CMD,   OnCommandMessage);
                     _registered = true;
-                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave).");
+                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd).");
                 }
                 catch (Exception ex)
                 {
@@ -114,6 +119,7 @@ namespace MyPuckMod.Net
             {
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_ENTER);
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE);
+                _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_CMD);
             }
             catch { }
             _registered = false;
@@ -207,6 +213,52 @@ namespace MyPuckMod.Net
         }
 
         // ────────────────────────────────────────────────────────────────
+        // Client → server: /owp_* bind commands.  Bypasses ChatManager so
+        // rapid keypress spam doesn't get throttled by the chat ticket bucket.
+        // ────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Client-side: ship an /owp_* command to the server for dispatch
+        /// against the sender's per-player puck.  Host short-circuits: when
+        /// we're the server we just run the handler directly with our local
+        /// client id — CMM doesn't loop back to self.
+        /// </summary>
+        public static void SendCommandToServer(string command)
+        {
+            if (string.IsNullOrEmpty(command)) return;
+
+            var nm = NetworkManager.Singleton;
+            if (nm == null) return;
+
+            if (nm.IsServer)
+            {
+                PuckAttackBehaviour.HandleOwpBindCommand(command, nm.LocalClientId);
+                return;
+            }
+
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+
+            try
+            {
+                // Grow allowance up to 1 KB — these payloads are always tiny
+                // ("/owp_apback" is 11 bytes) but we still leave headroom for
+                // FastBufferWriter's string framing overhead.
+                var writer = new FastBufferWriter(64, Allocator.Temp, 1024);
+                try
+                {
+                    writer.WriteValueSafe(command);
+                    cmm.SendNamedMessage(CMM_OPEN_WORLD_CMD, NetworkManager.ServerClientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendCommandToServer failed: " + ex.Message);
+            }
+        }
+
+        // ────────────────────────────────────────────────────────────────
         // Receiver-side callbacks
         // ────────────────────────────────────────────────────────────────
 
@@ -223,6 +275,24 @@ namespace MyPuckMod.Net
             if (NetworkRoles.IsServer && !NetworkRoles.IsHost) return;
             PendingClientLeave = true;
             Debug.Log("[OWP] CMM: open-world LEAVE received.");
+        }
+
+        private static void OnCommandMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Server-only sink.  Pure clients shouldn't be receiving these,
+            // but the handler is registered on every peer so guard anyway.
+            if (!NetworkRoles.IsServer) return;
+
+            string command;
+            try { reader.ReadValueSafe(out command); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnCommandMessage decode failed: " + ex.Message);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(command)) return;
+            PuckAttackBehaviour.HandleOwpBindCommand(command, senderId);
         }
 
         private static bool TryGetServerCmm(out CustomMessagingManager cmm, out NetworkManager nm)

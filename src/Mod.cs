@@ -20,6 +20,7 @@ namespace MyPuckMod
 
             PerPlayerPuckManager.Initialize();
             Net.WarmupPuckSuppressor.Enable();
+            Net.MinimapToggle.Enable();
             return true;
         }
 
@@ -33,6 +34,7 @@ namespace MyPuckMod
             Net.AudioEnvironmentTweaks.Restore();
             Net.ArenaHider.RestoreAll();
             Net.OpenWorldNetworkSync.Shutdown();
+            Net.MinimapToggle.Restore();
 
             if (controllerObject != null)
             {

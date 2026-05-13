@@ -146,6 +146,11 @@ namespace MyPuckMod
             Net.OpenWorldNetworkSync.ServerOpenWorldActive = false;
             hasCapturedOriginalSpawn = false;
 
+            // Re-hide minimap on every scene transition: a fresh UIMinimap is
+            // initialized per-scene, so the "intent=hidden" flag has to be
+            // re-applied or the new instance shows up.
+            Net.MinimapToggle.Reapply();
+
             // Gameplay scene → auto-spawn the open world.  No more /openworld
             // chat command; the level IS the open world.  AutoSpawnOpenWorld
             // gates itself to NetworkRoles.IsServer, so pure clients here

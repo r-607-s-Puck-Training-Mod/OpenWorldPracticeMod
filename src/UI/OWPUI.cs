@@ -1339,6 +1339,19 @@ namespace MyPuckMod.UI
         private static void TrySendChat(string text)
         {
             if (string.IsNullOrEmpty(text)) return;
+
+            // /owp_* commands bypass chat: the server rate-limits ChatManager
+            // at 3 tickets / 3 regen-per-sec, and a player tapping ground-pass
+            // bindings exhausts that in under a second ("Chat disabled for 3
+            // seconds" toasts).  Route them through our own CMM channel — the
+            // server runs HandleOwpBindCommand directly with the sender's id.
+            if (text.StartsWith("/owp_", StringComparison.OrdinalIgnoreCase))
+            {
+                try { Net.OpenWorldNetworkSync.SendCommandToServer(text); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OWP cmd send failed: " + ex.Message); }
+                return;
+            }
+
             try
             {
                 var chatMgr = NetworkBehaviourSingleton<ChatManager>.Instance;
