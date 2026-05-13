@@ -52,8 +52,9 @@ namespace MyPuckMod.UI
 
         private class CmdRow
         {
-            public UITK.DropdownField Dropdown;
-            public string Chord;
+            // Fixed command (one row per command label) — no longer user-selectable.
+            public string Command;
+            public List<string> Chords = new List<string>();
             public UITK.VisualElement Chips;
             public UITK.VisualElement Row;
         }
@@ -588,7 +589,7 @@ namespace MyPuckMod.UI
         {
             _commandsSectionVE.Clear();
             _commandsSectionVE.Add(MakeSectionHeader("KEY BINDINGS",
-                "Pick a command, click BIND, press a key combo to assign it."));
+                "Click BIND on a row, then press a key combo.  Click × on a chip to clear that binding."));
 
             _commandsScroll = new UITK.ScrollView
             {
@@ -597,25 +598,6 @@ namespace MyPuckMod.UI
             };
             _commandsScroll.style.flexGrow = 1;
             _commandsSectionVE.Add(_commandsScroll);
-
-            var addCmd = new UITK.Button(() => AddCommandRow("/owp_spawn", "")) { text = "+ ADD NEW BINDING" };
-            addCmd.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
-            addCmd.style.height = 42;
-            addCmd.style.fontSize = 14;
-            addCmd.style.unityFontStyleAndWeight = FontStyle.Bold;
-            addCmd.style.letterSpacing = 2;
-            addCmd.style.marginTop = 8;
-            addCmd.style.marginBottom = 10;
-            addCmd.style.paddingLeft = 16; addCmd.style.paddingRight = 16;
-            addCmd.style.borderTopLeftRadius = BTN_RADIUS; addCmd.style.borderTopRightRadius = BTN_RADIUS;
-            addCmd.style.borderBottomLeftRadius = BTN_RADIUS; addCmd.style.borderBottomRightRadius = BTN_RADIUS;
-            SetBorderWidth(addCmd, 1f);
-            SetBorderColor(addCmd, AccentDim);
-            addCmd.style.backgroundColor = new UITK.StyleColor(new Color32(28, 60, 50, 255));
-            addCmd.style.color = Accent;
-            ForceUIFont(addCmd);
-            AddButtonFlash(addCmd);
-            _commandsSectionVE.Add(addCmd);
         }
 
         // ── SETTINGS tab ───────────────────────────────────────────────
@@ -770,79 +752,90 @@ namespace MyPuckMod.UI
             _commandsScroll?.Clear();
 
             OWPKeybindManager.LoadConfig();
+
+            // Group existing config entries by command so each fixed row gets
+            // its chord list pre-populated.
+            var existing = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (var raw in OWPKeybindManager.Config.commandBinds)
             {
                 if (!OWPKeybindManager.ParseCommandEntry(raw, out var cmd, out var chord)) continue;
-                AddCommandRow(cmd, chord);
+                if (string.IsNullOrWhiteSpace(chord)) continue;
+                string key = cmd.StartsWith("/") ? cmd : "/" + cmd.TrimStart('/');
+                if (!existing.TryGetValue(key, out var list))
+                {
+                    list = new List<string>();
+                    existing[key] = list;
+                }
+                list.Add(chord);
+            }
+
+            // One fixed row per known command, in the order ALL_COMMAND_LABELS declares.
+            foreach (var label in ALL_COMMAND_LABELS)
+            {
+                if (!LABEL_TO_COMMAND.TryGetValue(label, out var cmd)) continue;
+                existing.TryGetValue(cmd, out var chords);
+                AddCommandRow(cmd, label, chords ?? new List<string>());
             }
         }
 
-        private void AddCommandRow(string cmd, string chordSpec)
+        private void AddCommandRow(string command, string displayLabel, List<string> chordSpecs)
         {
-            var model = new CmdRow { Chord = chordSpec ?? "" };
+            var model = new CmdRow { Command = command, Chords = new List<string>(chordSpecs) };
 
             var row = new UITK.VisualElement();
             row.style.flexDirection = UITK.FlexDirection.Row;
             row.style.alignItems = UITK.Align.Center;
-            row.style.height = 52;
-            row.style.marginBottom = 6;
+            row.style.height = 44;
+            row.style.marginBottom = 5;
             row.style.backgroundColor = new UITK.StyleColor(RowBg);
-            row.style.paddingLeft = 14; row.style.paddingRight = 10;
-            row.style.paddingTop  = 8;  row.style.paddingBottom = 8;
+            row.style.paddingLeft = 14; row.style.paddingRight = 8;
             row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
             row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+            SetBorderWidth(row, 1f);
+            SetBorderColor(row, PanelBorder);
 
-            var left = new UITK.DropdownField();
-            left.choices = ALL_COMMAND_LABELS;
-            string normalizedCmd = string.IsNullOrWhiteSpace(cmd) ? "/owp_spawn"
-                : (cmd.StartsWith("/") ? cmd : "/" + cmd.TrimStart('/'));
-            left.value = COMMAND_TO_LABEL.TryGetValue(normalizedCmd, out var label) ? label : "SPAWN PUCK";
-            StyleDropdown(left);
-            // Note: DropdownField has its own built-in arrow indicator on the
-            // right edge.  We deliberately do NOT add a custom Label arrow
-            // here — that label was eating click events on the right side of
-            // the field, so clicking the visible arrow did nothing.
-            row.Add(left);
+            // Command name on the left — fixed width so chips line up across rows.
+            var labelEl = new UITK.Label(displayLabel);
+            labelEl.style.color = TextPrimary;
+            labelEl.style.fontSize = 13;
+            labelEl.style.unityFontStyleAndWeight = FontStyle.Bold;
+            labelEl.style.letterSpacing = 2;
+            labelEl.style.minWidth = 200; labelEl.style.maxWidth = 200;
+            labelEl.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleLeft);
+            labelEl.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+            ForceUIFont(labelEl);
+            row.Add(labelEl);
 
-            var remove = new UITK.Button(() =>
-            {
-                row.RemoveFromHierarchy();
-                _cmdRows.Remove(model);
-            });
-            StyleRowButton(remove, BTN_W_RM, "REMOVE");
-            remove.style.backgroundColor = new UITK.StyleColor(ButtonBg);
-            row.Add(remove);
-
+            // Chip area takes the flexible middle.  Empty = blank space, which
+            // is the visual "no binding" state.
             var chipsRoot = new UITK.VisualElement();
             chipsRoot.style.flexDirection = UITK.FlexDirection.Row;
-            chipsRoot.style.justifyContent = UITK.Justify.FlexEnd;
+            chipsRoot.style.justifyContent = UITK.Justify.FlexStart;
             chipsRoot.style.alignItems = UITK.Align.Center;
             chipsRoot.style.flexGrow = 1; chipsRoot.style.flexShrink = 1;
             chipsRoot.style.minWidth = 0;
-            chipsRoot.style.marginLeft = 4; chipsRoot.style.marginTop = 4; chipsRoot.style.marginRight = 8;
+            chipsRoot.style.marginLeft = 4; chipsRoot.style.marginRight = 8;
             row.Add(chipsRoot);
             model.Chips = chipsRoot;
 
-            var right = new UITK.VisualElement();
-            right.style.flexDirection = UITK.FlexDirection.Row;
-            right.style.alignItems = UITK.Align.Center;
-            right.style.flexShrink = 0;
-            row.Add(right);
-
+            // BIND button on the right — captures a chord and APPENDS it to
+            // this row's binding list (so a single command can be bound to
+            // multiple keys).
             var bind = new UITK.Button();
             bind.clicked += () =>
             {
                 StartCapture(bind, spec =>
                 {
-                    model.Chord = spec;
+                    if (string.IsNullOrWhiteSpace(spec)) return;
+                    if (!model.Chords.Contains(spec)) model.Chords.Add(spec);
                     RefreshChips(model);
                 });
             };
             StyleRowButton(bind, BTN_W, "BIND");
+            bind.style.marginLeft = 0;
             bind.style.backgroundColor = new UITK.StyleColor(ButtonBg);
-            right.Add(bind);
+            row.Add(bind);
 
-            model.Dropdown = left;
             model.Row = row;
             _cmdRows.Add(model);
             _commandsScroll.Add(row);
@@ -853,13 +846,17 @@ namespace MyPuckMod.UI
         private void RefreshChips(CmdRow model)
         {
             model.Chips.Clear();
-            if (string.IsNullOrWhiteSpace(model.Chord)) return;
+            if (model.Chords == null || model.Chords.Count == 0) return;
 
-            model.Chips.Add(MakeChip(model.Chord, () =>
+            foreach (var chord in model.Chords.ToArray())
             {
-                model.Chord = "";
-                RefreshChips(model);
-            }));
+                var localChord = chord;
+                model.Chips.Add(MakeChip(localChord, () =>
+                {
+                    model.Chords.Remove(localChord);
+                    RefreshChips(model);
+                }));
+            }
         }
 
         private UITK.VisualElement MakeChip(string text, Action onRemove)
@@ -1002,16 +999,14 @@ namespace MyPuckMod.UI
                 var outBinds = new List<string>();
                 foreach (var row in _cmdRows)
                 {
-                    var selected = row.Dropdown?.value?.Trim();
-                    if (string.IsNullOrWhiteSpace(selected)) continue;
-
-                    string cmd;
-                    if (!LABEL_TO_COMMAND.TryGetValue(selected, out cmd))
-                        cmd = selected.StartsWith("/") ? selected : "/" + selected.TrimStart('/');
-
-                    var chord = row.Chord?.Trim();
-                    if (string.IsNullOrWhiteSpace(chord)) continue;
-                    outBinds.Add(cmd + ":" + chord);
+                    if (string.IsNullOrWhiteSpace(row.Command)) continue;
+                    if (row.Chords == null) continue;
+                    foreach (var chord in row.Chords)
+                    {
+                        var trimmed = chord?.Trim();
+                        if (string.IsNullOrWhiteSpace(trimmed)) continue;
+                        outBinds.Add(row.Command + ":" + trimmed);
+                    }
                 }
 
                 OWPKeybindManager.Config.commandBinds = outBinds;

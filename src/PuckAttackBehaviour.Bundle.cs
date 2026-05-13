@@ -8,8 +8,25 @@ namespace MyPuckMod
     /// </summary>
     public partial class PuckAttackBehaviour
     {
+        // Static cache for the loaded AssetBundle.  Unity refuses to load the
+        // same bundle file twice in a single process; without this, a disable
+        // → re-enable cycle silently produces a null bundle and the open
+        // world never re-spawns (which is why "the mod doesn't enable after
+        // disable").  Keeping a static reference means the second Awake just
+        // re-attaches the existing bundle and re-resolves prefab references.
+        private static AssetBundle _sharedBundle;
+
         void LoadBundle()
         {
+            // Reuse if we've already loaded the bundle this game session.
+            if (_sharedBundle != null)
+            {
+                bundle = _sharedBundle;
+                Debug.Log("[OWP] Reusing previously loaded asset bundle.");
+                LoadAssetsFromBundle();
+                return;
+            }
+
             string modPath = Path.GetDirectoryName(
                 System.Reflection.Assembly.GetExecutingAssembly().Location
             );
@@ -50,6 +67,7 @@ namespace MyPuckMod
                 return;
             }
 
+            _sharedBundle = bundle;
             Debug.Log("Bundle loaded successfully!");
             LoadAssetsFromBundle();
         }

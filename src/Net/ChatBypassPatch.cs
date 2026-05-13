@@ -5,21 +5,21 @@ using UnityEngine;
 namespace MyPuckMod.Net
 {
     /// <summary>
-    /// Reroute typed <c>/owp_*</c> chat messages through our CMM command
-    /// channel before they ever reach <c>ChatManager.Client_SendChatMessageRpc</c>.
+    /// Two-pronged fix for the "Chat disabled for 3 seconds" toasts that fire
+    /// when the player triggers chat-bound actions faster than the server's
+    /// 3-ticket bucket can refill:
     ///
-    /// Why: the server-side rate limiter ("Chat disabled for 3 seconds") fires
-    /// on the chat path regardless of payload, and the puck-bind commands
-    /// don't need to ride the chat bus.  The keybind sender (OWPUI) already
-    /// bypasses chat — this prefix covers the case where the user TYPES the
-    /// command into the chat box and still expects it to run.
+    ///   1. Client-side prefix on <c>ChatManager.Client_SendChatMessage</c>
+    ///      reroutes typed <c>/owp_*</c> commands through our CMM channel so
+    ///      they never round-trip via ChatManager at all.
     ///
-    /// Implemented as a prefix on the public client-side
-    /// <c>Client_SendChatMessage(string, bool, bool)</c> wrapper — that's the
-    /// last point the call is still local before the RPC marshals.  We swallow
-    /// the call (returning false from the prefix skips the original) so the
-    /// chat RPC is never sent, no ticket is consumed, and no chat-disabled
-    /// toast comes back.
+    ///   2. Server-side prefix on <c>Player.get_IsChatAvailable</c> forces
+    ///      the getter to always return true while the mod is active.  That
+    ///      neutralises the rate limiter for ALL chat (practice servers
+    ///      don't need anti-spam), so any path we missed in (1) still won't
+    ///      produce a chat-disabled toast.
+    ///
+    /// Both are reverted on <see cref="Disable"/>.
     /// </summary>
     public static class ChatBypassPatch
     {
@@ -37,18 +37,35 @@ namespace MyPuckMod.Net
                 if (_harmony == null)
                     _harmony = new Harmony(HARMONY_ID);
 
-                var target = AccessTools.Method(typeof(ChatManager), "Client_SendChatMessage",
+                // (1) Client-side reroute for typed /owp_* messages.
+                var clientSend = AccessTools.Method(typeof(ChatManager), "Client_SendChatMessage",
                     new Type[] { typeof(string), typeof(bool), typeof(bool) });
-                if (target == null)
+                if (clientSend != null)
                 {
-                    Debug.LogWarning("[OWP] ChatBypassPatch: ChatManager.Client_SendChatMessage not found — typed /owp_* will still hit chat rate limit.");
-                    return;
+                    var prefix = new HarmonyMethod(typeof(ChatBypassPatch), nameof(ClientSendPrefix));
+                    _harmony.Patch(clientSend, prefix: prefix);
+                    Debug.Log("[OWP] ChatBypassPatch: ChatManager.Client_SendChatMessage patched.");
+                }
+                else
+                {
+                    Debug.LogWarning("[OWP] ChatBypassPatch: ChatManager.Client_SendChatMessage not found.");
                 }
 
-                var prefix = new HarmonyMethod(typeof(ChatBypassPatch), nameof(InterceptPrefix));
-                _harmony.Patch(target, prefix: prefix);
+                // (2) Server-side rate-limit removal.  PropertyGetter resolves
+                // the compiler-generated <c>get_IsChatAvailable</c> for us.
+                var isChatAvailableGetter = AccessTools.PropertyGetter(typeof(Player), "IsChatAvailable");
+                if (isChatAvailableGetter != null)
+                {
+                    var prefix = new HarmonyMethod(typeof(ChatBypassPatch), nameof(IsChatAvailablePrefix));
+                    _harmony.Patch(isChatAvailableGetter, prefix: prefix);
+                    Debug.Log("[OWP] ChatBypassPatch: Player.IsChatAvailable forced true.");
+                }
+                else
+                {
+                    Debug.LogWarning("[OWP] ChatBypassPatch: Player.IsChatAvailable getter not found — chat rate limit may still fire.");
+                }
+
                 _patched = true;
-                Debug.Log("[OWP] ChatBypassPatch: typed /owp_* commands now reroute via CMM.");
             }
             catch (Exception ex)
             {
@@ -67,8 +84,10 @@ namespace MyPuckMod.Net
             _patched = false;
         }
 
+        // ── Prefixes ───────────────────────────────────────────────────
+
         // ReSharper disable once UnusedMember.Global
-        public static bool InterceptPrefix(string content)
+        public static bool ClientSendPrefix(string content)
         {
             if (string.IsNullOrEmpty(content)) return true;
 
@@ -78,8 +97,14 @@ namespace MyPuckMod.Net
                 catch (Exception ex) { Debug.LogWarning("[OWP] ChatBypassPatch reroute failed: " + ex.Message); }
                 return false; // skip the original — no chat RPC fires
             }
+            return true;
+        }
 
-            return true; // let normal chat flow through unchanged
+        // ReSharper disable once UnusedMember.Global
+        public static bool IsChatAvailablePrefix(ref bool __result)
+        {
+            __result = true;
+            return false; // skip the original getter
         }
     }
 }
