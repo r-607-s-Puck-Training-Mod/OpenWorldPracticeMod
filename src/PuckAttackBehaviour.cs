@@ -36,9 +36,27 @@ namespace MyPuckMod
         // Spawned game objects we own and clean up.  We split these so that
         // /co (clear) doesn't accidentally tear down the open world for
         // remote players still standing in it.
+        //
+        //   spawnedObjects        — server-side prop instances (have physics).
+        //   clientPropObjects     — visual-only prop instances spawned on pure
+        //                           clients from CMM PropSpawn broadcasts.
+        //   openWorldServerObjects / openWorldClientObjects — the level platform
+        //                           halves.
         public static List<GameObject> spawnedObjects = new List<GameObject>();
+        public static List<GameObject> clientPropObjects = new List<GameObject>();
         public static List<GameObject> openWorldServerObjects = new List<GameObject>();
         public static List<GameObject> openWorldClientObjects = new List<GameObject>();
+
+        // Per-prop network id used by CMM PropSpawn/PropMove so client visuals
+        // can be located by id when the server-side instance teleports.  Server
+        // increments at each spawn.  Cleared by /clearobjects on both sides.
+        public static ushort _nextPropId = 1;
+        public static readonly Dictionary<ushort, GameObject> clientPropById = new Dictionary<ushort, GameObject>();
+
+        // Static accessor so the CMM PropSpawn handler can resolve prefabs
+        // without having to walk the scene graph.  The controller is a
+        // singleton-by-construction in Mod.cs.
+        public static PuckAttackBehaviour Instance { get; private set; }
 
         // True once /openworld has been processed in this session.  We keep
         // the world persistent so multiple players can use it concurrently.
@@ -79,6 +97,7 @@ namespace MyPuckMod
         void Awake()
         {
             Debug.Log("PuckAttackBehaviour started");
+            Instance = this;
             LoadBundle();
 
             // NetworkBoundsPatch used to be installed here unconditionally.
@@ -318,6 +337,24 @@ namespace MyPuckMod
             {
                 OpenWorldNetworkSync.PendingClientLeave = false;
                 ApplyReturnClientSide();
+            }
+
+            // Drain prop-spawn queue + clear latch.  Done on the main thread
+            // so Instantiate() is safe; the CMM callbacks only enqueue.
+            while (OpenWorldNetworkSync.PendingPropSpawns.Count > 0)
+            {
+                var p = OpenWorldNetworkSync.PendingPropSpawns.Dequeue();
+                ApplyPropSpawnClientSide(p.Id, p.Type, p.Pos, p.Rot, p.Scale);
+            }
+            while (OpenWorldNetworkSync.PendingPropMoves.Count > 0)
+            {
+                var m = OpenWorldNetworkSync.PendingPropMoves.Dequeue();
+                ApplyPropMoveClientSide(m.Id, m.Pos, m.Rot);
+            }
+            if (OpenWorldNetworkSync.PendingPropClear)
+            {
+                OpenWorldNetworkSync.PendingPropClear = false;
+                ApplyPropClearClientSide();
             }
 
             // Periodic minimap re-assert.  Cheap (~2 calls/sec, each is a

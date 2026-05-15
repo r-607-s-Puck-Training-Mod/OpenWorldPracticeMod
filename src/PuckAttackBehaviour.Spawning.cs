@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Collections.Generic;
+using MyPuckMod.Net;
 using UnityEngine;
 
 namespace MyPuckMod
@@ -216,13 +217,34 @@ namespace MyPuckMod
             puckBody.AddForce(randomDirection * force, ForceMode.Impulse);
         }
 
-        // ── Practice prop spawners ─────────────────────────────────────
+        // ── Practice prop spawners (server-authored, CMM-replicated) ──
+        //
+        // Each spawner takes the caller's <see cref="Player"/> rather than
+        // reading the controller's local <c>playerBody</c>.  On a dedicated
+        // server the local playerBody resolves to whichever player Object.Find
+        // happened to land on first — wrong reference frame.  Using
+        // <c>caller.PlayerBody</c> makes /target / /szz / /gr drop the prop
+        // relative to the player who actually ran the command.
+        //
+        // After the server-side Instantiate (which carries the physics
+        // colliders) we broadcast a CMM <c>PropSpawn</c> so every remote
+        // client instantiates its own visual-only copy.  Without that, props
+        // only ever appeared on the host's machine; on a dedicated server
+        // nobody saw anything.
 
-        void SpawnZigzag()
+        Transform GetCallerTransform(Player caller) =>
+            caller != null && caller.PlayerBody != null ? caller.PlayerBody.transform : null;
+
+        // Allocate the next prop id.  Wraps around at ushort.MaxValue — fine
+        // for practice props that get cleared periodically.
+        ushort AllocPropId()
+        {
+            unchecked { return _nextPropId++; }
+        }
+
+        void SpawnZigzag(Player caller)
         {
             Debug.Log("SpawnZigzag called");
-
-            if (!IsWarmupByPuckCount()) return;
 
             if (zigzagPrefab == null)
             {
@@ -230,18 +252,15 @@ namespace MyPuckMod
                 return;
             }
 
-            InitializeIfNeeded();
-            if (!initialized) return;
+            var pb = GetCallerTransform(caller);
+            if (pb == null) return;
 
-            Vector3 spawnPos = playerBody.position;
-
-            if (Physics.Raycast(playerBody.position, Vector3.down, out RaycastHit hit, 10f))
+            Vector3 spawnPos = pb.position;
+            if (Physics.Raycast(pb.position, Vector3.down, out RaycastHit hit, 10f))
                 spawnPos = hit.point;
-
             spawnPos.y += 0.05f;
 
-            float playerYRotation = playerBody.transform.eulerAngles.y;
-            Quaternion rotation = Quaternion.Euler(0f, playerYRotation, 0f);
+            Quaternion rotation = Quaternion.Euler(0f, pb.eulerAngles.y, 0f);
 
             GameObject obj = Instantiate(zigzagPrefab, spawnPos, rotation);
             spawnedObjects.Add(obj);
@@ -253,10 +272,11 @@ namespace MyPuckMod
                 obj.transform.position -= new Vector3(0f, bottomOffset, 0f);
             }
 
-            Debug.Log("Zigzag spawned");
+            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.Zigzag, obj.transform.position, rotation, 1f);
+            Debug.Log("Zigzag spawned + broadcast.");
         }
 
-        void SpawnGridReference()
+        void SpawnGridReference(Player caller)
         {
             Debug.Log("SpawnGridReference called");
 
@@ -266,23 +286,21 @@ namespace MyPuckMod
                 return;
             }
 
-            InitializeIfNeeded();
-            if (!initialized) return;
+            var pb = GetCallerTransform(caller);
+            if (pb == null) return;
 
-            Vector3 spawnPos = playerBody.position;
-
-            if (Physics.Raycast(playerBody.position, Vector3.down, out RaycastHit hit, 10f))
+            Vector3 spawnPos = pb.position;
+            if (Physics.Raycast(pb.position, Vector3.down, out RaycastHit hit, 10f))
                 spawnPos = hit.point;
-
             spawnPos.y += 0.05f;
 
-            float playerYRotation = playerBody.transform.eulerAngles.y;
-            Quaternion rotation = Quaternion.Euler(0f, playerYRotation, 0f);
+            Quaternion rotation = Quaternion.Euler(0f, pb.eulerAngles.y, 0f);
 
             GameObject obj = Instantiate(gridReferencePrefab, spawnPos, rotation);
             spawnedObjects.Add(obj);
 
-            Debug.Log("GridReference spawned");
+            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.GridReference, spawnPos, rotation, 1f);
+            Debug.Log("GridReference spawned + broadcast.");
         }
 
         void ClearObjects()
@@ -292,9 +310,11 @@ namespace MyPuckMod
                 if (obj != null)
                     Destroy(obj);
             }
-
             spawnedObjects.Clear();
-            Debug.Log("All spawned objects cleared");
+
+            // Tell every remote client to drop their visual copies.
+            OpenWorldNetworkSync.BroadcastPropClear();
+            Debug.Log("All spawned objects cleared (+ PropClear broadcast).");
         }
 
         void SpawnPreset1()
@@ -309,13 +329,13 @@ namespace MyPuckMod
 
             Vector3 spawnPos = Vector3.zero;
             spawnPos.y = 0.05f;
-
-            Quaternion rotation = Quaternion.Euler(0f, 0f, 0f);
+            Quaternion rotation = Quaternion.identity;
 
             GameObject obj = Instantiate(preset1Prefab, spawnPos, rotation);
             spawnedObjects.Add(obj);
 
-            Debug.Log("ncPreset1 spawned at center");
+            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.Preset1, spawnPos, rotation, 1f);
+            Debug.Log("ncPreset1 spawned at center + broadcast.");
         }
 
         void SpawnPreset1C()
@@ -347,7 +367,8 @@ namespace MyPuckMod
             if (puckBody != null)
                 puckBody.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
 
-            Debug.Log("cPreset1 spawned with proper collisions");
+            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.Preset1C, spawnPos, Quaternion.identity, 1f);
+            Debug.Log("cPreset1 spawned + broadcast.");
         }
 
         /// <summary>
@@ -363,33 +384,46 @@ namespace MyPuckMod
         {
             int iceLayer = LayerMask.NameToLayer("Ice");
 
+            // ── Pass 1: add MeshColliders to any MeshFilter that doesn't ──
+            //   have one yet, configured for puck-bouncing (low friction,
+            //   light bounce, concave for accurate shape).
             MeshFilter[] meshes = obj.GetComponentsInChildren<MeshFilter>(true);
-
             foreach (MeshFilter mf in meshes)
             {
-                if (mf.sharedMesh == null)
-                    continue;
+                if (mf.sharedMesh == null) continue;
 
                 MeshCollider existing = mf.GetComponent<MeshCollider>();
+                if (existing != null) continue;
 
-                if (existing == null)
-                {
-                    MeshCollider col = mf.gameObject.AddComponent<MeshCollider>();
-                    col.sharedMesh = mf.sharedMesh;
-                    col.convex = false;
+                MeshCollider col = mf.gameObject.AddComponent<MeshCollider>();
+                col.sharedMesh = mf.sharedMesh;
+                col.convex = false;
 
-                    PhysicsMaterial bounceMat = new PhysicsMaterial();
-                    bounceMat.bounciness = 0.15f;
-                    bounceMat.bounceCombine = PhysicsMaterialCombine.Maximum;
-                    bounceMat.dynamicFriction = 0f;
-                    bounceMat.staticFriction = 0f;
-                    bounceMat.frictionCombine = PhysicsMaterialCombine.Minimum;
+                PhysicsMaterial bounceMat = new PhysicsMaterial();
+                bounceMat.bounciness = 0.15f;
+                bounceMat.bounceCombine = PhysicsMaterialCombine.Maximum;
+                bounceMat.dynamicFriction = 0f;
+                bounceMat.staticFriction = 0f;
+                bounceMat.frictionCombine = PhysicsMaterialCombine.Minimum;
+                col.material = bounceMat;
+            }
 
-                    col.material = bounceMat;
-
-                    if (iceLayer >= 0)
-                        mf.gameObject.layer = iceLayer;
-                }
+            // ── Pass 2: normalise EVERY collider in the prop hierarchy ──
+            //   regardless of whether we added it or it shipped from the
+            //   bundle.  The cgate / target / preset prefabs sometimes ship
+            //   their colliders flagged as triggers (or on a layer the puck
+            //   doesn't physically interact with) — the player still bumps
+            //   into them via character-controller pushback, but the puck
+            //   Rigidbody slides right through.  Force solid + Ice layer so
+            //   both player and puck collide consistently.
+            Collider[] cols = obj.GetComponentsInChildren<Collider>(true);
+            foreach (Collider c in cols)
+            {
+                if (c == null) continue;
+                c.isTrigger = false;
+                c.enabled = true;
+                if (iceLayer >= 0)
+                    c.gameObject.layer = iceLayer;
             }
         }
 
@@ -401,32 +435,28 @@ namespace MyPuckMod
                 col.enabled = true;
         }
 
-        void SpawnTarget(float scale)
+        void SpawnTarget(Player caller, float scale)
         {
             if (targetPrefab == null) return;
-            InitializeIfNeeded();
-            if (!initialized) return;
 
-            Vector3 forward = playerBody.transform.forward;
-            forward.y = 0f;
-            forward.Normalize();
+            var pb = GetCallerTransform(caller);
+            if (pb == null) return;
+            Rigidbody callerRb = caller.PlayerBody.GetComponent<Rigidbody>();
+
+            Vector3 forward = pb.forward; forward.y = 0f; forward.Normalize();
 
             float randomAngle = Random.Range(-60f, 60f);
             float baseDistance = Random.Range(10f, 25f);
-            float speedFactor = playerBody.linearVelocity.magnitude;
-            float extraDistance = speedFactor * 0.5f;
-            float randomDistance = baseDistance + extraDistance;
+            float speedFactor = callerRb != null ? callerRb.linearVelocity.magnitude : 0f;
+            float randomDistance = baseDistance + speedFactor * 0.5f;
 
-            Quaternion rot = Quaternion.Euler(0f, randomAngle, 0f);
-            Vector3 direction = rot * forward;
-
-            Vector3 spawnPos = playerBody.position + direction * randomDistance;
+            Vector3 direction = Quaternion.Euler(0f, randomAngle, 0f) * forward;
+            Vector3 spawnPos = pb.position + direction * randomDistance;
 
             if (Physics.Raycast(spawnPos + Vector3.up * 5f, Vector3.down, out RaycastHit hit, 20f))
                 spawnPos.y = hit.point.y + 0.05f;
             else
                 spawnPos.y = 0.05f;
-
             spawnPos = ClampToRink(spawnPos);
 
             GameObject obj = Instantiate(targetPrefab, spawnPos, Quaternion.identity);
@@ -444,15 +474,18 @@ namespace MyPuckMod
             }
 
             MovingTarget target = obj.AddComponent<MovingTarget>();
-            target.playerBody = playerBody;
+            target.playerBody = callerRb;
             target.mod = this;
+            ushort targetId = AllocPropId();
+            target.propId = targetId;
 
             currentTarget = obj;
 
-            Debug.Log("Target spawned inside court bounds");
+            OpenWorldNetworkSync.BroadcastPropSpawn(targetId, PropType.Target, spawnPos, Quaternion.identity, scale);
+            Debug.Log("Target spawned + broadcast (scale=" + scale + ", id=" + targetId + ").");
         }
 
-        void SpawnRandomGates()
+        void SpawnRandomGates(Player caller)
         {
             if (cgatePrefab == null || ncgatePrefab == null)
             {
@@ -460,21 +493,19 @@ namespace MyPuckMod
                 return;
             }
 
-            InitializeIfNeeded();
-            if (!initialized) return;
+            // Caller's altitude is just the raycast start point — fall back
+            // to 5m if the caller isn't resolvable so the function still works
+            // when invoked from contexts without a player ref.
+            float raycastY = (caller != null && caller.PlayerBody != null
+                ? caller.PlayerBody.transform.position.y
+                : 0f) + 5f;
 
-            float minX = -20f;
-            float maxX = 20f;
-            float minZ = -45f;
-            float maxZ = 45f;
-
+            float minX = -20f, maxX = 20f, minZ = -45f, maxZ = 45f;
             int gatesToSpawn = 100;
             float minSpacing = 3f;
 
             List<Vector3> placedPositions = new List<Vector3>();
-
-            int attempts = 0;
-            int maxAttempts = 500;
+            int attempts = 0, maxAttempts = 500;
 
             while (placedPositions.Count < gatesToSpawn && attempts < maxAttempts)
             {
@@ -482,8 +513,7 @@ namespace MyPuckMod
 
                 float x = Random.Range(minX, maxX);
                 float z = Random.Range(minZ, maxZ);
-
-                Vector3 spawnPos = new Vector3(x, playerBody.position.y + 5f, z);
+                Vector3 spawnPos = new Vector3(x, raycastY, z);
 
                 if (Physics.Raycast(spawnPos, Vector3.down, out RaycastHit hit, 20f))
                     spawnPos = hit.point + Vector3.up * 0.05f;
@@ -493,11 +523,7 @@ namespace MyPuckMod
                 bool tooClose = false;
                 foreach (Vector3 pos in placedPositions)
                 {
-                    if (Vector3.Distance(pos, spawnPos) < minSpacing)
-                    {
-                        tooClose = true;
-                        break;
-                    }
+                    if (Vector3.Distance(pos, spawnPos) < minSpacing) { tooClose = true; break; }
                 }
                 if (tooClose) continue;
 
@@ -505,9 +531,12 @@ namespace MyPuckMod
 
                 Quaternion rot = Quaternion.Euler(0f, Random.Range(0f, 360f), 0f);
 
+                // Dual-prefab pattern: cgate provides collision, ncgate the
+                // visual.  Bundle author owns the look — we just instantiate
+                // both at the spawn pose and let physics setup add what's
+                // missing on the cgate side.
                 GameObject cgate = Instantiate(cgatePrefab, spawnPos, rot);
                 spawnedObjects.Add(cgate);
-
                 GameObject ncgate = Instantiate(ncgatePrefab, spawnPos, rot);
                 spawnedObjects.Add(ncgate);
 
@@ -520,9 +549,73 @@ namespace MyPuckMod
                     rb.isKinematic = true;
                     rb.useGravity = false;
                 }
+
+                OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.CGate,  spawnPos, rot, 1f);
+                OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.NCGate, spawnPos, rot, 1f);
             }
 
-            Debug.Log("Spawned " + placedPositions.Count + " random gates");
+            Debug.Log("Spawned " + placedPositions.Count + " random gates (+ broadcast).");
+        }
+
+        // ── Client-side visual prop spawn / clear ──────────────────────
+        //
+        // CMM PropSpawn handler enqueues a payload; PuckAttackBehaviour.Update
+        // drains the queue and calls these on the main thread.  Visual-only:
+        // colliders + rigidbodies are stripped so the server's physics copy
+        // stays authoritative (no client-side ghost collisions).
+
+        internal void ApplyPropSpawnClientSide(ushort id, Net.PropType type, Vector3 pos, Quaternion rot, float scale)
+        {
+            GameObject prefab = ResolvePropPrefab(type);
+            if (prefab == null)
+            {
+                Debug.LogWarning("[OWP] ApplyPropSpawnClientSide: unknown prop type " + type);
+                return;
+            }
+
+            GameObject obj = Instantiate(prefab, pos, rot);
+            if (scale != 1f) obj.transform.localScale *= scale;
+
+            // Strip everything physics-related — server is authoritative.
+            foreach (var c in obj.GetComponentsInChildren<Collider>(true))
+                if (c != null) Destroy(c);
+            foreach (var rb in obj.GetComponentsInChildren<Rigidbody>(true))
+                if (rb != null) Destroy(rb);
+
+            clientPropObjects.Add(obj);
+            if (id != 0) clientPropById[id] = obj;
+        }
+
+        internal void ApplyPropMoveClientSide(ushort id, Vector3 pos, Quaternion rot)
+        {
+            if (id == 0) return;
+            if (!clientPropById.TryGetValue(id, out var obj) || obj == null) return;
+            obj.transform.position = pos;
+            obj.transform.rotation = rot;
+        }
+
+        internal void ApplyPropClearClientSide()
+        {
+            foreach (GameObject obj in clientPropObjects)
+                if (obj != null) Destroy(obj);
+            clientPropObjects.Clear();
+            clientPropById.Clear();
+            Debug.Log("[OWP] Visual props cleared (client side).");
+        }
+
+        private GameObject ResolvePropPrefab(Net.PropType type)
+        {
+            switch (type)
+            {
+                case Net.PropType.Zigzag:        return zigzagPrefab;
+                case Net.PropType.GridReference: return gridReferencePrefab;
+                case Net.PropType.Preset1:       return preset1Prefab;
+                case Net.PropType.Preset1C:      return preset1CPrefab;
+                case Net.PropType.Target:        return targetPrefab;
+                case Net.PropType.CGate:         return cgatePrefab;
+                case Net.PropType.NCGate:        return ncgatePrefab;
+                default: return null;
+            }
         }
     }
 }

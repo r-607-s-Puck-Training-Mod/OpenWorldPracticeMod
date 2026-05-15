@@ -13,6 +13,21 @@ namespace MyPuckMod.Net
     /// to send a tiny named message from server → all clients (and vice
     /// versa for handshake).
     /// </summary>
+    /// <summary>
+    /// Practice-prop type identifier carried in CMM prop-spawn payloads.
+    /// Byte-sized so the wire format stays compact (~33 bytes per spawn).
+    /// </summary>
+    public enum PropType : byte
+    {
+        Zigzag        = 1,
+        GridReference = 2,
+        Preset1       = 3,
+        Preset1C      = 4,
+        Target        = 5,
+        CGate         = 6,
+        NCGate        = 7,
+    }
+
     public static class OpenWorldNetworkSync
     {
         // Server → clients: "spawn the visual half of the open world".
@@ -27,6 +42,19 @@ namespace MyPuckMod.Net
         // gate ModPresence on receipt — vanilla servers never send this, so
         // the client stays inert.  Sent on OnClientConnectedCallback.
         private const string CMM_HELLO             = "OWPMOD/Hello";
+        // Server → clients: "instantiate a visual copy of this prop at this
+        // pos/rot/scale".  Server already instantiated its own physics-bearing
+        // copy locally; this lets every remote client render the prop.  Without
+        // this, /target / /p1 / /gr etc only appeared on the host machine —
+        // dedicated-server admins saw nothing at all.
+        private const string CMM_PROP_SPAWN        = "OWPMOD/PropSpawn";
+        // Server → clients: "destroy every visual prop you have".  Mirrors
+        // /clearobjects clearing the server-side list.
+        private const string CMM_PROP_CLEAR        = "OWPMOD/PropClear";
+        // Server → clients: "this prop you previously spawned has moved —
+        // update its transform".  Used by MovingTarget.Respawn so client
+        // visuals follow the authoritative server target after it teleports.
+        private const string CMM_PROP_MOVE         = "OWPMOD/PropMove";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -50,6 +78,32 @@ namespace MyPuckMod.Net
         // from a Netcode callback because we may not be on the main thread).
         public static bool PendingClientEnter;
         public static bool PendingClientLeave;
+
+        // Prop-spawn payloads received from CMM, drained on the main thread by
+        // PuckAttackBehaviour.Update so we don't instantiate from a Netcode
+        // callback (potentially off the main thread).  PendingPropClear is a
+        // simple latch since the client side is "destroy everything".
+        public struct PendingPropSpawn
+        {
+            public ushort   Id;
+            public PropType Type;
+            public Vector3  Pos;
+            public Quaternion Rot;
+            public float    Scale;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingPropSpawn> PendingPropSpawns
+            = new System.Collections.Generic.Queue<PendingPropSpawn>();
+
+        public struct PendingPropMove
+        {
+            public ushort     Id;
+            public Vector3    Pos;
+            public Quaternion Rot;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingPropMove> PendingPropMoves
+            = new System.Collections.Generic.Queue<PendingPropMove>();
+
+        public static bool PendingPropClear;
 
         // ────────────────────────────────────────────────────────────────
         // Lifecycle
@@ -91,8 +145,11 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE, OnLeaveMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_CMD,   OnCommandMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_HELLO,            OnHelloMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_PROP_SPAWN,       OnPropSpawnMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_PROP_CLEAR,       OnPropClearMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_PROP_MOVE,        OnPropMoveMessage);
                     _registered = true;
-                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello).");
+                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove).");
                 }
                 catch (Exception ex)
                 {
@@ -177,6 +234,9 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE);
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_CMD);
                 _cmm.UnregisterNamedMessageHandler(CMM_HELLO);
+                _cmm.UnregisterNamedMessageHandler(CMM_PROP_SPAWN);
+                _cmm.UnregisterNamedMessageHandler(CMM_PROP_CLEAR);
+                _cmm.UnregisterNamedMessageHandler(CMM_PROP_MOVE);
             }
             catch { }
             _registered = false;
@@ -320,6 +380,92 @@ namespace MyPuckMod.Net
             }
         }
 
+        /// <summary>
+        /// Server: tell every remote client to instantiate a visual copy of
+        /// <paramref name="propType"/> at the given pose/scale.  Server's own
+        /// physics-bearing instance already exists locally (instantiated
+        /// straight from the spawn command handler) — this is purely for
+        /// remote rendering.  Without this, /target / /p1 etc only appeared
+        /// on the host's machine.
+        /// </summary>
+        public static void BroadcastPropSpawn(ushort propId, PropType propType, Vector3 pos, Quaternion rot, float scale)
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            try
+            {
+                // 2 (id) + 1 (type) + 12 (pos) + 16 (rot) + 4 (scale) = 35 bytes, round to 64.
+                var writer = new FastBufferWriter(64, Allocator.Temp, 256);
+                try
+                {
+                    byte type = (byte)propType;
+                    writer.WriteValueSafe(propId);
+                    writer.WriteValueSafe(type);
+                    writer.WriteValueSafe(pos);
+                    writer.WriteValueSafe(rot);
+                    writer.WriteValueSafe(scale);
+                    cmm.SendNamedMessageToAll(CMM_PROP_SPAWN, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastPropSpawn failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server: notify clients that the prop with id <paramref name="propId"/>
+        /// has teleported to a new pose.  Fired by MovingTarget.Respawn so the
+        /// client visual follows the authoritative server target after a hit.
+        /// </summary>
+        public static void BroadcastPropMove(ushort propId, Vector3 pos, Quaternion rot)
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(64, Allocator.Temp, 256);
+                try
+                {
+                    writer.WriteValueSafe(propId);
+                    writer.WriteValueSafe(pos);
+                    writer.WriteValueSafe(rot);
+                    cmm.SendNamedMessageToAll(CMM_PROP_MOVE, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastPropMove failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>Server: tell every client to destroy their visual props.</summary>
+        public static void BroadcastPropClear()
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(1, Allocator.Temp);
+                cmm.SendNamedMessageToAll(CMM_PROP_CLEAR, writer);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastPropClear failed: " + ex.Message);
+            }
+        }
+
         // ────────────────────────────────────────────────────────────────
         // Client → server: /owp_* bind commands.  Bypasses ChatManager so
         // rapid keypress spam doesn't get throttled by the chat ticket bucket.
@@ -410,6 +556,63 @@ namespace MyPuckMod.Net
 
             if (string.IsNullOrEmpty(command)) return;
             PuckAttackBehaviour.HandleOwpBindCommand(command, senderId);
+        }
+
+        private static void OnPropSpawnMessage(ulong senderId, FastBufferReader reader)
+        {
+            // The server already instantiated its own physics-bearing copy
+            // straight from the spawn command handler.  On a host that same
+            // instantiate also covers the host's local rendering, so don't
+            // double-spawn.  Dedicated server has no UI to render to.
+            if (NetworkRoles.IsServer) return;
+
+            try
+            {
+                ushort id; byte typeByte; Vector3 pos; Quaternion rot; float scale;
+                reader.ReadValueSafe(out id);
+                reader.ReadValueSafe(out typeByte);
+                reader.ReadValueSafe(out pos);
+                reader.ReadValueSafe(out rot);
+                reader.ReadValueSafe(out scale);
+
+                PendingPropSpawns.Enqueue(new PendingPropSpawn
+                {
+                    Id    = id,
+                    Type  = (PropType)typeByte,
+                    Pos   = pos,
+                    Rot   = rot,
+                    Scale = scale,
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnPropSpawnMessage decode failed: " + ex.Message);
+            }
+        }
+
+        private static void OnPropMoveMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return;
+            try
+            {
+                ushort id; Vector3 pos; Quaternion rot;
+                reader.ReadValueSafe(out id);
+                reader.ReadValueSafe(out pos);
+                reader.ReadValueSafe(out rot);
+                PendingPropMoves.Enqueue(new PendingPropMove { Id = id, Pos = pos, Rot = rot });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnPropMoveMessage decode failed: " + ex.Message);
+            }
+        }
+
+        private static void OnPropClearMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Same client-only logic as PropSpawn — host already handled its
+            // own destroy when /clearobjects ran server-side.
+            if (NetworkRoles.IsServer) return;
+            PendingPropClear = true;
         }
 
         private static bool TryGetServerCmm(out CustomMessagingManager cmm, out NetworkManager nm)

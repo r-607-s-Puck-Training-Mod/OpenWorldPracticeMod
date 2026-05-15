@@ -6,6 +6,10 @@ namespace MyPuckMod
     {
         public Rigidbody playerBody;
         public PuckAttackBehaviour mod;
+        // Network id assigned by SpawnTarget.  Broadcasts a CMM PropMove with
+        // this id whenever Respawn fires so remote clients can locate the
+        // matching visual copy and follow it.  Zero = not networked.
+        public ushort propId;
         private bool clampEnabled = true;
 
         void OnCollisionEnter(Collision collision)
@@ -76,6 +80,12 @@ namespace MyPuckMod
             spawnPos = ClampToRink(spawnPos);
 
             transform.position = spawnPos;
+
+            // Replicate the teleport to every remote client so their visual
+            // copy follows.  Server-only no-op if we have no remote clients
+            // (BroadcastPropMove guards that internally).
+            if (propId != 0)
+                Net.OpenWorldNetworkSync.BroadcastPropMove(propId, transform.position, transform.rotation);
         }
 
         void Update()

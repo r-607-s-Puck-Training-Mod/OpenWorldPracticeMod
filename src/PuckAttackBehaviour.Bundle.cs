@@ -96,11 +96,16 @@ namespace MyPuckMod
                 if (assetName.Contains("target"))
                     targetPrefab = bundle.LoadAsset<GameObject>(asset);
 
-                if (assetName.Contains("cgate"))
-                    cgatePrefab = bundle.LoadAsset<GameObject>(asset);
-
+                // Order matters: "ncgate" contains "cgate" as a substring,
+                // so the bare cgate check would bind cgatePrefab to the
+                // ncgate asset on the second iteration.  That left both
+                // prefabs pointing to the no-collision variant — players
+                // bumped into the visual mesh, but the puck slid through
+                // because the actual collider-bearing cgate never loaded.
                 if (assetName.Contains("ncgate"))
                     ncgatePrefab = bundle.LoadAsset<GameObject>(asset);
+                else if (assetName.Contains("cgate"))
+                    cgatePrefab = bundle.LoadAsset<GameObject>(asset);
 
                 if (assetName.Contains("ncpreset1"))
                     preset1Prefab = bundle.LoadAsset<GameObject>(asset);

@@ -81,11 +81,6 @@ namespace MyPuckMod.Net
         }
         private static readonly Dictionary<int, VelocityState> _states = new Dictionary<int, VelocityState>();
 
-        // Diagnostics — rolling 5-second window.
-        private static int _ticksSeen;
-        private static int _ticksTweened;
-        private static float _nextStatusLog;
-
         public static void Enable()
         {
             Active = true;
@@ -154,9 +149,6 @@ namespace MyPuckMod.Net
             __state.Pos = t.position;
             __state.Rot = t.rotation;
             __state.Capture = true;
-
-            _ticksSeen++;
-            MaybeLogStatus();
         }
 
         // ReSharper disable once UnusedMember.Global
@@ -220,20 +212,6 @@ namespace MyPuckMod.Net
 
             t.DOMove(extrapolatedTarget, duration).SetEase(Ease.Linear);
             t.DORotateQuaternion(targetRot, duration).SetEase(Ease.Linear);
-
-            _ticksTweened++;
-        }
-
-        private static void MaybeLogStatus()
-        {
-            if (Time.unscaledTime < _nextStatusLog) return;
-            _nextStatusLog = Time.unscaledTime + 5f;
-            Debug.Log("[OWP] NetworkJitterFix: " + _ticksSeen + " ticks observed, "
-                      + _ticksTweened + " tweened in last 5s window, "
-                      + _states.Count + " objects tracked. "
-                      + "(0 ticks = host / no remote sync.)");
-            _ticksSeen = 0;
-            _ticksTweened = 0;
         }
     }
 }

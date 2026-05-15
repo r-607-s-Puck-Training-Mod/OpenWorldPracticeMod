@@ -37,6 +37,12 @@ namespace MyPuckMod
             // shouldn't be able to litter a server's open world with 100
             // gate prefabs or wipe out the admin's mid-drill setup, so all
             // of these go through the same gate.
+            //
+            // Resolve the caller's Player up-front: spawners use
+            // caller.PlayerBody for position so /target / /szz / /gr drop
+            // relative to the player who actually ran the command — not
+            // whatever player Object.FindObjectsByType happened to land on
+            // first when the server's local controller initialised.
             if (command == "/spawnzigzag" || command == "/szz" ||
                 command == "/p1"          ||
                 command == "/gr"          ||
@@ -50,18 +56,22 @@ namespace MyPuckMod
                     return;
                 }
 
-                if (command == "/spawnzigzag" || command == "/szz") SpawnZigzag();
+                var pmProps = MonoBehaviourSingleton<PlayerManager>.Instance;
+                Player callerProps = pmProps != null ? pmProps.GetPlayerByClientId(clientId) : null;
+
+                if (command == "/spawnzigzag" || command == "/szz") SpawnZigzag(callerProps);
                 else if (command == "/p1")                           { SpawnPreset1(); SpawnPreset1C(); }
-                else if (command == "/gr")                           SpawnGridReference();
-                else if (command == "/rg" || command == "/randomgates") SpawnRandomGates();
-                else if (command == "/targethard")                   SpawnTarget(1f);
-                else if (command == "/target")                       SpawnTarget(1.5f);
-                else if (command == "/targeteasy")                   SpawnTarget(2f);
+                else if (command == "/gr")                           SpawnGridReference(callerProps);
+                else if (command == "/rg" || command == "/randomgates") SpawnRandomGates(callerProps);
+                else if (command == "/targethard")                   SpawnTarget(callerProps, 1f);
+                else if (command == "/target")                       SpawnTarget(callerProps, 1.5f);
+                else if (command == "/targeteasy")                   SpawnTarget(callerProps, 2f);
                 else if (command == "/clearobjects" || command == "/co")
                 {
-                    // Open-world objects (server colliders + remote-client
-                    // visuals) survive so other players still in the open
-                    // world don't get yanked back.
+                    // Server-side props die here; the CMM PropClear broadcast
+                    // inside ClearObjects() tells every remote client to drop
+                    // their visual copies.  Open-world platforms survive so
+                    // other players still in the world don't get yanked back.
                     ClearObjects();
                     Debug.Log("ClearObjects command executed");
                 }
