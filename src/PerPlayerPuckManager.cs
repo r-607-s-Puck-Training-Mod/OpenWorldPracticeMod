@@ -373,5 +373,67 @@ namespace MyPuckMod
         }
 
         public static bool HasSpawnPoint(ulong clientId) => _savedPos.ContainsKey(clientId);
+
+        // ── Vanilla per-player spawn (Player.PlayerPosition) ───────────────
+
+        /// <summary>
+        /// Teleport <paramref name="player"/> to the spawn slot the game
+        /// assigns them via <see cref="Player.PlayerPosition"/>.  This is the
+        /// same anchor StandardGameMode uses on face-off
+        /// (Puck.decompiled.cs:78), so each player ends up at their team /
+        /// role spawn rather than the open-world centre.  No-op if the
+        /// player has no PlayerPosition (e.g. spectator) or no PlayerBody.
+        /// </summary>
+        public static void TeleportToPlayerPosition(Player player)
+        {
+            if (!NetworkRoles.IsServer || player == null || player.PlayerBody == null) return;
+            if (player.PlayerPosition == null || player.PlayerPosition.transform == null) return;
+
+            var pp = player.PlayerPosition.transform;
+            TeleportPlayerBody(player, pp.position, pp.rotation);
+        }
+
+        /// <summary>Teleport every connected non-replay player to their PlayerPosition.</summary>
+        public static void TeleportAllToPlayerPosition()
+        {
+            if (!NetworkRoles.IsServer) return;
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) return;
+            foreach (var p in pm.GetPlayers())
+            {
+                if (p == null) continue;
+                TeleportToPlayerPosition(p);
+            }
+        }
+
+        /// <summary>
+        /// Shared teleport helper — prefers PlayerBody.Server_Teleport via
+        /// reflection (resilient to signature churn) and falls back to a
+        /// direct rigidbody write.  Mirrors TryTeleportToSpawnPoint's path.
+        /// </summary>
+        private static void TeleportPlayerBody(Player player, Vector3 pos, Quaternion rot)
+        {
+            try
+            {
+                var mi = player.PlayerBody.GetType().GetMethod(
+                    "Server_Teleport",
+                    new[] { typeof(Vector3), typeof(Quaternion) });
+                if (mi != null)
+                {
+                    mi.Invoke(player.PlayerBody, new object[] { pos, rot });
+                    return;
+                }
+            }
+            catch { }
+
+            Rigidbody rb = player.PlayerBody.GetComponent<Rigidbody>();
+            if (rb != null)
+            {
+                rb.position = pos;
+                rb.rotation = rot;
+                rb.linearVelocity = Vector3.zero;
+                rb.angularVelocity = Vector3.zero;
+            }
+        }
     }
 }

@@ -79,7 +79,9 @@ namespace MyPuckMod.UI
             { "TELEPORT TO SPAWN", "/owp_tpspawn" },
 
             // Movement / scene
-            { "RETURN HOME",       "/return"      },
+            { "GO TO SPAWN",       "/spawnpoint"     },
+            { "RETURN TO RINK",    "/rinkreturn"     },
+            { "RETURN TO WORLD",   "/worldreturn"    },
 
             // Practice props (chat-routed; only fully visible on host)
             { "CLEAR PROPS",       "/clearobjects"},
@@ -103,7 +105,9 @@ namespace MyPuckMod.UI
             { "/owp_rhit",     "RANDOM HIT"        },
             { "/owp_setspawn", "SET SPAWN POINT"   },
             { "/owp_tpspawn",  "TELEPORT TO SPAWN" },
-            { "/return",       "RETURN HOME"       },
+            { "/spawnpoint",   "GO TO SPAWN"     },
+            { "/rinkreturn",   "RETURN TO RINK"  },
+            { "/worldreturn",  "RETURN TO WORLD" },
             { "/clearobjects", "CLEAR PROPS"       },
             { "/target",       "TARGET"            },
             { "/targeteasy",   "TARGET EASY"       },
@@ -120,7 +124,7 @@ namespace MyPuckMod.UI
             "HIGH PASS FWD", "HIGH PASS BACK",
             "LIFT PUCK", "RANDOM HIT",
             "SET SPAWN POINT", "TELEPORT TO SPAWN",
-            "RETURN HOME",
+            "GO TO SPAWN", "RETURN TO RINK", "RETURN TO WORLD",
             "CLEAR PROPS",
             "TARGET", "TARGET EASY", "TARGET HARD",
             "OBSTACLE COURSE", "GRID REFERENCE",
@@ -961,7 +965,9 @@ namespace MyPuckMod.UI
             AddHelpGroup("MOVEMENT");
             AddHelpRow("/owp_setspawn",  "Save current spot as your spawn point.");
             AddHelpRow("/owp_tpspawn",   "Teleport back to your saved spawn point.");
-            AddHelpRow("/return",        "Teleport back to original spawn.");
+            AddHelpRow("/spawnpoint",    "Teleport back to original spawn (keeps sun + lights).");
+            AddHelpRow("/rinkreturn",    "Admin/host: return to rink, tear down open-world visuals.");
+            AddHelpRow("/worldreturn",   "Admin/host: re-apply open-world visuals after /rinkreturn.");
 
             AddHelpGroup("PRACTICE PROPS");
             AddHelpRow("/p1",            "Spawn obstacle course preset.");

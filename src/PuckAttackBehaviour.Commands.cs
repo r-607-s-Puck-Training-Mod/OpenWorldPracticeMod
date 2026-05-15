@@ -31,48 +31,85 @@ namespace MyPuckMod
                 return;
             }
 
-            if (command == "/spawnzigzag" || command == "/szz")
-                SpawnZigzag();
-
-            if (command == "/p1")
+            // ── World-spawning props (admin / host only) ─────────────
+            // Every command in this block mutates the shared scene — adds or
+            // removes geometry every connected player sees.  Random users
+            // shouldn't be able to litter a server's open world with 100
+            // gate prefabs or wipe out the admin's mid-drill setup, so all
+            // of these go through the same gate.
+            if (command == "/spawnzigzag" || command == "/szz" ||
+                command == "/p1"          ||
+                command == "/gr"          ||
+                command == "/rg"          || command == "/randomgates" ||
+                command == "/targethard"  || command == "/target"      || command == "/targeteasy" ||
+                command == "/clearobjects"|| command == "/co")
             {
-                SpawnPreset1();
-                SpawnPreset1C();
+                if (!IsHostOrAdmin(clientId))
+                {
+                    SendOwpFeedback("Admin or host only", clientId);
+                    return;
+                }
+
+                if (command == "/spawnzigzag" || command == "/szz") SpawnZigzag();
+                else if (command == "/p1")                           { SpawnPreset1(); SpawnPreset1C(); }
+                else if (command == "/gr")                           SpawnGridReference();
+                else if (command == "/rg" || command == "/randomgates") SpawnRandomGates();
+                else if (command == "/targethard")                   SpawnTarget(1f);
+                else if (command == "/target")                       SpawnTarget(1.5f);
+                else if (command == "/targeteasy")                   SpawnTarget(2f);
+                else if (command == "/clearobjects" || command == "/co")
+                {
+                    // Open-world objects (server colliders + remote-client
+                    // visuals) survive so other players still in the open
+                    // world don't get yanked back.
+                    ClearObjects();
+                    Debug.Log("ClearObjects command executed");
+                }
             }
 
-            if (command == "/gr")
-                SpawnGridReference();
-
-            if (command == "/rg")
-                SpawnRandomGates();
-
-            if (command == "/randomgates")
-                SpawnRandomGates();
-
-            if (command == "/targethard")
-                SpawnTarget(1f);
-
-            if (command == "/target")
-                SpawnTarget(1.5f);
-
-            if (command == "/targeteasy")
-                SpawnTarget(2f);
-
-            if (command == "/clearobjects" || command == "/co")
+            if (command == "/rinkreturn")
             {
-                // Only clear the per-player practice props.  Open-world objects
-                // (server colliders + remote-client visuals) survive so other
-                // players still in the open world don't get yanked back.
-                ClearObjects();
-                Debug.Log("ClearObjects command executed");
-            }
-
-            if (command == "/return")
-            {
+                if (!IsHostOrAdmin(clientId))
+                {
+                    SendOwpFeedback("Admin or host only", clientId);
+                    return;
+                }
                 clampEnabled = true;
-                // Minimap stays hidden while the mod is enabled — see
-                // MinimapToggle (wired from Mod.OnEnable/OnDisable).
-                ReturnToSpawn();
+                // Order matters: tear the open world down (which re-enables
+                // the rink's Boards/Ice/Goal colliders via ArenaHider.RestoreAll
+                // on the server) BEFORE teleporting players to PlayerPosition.
+                // The previous order wrote teleport positions while rink
+                // colliders were still disabled — on the next physics tick
+                // the rigidbodies settled with no ice under them and the rink
+                // felt collisionless until something jolted them.
+                TeardownAndRestoreRink();
+                PerPlayerPuckManager.TeleportAllToPlayerPosition();
+            }
+
+            if (command == "/spawnpoint")
+            {
+                // Per-player teleport to the caller's PlayerPosition — leaves
+                // the open-world visuals (sun, platforms, lights) intact so
+                // the caller stays "in" the world.
+                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                Player caller = pm != null ? pm.GetPlayerByClientId(clientId) : null;
+                if (caller != null) PerPlayerPuckManager.TeleportToPlayerPosition(caller);
+            }
+
+            if (command == "/worldreturn")
+            {
+                if (!IsHostOrAdmin(clientId))
+                {
+                    SendOwpFeedback("Admin or host only", clientId);
+                    return;
+                }
+                clampEnabled = false;
+                // Spawn / re-arm the open world first (colliders + Enter
+                // broadcast on server, visuals on host) so when the teleport
+                // lands everyone they're settling onto the new platform
+                // colliders, not the rink that's about to vanish.
+                ReturnToOpenWorld();
+                PerPlayerPuckManager.TeleportAllToPlayerPosition();
             }
 
             if (command == "/modhelp")
@@ -93,7 +130,9 @@ R - Random Hit
 Z - Lift Puck
 CTRL+Tab - Set Spawn Point
 CTRL+CapsLock - Teleport to Spawn Point
-/return - teleport back to original spawn
+/spawnpoint - teleport to original spawn (keeps sun)
+/rinkreturn - admin/host: return to rink + restore visuals
+/worldreturn - admin/host: re-apply open world visuals
 !!Scroll Up In Chat To See Full Message!!";
 
                 SendChatMessage(helpMessage);
@@ -170,6 +209,62 @@ CTRL+CapsLock - Teleport to Spawn Point
             }
 
             if (feedback != null) SendOwpFeedback(feedback, clientId);
+        }
+
+        /// <summary>
+        /// Server-side permission gate.  True for the host (whose own client
+        /// is always clientId 0 in Unity Netcode), for any player whose
+        /// <c>Player.AdminLevel</c> NetworkVariable is &gt;= 1 (mod/admin/dev),
+        /// or — and this is the case that matters on dedicated servers — for
+        /// any player whose Steam ID is in the server's admin list (per
+        /// <c>AdminManager.IsSteamIdAdmin</c>).  On dedicated servers Puck
+        /// does NOT push the AdminLevel NetworkVariable; admin status lives
+        /// in admin_steam_ids.json and game code uses the steam-id check
+        /// (see ChatManagerController.cs:232).  Logs the result on denial.
+        /// </summary>
+        private static bool IsHostOrAdmin(ulong clientId)
+        {
+            if (clientId == 0UL) return true;
+
+            Player player = null;
+            int level = -1;
+            string steamId = null;
+            bool steamIdAdmin = false;
+
+            try
+            {
+                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                player = pm != null ? pm.GetPlayerByClientId(clientId) : null;
+
+                if (player != null)
+                {
+                    if (player.AdminLevel != null) level = player.AdminLevel.Value;
+                    if (level >= 1) return true;
+
+                    if (player.SteamId != null)
+                    {
+                        steamId = player.SteamId.Value.ToString();
+                        var sm = NetworkBehaviourSingleton<ServerManager>.Instance;
+                        var am = sm != null ? sm.AdminManager : null;
+                        if (am != null && !string.IsNullOrEmpty(steamId))
+                        {
+                            steamIdAdmin = am.IsSteamIdAdmin(steamId);
+                            if (steamIdAdmin) return true;
+                        }
+                    }
+                }
+
+                Debug.Log("[OWP] IsHostOrAdmin: clientId " + clientId
+                          + " denied — AdminLevel=" + level
+                          + ", steamId=" + (steamId ?? "null")
+                          + ", steamIdAdmin=" + steamIdAdmin
+                          + " (player=" + (player != null ? player.Username.Value.ToString() : "null") + ").");
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] IsHostOrAdmin lookup failed: " + ex.Message);
+            }
+            return false;
         }
 
         /// <summary>

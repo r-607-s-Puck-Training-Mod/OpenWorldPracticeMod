@@ -57,6 +57,7 @@ namespace MyPuckMod
             Net.ModPresence.Deactivate();
             Net.NetworkBoundsPatch.Disable();
             Net.NetworkSmoothingTweak.Restore();
+            Net.NetworkJitterFix.Disable();
             Net.AudioEnvironmentTweaks.Restore();
             Net.ArenaHider.RestoreAll();
             Net.OpenWorldNetworkSync.Shutdown();

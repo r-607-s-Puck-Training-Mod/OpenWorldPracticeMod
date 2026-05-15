@@ -212,9 +212,66 @@ namespace MyPuckMod.Net
             _disabledColliders.Clear();
             _disabledCloths.Clear();
 
-            if (rs + cs + cls > 0)
-                Debug.Log("[OWP] ArenaHider: restored " + rs + " renderer(s), "
-                          + cs + " collider(s), " + cls + " cloth(s).");
+            Debug.Log("[OWP] ArenaHider: restored " + rs + " renderer(s), "
+                      + cs + " collider(s), " + cls + " cloth(s).");
+        }
+
+        /// <summary>
+        /// Belt-and-suspenders sweep: scan the whole scene for any disabled
+        /// Boards/Ice-layer colliders (and any disabled Goal-child colliders)
+        /// and re-enable them, ignoring our own open-world platform GameObjects.
+        /// Catches the cases where <see cref="RestoreAll"/>'s tracking list got
+        /// cleared by a scene transition between <see cref="DisableColliders"/>
+        /// and the eventual restore — without this, players /rinkreturn back
+        /// to the rink and fall through the ice on a dedicated server.
+        /// </summary>
+        public static void ForceRestoreRinkColliders()
+        {
+            int boardsLayer = LayerMask.NameToLayer("Boards");
+            int iceLayer    = LayerMask.NameToLayer("Ice");
+
+            HashSet<int> ownIds = BuildOwnInstanceIdSet(
+                PuckAttackBehaviour.openWorldServerObjects,
+                PuckAttackBehaviour.openWorldClientObjects);
+
+            int reEnabled = 0;
+
+            // 1. Layer-based pass — re-enable anything on Boards/Ice that we
+            //    didn't author and that happens to be disabled.
+            foreach (var c in UnityEngine.Object.FindObjectsByType<Collider>(FindObjectsSortMode.None))
+            {
+                if (c == null) continue;
+                if (c.enabled) continue;
+                if (ownIds.Contains(c.gameObject.GetInstanceID())) continue;
+
+                int layer = c.gameObject.layer;
+                bool onTargetLayer =
+                    (boardsLayer >= 0 && layer == boardsLayer) ||
+                    (iceLayer    >= 0 && layer == iceLayer);
+                if (!onTargetLayer) continue;
+
+                c.enabled = true;
+                reEnabled++;
+            }
+
+            // 2. Goal-rooted colliders — same logic but checks the Goal
+            //    hierarchy explicitly since posts/triggers can live on layers
+            //    we don't target above.
+            foreach (var goal in UnityEngine.Object.FindObjectsByType<Goal>(FindObjectsSortMode.None))
+            {
+                if (goal == null) continue;
+                foreach (var c in goal.GetComponentsInChildren<Collider>(true))
+                {
+                    if (c == null) continue;
+                    if (c.enabled) continue;
+                    if (ownIds.Contains(c.gameObject.GetInstanceID())) continue;
+                    c.enabled = true;
+                    reEnabled++;
+                }
+            }
+
+            Debug.Log("[OWP] ArenaHider: ForceRestoreRinkColliders re-enabled "
+                      + reEnabled + " collider(s).");
         }
 
         // ── Internals ──────────────────────────────────────────────────

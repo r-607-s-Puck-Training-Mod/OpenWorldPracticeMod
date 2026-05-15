@@ -46,7 +46,6 @@ namespace MyPuckMod
         private static bool _openWorldSpawnedClient;
 
         // ── Player + puck refs ─────────────────────────────────────────
-        float warmupTimer = 0f;
         private Rigidbody puckBody;
         private Rigidbody playerBody;
         private bool scrollChatNextFrame = false;
@@ -55,15 +54,21 @@ namespace MyPuckMod
 
         // Spawn point handling moved to PerPlayerPuckManager (per-client, server-authoritative).
 
-        // Captured the very first spawn — used by /return.
+        // Captured the very first spawn — used by /rinkreturn and /spawnpoint.
         Vector3 originalSpawnPosition;
         Quaternion originalSpawnRotation;
         bool hasCapturedOriginalSpawn = false;
 
         // Chat / warmup helper state
         private GameObject currentTarget;
-        bool sentWarmupMessage = false;
-        bool timerRunning = true;
+
+        // One-shot welcome message state.  Fires on the transition into
+        // ModPresence.Active (i.e. join), not on warmup detection — so each
+        // player sees it exactly once per session join, regardless of puck
+        // count or warmup state.  Resets on Deactivate (disconnect) so a
+        // reconnect re-shows it.
+        private bool _modPresenceWasActive;
+        private bool _welcomeShown;
 
         // Event manager listeners
         private System.Action<Dictionary<string, object>> onSceneLoadedAction;
@@ -124,7 +129,7 @@ namespace MyPuckMod
             {
                 clampEnabled = true;
                 ReturnToSpawn();
-                Debug.Log("/return executed automatically on quit/disconnect");
+                Debug.Log("/rinkreturn executed automatically on quit/disconnect");
             }
         }
 
@@ -205,7 +210,7 @@ namespace MyPuckMod
             {
                 clampEnabled = true;
                 ReturnToSpawn();
-                Debug.Log("/return executed automatically on scene unload: " + scene.name);
+                Debug.Log("/rinkreturn executed automatically on scene unload: " + scene.name);
             }
         }
 
@@ -341,29 +346,35 @@ namespace MyPuckMod
                 }
             }
 
-            if (Net.ModPresence.Active && IsWarmupByPuckCount() && timerRunning)
+            // Per-join welcome.  Fires once on the transition false → true of
+            // ModPresence.Active (= this client just confirmed an OWP server,
+            // OR we just became the host).  Local UIChat write — never
+            // broadcast — so each player only ever sees their own copy.
+            // Waits for UIManager.Chat to be ready; without that guard a fast
+            // activation (host on scene load) would write before the chat UI
+            // is initialised and the message would be silently dropped.
+            bool active = Net.ModPresence.Active;
+            if (active && !_modPresenceWasActive)
             {
-                warmupTimer += Time.deltaTime;
+                _welcomeShown = false; // fresh join — re-arm the welcome
+            }
+            else if (!active && _modPresenceWasActive)
+            {
+                _welcomeShown = false; // disconnected — re-arm for the next session
+            }
+            _modPresenceWasActive = active;
 
-                if (!sentWarmupMessage && warmupTimer >= 5f)
+            if (active && !_welcomeShown)
+            {
+                var chat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
+                if (chat != null)
                 {
-                    SendChatMessage("🔴FROM r_607`s Puck Training Mod🔴");
-                    SendChatMessage("Type /modhelp for commands and hotkeys");
-                    SendChatMessage("WARNING /rg and /randomgates dont work as expected");
-
+                    SendChatMessage("Welcome to the open world practice!");
+                    SendChatMessage("Press F1 to open the UI");
                     Invoke(nameof(ScrollChatToBottom), 0.01f);
-                    sentWarmupMessage = true;
-                    Debug.Log("Warmup help message sent after 5 seconds");
+                    _welcomeShown = true;
+                    Debug.Log("[OWP] Welcome message shown (per-player local).");
                 }
-            }
-            else if (!timerRunning)
-            {
-                // Paused — do nothing.
-            }
-            else
-            {
-                warmupTimer = 0f;
-                sentWarmupMessage = false;
             }
 
             // Client-side key binds are handled by UI.OWPUI (via the

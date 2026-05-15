@@ -25,8 +25,8 @@ namespace MyPuckMod
     ///     (NetworkBoundsPatch handles the Harmony patch / field swap.)
     ///
     /// The world is persistent: /openworld is idempotent on the server, and
-    /// /return just teleports the caller back without tearing the world down,
-    /// so multiple players can share it concurrently on a dedicated server.
+    /// /rinkreturn just teleports the caller back without tearing the world
+    /// down, so multiple players can share it concurrently on a dedicated server.
     /// </summary>
     public partial class PuckAttackBehaviour
     {
@@ -167,15 +167,17 @@ namespace MyPuckMod
             GameObject obj = Instantiate(prefab, pos, rot);
             openWorldServerObjects.Add(obj);
 
-            // Strip renderers — they cost VRAM/CPU on a headless server and
-            // are pointless without a display.
-            if (NetworkRoles.IsDedicatedServer)
+            // Strip renderers on EVERY peer that runs the server — host
+            // included.  On a host, ApplyOpenWorldClientSide spawns dedicated
+            // visual-only copies, so the server objects don't need to render
+            // anything.  Leaving them on doubled the geometry (and lighting
+            // cost) for the host and made /rinkreturn look like it didn't do
+            // anything because the server copies stayed rendered after the
+            // client-side teardown.
+            Renderer[] renderers = obj.GetComponentsInChildren<Renderer>(true);
+            foreach (Renderer r in renderers)
             {
-                Renderer[] renderers = obj.GetComponentsInChildren<Renderer>(true);
-                foreach (Renderer r in renderers)
-                {
-                    if (r != null) r.enabled = false;
-                }
+                if (r != null) r.enabled = false;
             }
 
             // Ensure mesh colliders exist for every MeshFilter we find.
@@ -269,11 +271,19 @@ namespace MyPuckMod
             // Echo / muffled-sound fix from CompetitiveAdjustments.
             AudioEnvironmentTweaks.ExtendForOpenWorld();
 
-            // Force snapshot interpolation on so the wider precision grid's
-            // ~13 mm steps don't show as jitter on remote rigidbodies.  We
-            // hold the previous value and restore on /return / disable so
-            // the player's saved setting isn't trampled.
-            NetworkSmoothingTweak.EnableForOpenWorld();
+            // NetworkSmoothingTweak.EnableForOpenWorld() used to fire here to
+            // mask the open-world precision's ~13 mm grid steps.  Removed:
+            // the user prefers vanilla smoothing behavior (whatever they have
+            // configured in Puck's settings).  The Restore() calls on /rinkreturn
+            // and OnDisable remain as harmless no-ops in case it's ever
+            // re-enabled.
+
+            // PatchStickJiggle-style tween-on-snap: Harmony postfix on
+            // SynchronizedObject.OnClientTick that DOKill(false)s any in-flight
+            // tween and lerps from the current pose toward the new network
+            // target over serverDeltaTime.  Hides the 13 mm quantisation grid
+            // without flipping UseNetworkSmoothing.
+            NetworkJitterFix.Enable();
 
             Vector3 spawnPos = Vector3.zero;
             spawnPos.y = 0.05f;
@@ -294,8 +304,9 @@ namespace MyPuckMod
             }
             SpawnSunLight();
 
-            QualitySettings.realtimeReflectionProbes = true;
-            QualitySettings.pixelLightCount = 4;
+            // Bump reflection probes + pixel light count for the open world
+            // and remember the originals so /rinkreturn can restore them.
+            QualitySettingsTweak.EnableForOpenWorld();
 
             // Hide the base-game arena renderers locally so the platform isn't
             // overlapping ice/boards/hangar/crowd geometry, plus every Goal's
@@ -338,61 +349,155 @@ namespace MyPuckMod
             }
 
             ApplyLighting(obj);
+            ApplyDistanceCullingLOD(obj);
             return obj;
         }
 
+        // Cull threshold expressed as a fraction of screen height.  Renderers
+        // smaller than this on screen are skipped entirely.  Higher = more
+        // aggressive culling (more perf, more visible pops).  Kept very low
+        // (1%) so the pop boundary lives far enough out that the player
+        // doesn't visibly notice meshes appearing in front of them as they
+        // walk around — earlier 0.05 was too aggressive on the smaller
+        // upper-floor / tree meshes.
+        private const float OPEN_WORLD_LOD_CULL_THRESHOLD = 0.01f;
+
+        // Snow is authored as a single huge mesh, so the default threshold
+        // never trips — the mesh's screen footprint is always large.  Bump
+        // it so when the player wanders far enough that the snow plane
+        // projects small on screen, it culls out.
+        private const float OPEN_WORLD_LOD_SNOW_THRESHOLD = 0.30f;
+
+        /// <summary>
+        /// Adds a per-renderer LODGroup with one LOD entry and a cull
+        /// threshold so distant chunks of the open-world platform stop
+        /// rendering.  Skips the whole prefab if it already carries authored
+        /// LODGroups (don't fight what the artist set up).  Per-renderer is
+        /// chosen over a single root LODGroup so far-side meshes can cull
+        /// independently while the player stands on the near side.
+        /// </summary>
+        private static void ApplyDistanceCullingLOD(GameObject root)
+        {
+            if (root == null) return;
+
+            // Honor authored LOD if present anywhere in the hierarchy.
+            if (root.GetComponentInChildren<LODGroup>(true) != null)
+                return;
+
+            int added = 0;
+            int snowAdded = 0;
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                // Cloth / skinned / particle renderers can interact badly
+                // with LODGroup's bounds calc — keep it strictly to the
+                // mesh-driven kinds the platform actually uses.
+                if (!(r is MeshRenderer)) continue;
+
+                var go = r.gameObject;
+                if (go.GetComponent<LODGroup>() != null) continue;
+
+                bool isSnow = IsSnowRenderer(r);
+                float threshold = isSnow ? OPEN_WORLD_LOD_SNOW_THRESHOLD : OPEN_WORLD_LOD_CULL_THRESHOLD;
+
+                var lodGroup = go.AddComponent<LODGroup>();
+                var lod = new LOD(threshold, new Renderer[] { r });
+                lodGroup.SetLODs(new[] { lod });
+                lodGroup.RecalculateBounds();
+                // Cross-fade looks fine and avoids a hard pop at the cull
+                // boundary; the slight extra overdraw is cheaper than the
+                // pop being visible.
+                lodGroup.fadeMode = LODFadeMode.CrossFade;
+                added++;
+                if (isSnow) snowAdded++;
+            }
+
+            if (added > 0)
+                Debug.Log("[OWP] LOD: added " + added + " distance-cull LODGroup(s) on " + root.name
+                          + " (default=" + OPEN_WORLD_LOD_CULL_THRESHOLD
+                          + ", snow=" + OPEN_WORLD_LOD_SNOW_THRESHOLD
+                          + " on " + snowAdded + ").");
+        }
+
+        // Match "snow" anywhere up the transform chain so the snow mesh
+        // catches whether it's named on the renderer itself or on a parent.
+        private static bool IsSnowRenderer(Renderer r)
+        {
+            for (Transform t = r.transform; t != null; t = t.parent)
+            {
+                string n = t.name;
+                if (string.IsNullOrEmpty(n)) continue;
+                if (n.IndexOf("snow", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            return false;
+        }
+
         // ────────────────────────────────────────────────────────────────
-        // /return — teleport the caller back to the rink without disturbing
-        // other players who may still be in the open world.
+        // /rinkreturn — teleport the caller back to the rink and tear
+        // down the open-world view (sun, lights, scoreboard) without
+        // disturbing other players who may still be in the open world.
+        //
+        // /spawnpoint — teleport-only path that keeps sun + lights intact
+        // so the caller stays "in" the open world view.
         // ────────────────────────────────────────────────────────────────
 
-        void ReturnToSpawn()
+        bool TryTeleportToOriginalSpawn()
         {
             InitializeIfNeeded();
-            if (!initialized) return;
+            if (!initialized) return false;
 
             if (!hasCapturedOriginalSpawn)
             {
                 Debug.Log("Original spawn not captured yet!");
-                return;
+                return false;
             }
 
             playerBody.position = originalSpawnPosition;
             playerBody.rotation = originalSpawnRotation;
             playerBody.linearVelocity = Vector3.zero;
             playerBody.angularVelocity = Vector3.zero;
+            return true;
+        }
 
-            // Only clear THIS player's per-session practice props.  The
-            // open-world platforms (server colliders + client visuals) stay
-            // up so other players still standing on them are unaffected.
-            ClearObjects();
+        /// <summary>
+        /// Tears down the open world (server colliders + Leave broadcast +
+        /// local visuals).  The directional-light + scoreboard restore lives
+        /// inside <see cref="ApplyReturnClientSide"/> so dedicated-server
+        /// clients (who never run this method — they react to CMM Leave) get
+        /// the same toggle locally.
+        /// </summary>
+        public void TeardownAndRestoreRink()
+        {
+            TeardownOpenWorldInstance();
+            Debug.Log("Returned to rink (open world torn down).");
+        }
 
-            // Local sun is per-player too — kill ours, leave the open world's
-            // global sun alone (other players still see it).
-            if (sunLightObject != null)
-            {
-                Destroy(sunLightObject);
-                sunLightObject = null;
-            }
+        /// <summary>
+        /// Local-cleanup variant used on quit / scene unload.  Teleports the
+        /// host's local player back to the captured original spawn (direct
+        /// rigidbody write — works even after the network is torn down) and
+        /// then runs the full teardown.  /rinkreturn does NOT call this —
+        /// it does a per-player PlayerPosition teleport instead.
+        /// </summary>
+        void ReturnToSpawn()
+        {
+            if (!TryTeleportToOriginalSpawn()) return;
+            TeardownAndRestoreRink();
+        }
 
-            // Restore directional lights so the rink looks normal again.  We
-            // intentionally do not touch reverb / network precision because
-            // other players may still be in the open world.
-            Light[] allLights = Object.FindObjectsByType<Light>(FindObjectsSortMode.None);
-            foreach (Light l in allLights)
-            {
-                if (l.type == LightType.Directional)
-                    l.enabled = true;
-            }
-
-            Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
-            if (scoreboard != null)
-            {
-                scoreboard.TurnOn();
-                Debug.Log("Scoreboard turned back on");
-            }
-
-            Debug.Log("Returned to ORIGINAL spawn (open world left intact for other players).");
+        /// <summary>
+        /// /worldreturn — re-spawn the open world from scratch after a
+        /// previous /rinkreturn.  Server side respawns the platform colliders
+        /// and re-broadcasts CMM Enter so remote clients respawn their
+        /// visuals; host runs ApplyOpenWorldClientSide locally too.
+        /// </summary>
+        public void ReturnToOpenWorld()
+        {
+            // SpawnOpenWorld is idempotent: server side short-circuits and
+            // re-broadcasts Enter if the world is already up; client side
+            // short-circuits via _openWorldSpawnedClient.
+            SpawnOpenWorld();
         }
 
         /// <summary>
@@ -420,6 +525,24 @@ namespace MyPuckMod
                 openWorldServerObjects.Clear();
                 _openWorldSpawnedServer = false;
                 OpenWorldNetworkSync.ServerOpenWorldActive = false;
+
+                // Re-enable the rink colliders we disabled in
+                // SpawnOpenWorldServerSide (Boards/Ice/Goal layers via
+                // ArenaHider.DisableColliders).  Without this, on a pure
+                // dedicated server the rink stays collisionless after a
+                // /rinkreturn — players returning fall through the ice.
+                // ArenaHider tracks renderers + colliders separately and
+                // RestoreAll is safe to call when no renderers were hidden
+                // (server didn't run HideRenderers).
+                ArenaHider.RestoreAll();
+
+                // Tracked-restore can no-op when a scene transition between
+                // DisableColliders and now cleared the tracking list (the
+                // dedicated-server "player falls through the ice" bug).
+                // Sweep the current scene directly as a safety net — finds
+                // any Boards/Ice/Goal collider still disabled and re-enables
+                // it.  No-op when tracking is intact.
+                ArenaHider.ForceRestoreRinkColliders();
             }
 
             // Host case: ShouldRenderVisuals is true and we already cleaned up
@@ -457,8 +580,29 @@ namespace MyPuckMod
                 sunLightObject = null;
             }
 
+            // Re-enable the base-game directional lights + scoreboard that
+            // ApplyOpenWorldClientSide turned off on entry.  This lives here
+            // (not in TeardownAndRestoreRink) so dedicated-server clients —
+            // who only run ApplyReturnClientSide via the CMM Leave handler —
+            // get the toggle too.
+            Light[] allLights = Object.FindObjectsByType<Light>(FindObjectsSortMode.None);
+            foreach (Light l in allLights)
+            {
+                if (l.type == LightType.Directional)
+                    l.enabled = true;
+            }
+
+            Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
+            if (scoreboard != null)
+            {
+                scoreboard.TurnOn();
+                Debug.Log("Scoreboard turned back on");
+            }
+
             AudioEnvironmentTweaks.Restore();
             NetworkSmoothingTweak.Restore();
+            QualitySettingsTweak.Restore();
+            NetworkJitterFix.Disable();
 
             // Local renderers come back so the rink is visible again.  We do
             // not flip the server-side colliders here — that's handled when
@@ -466,6 +610,19 @@ namespace MyPuckMod
             ArenaHider.RestoreAll();
 
             _openWorldSpawnedClient = false;
+
+            // Destroy(obj) doesn't unload the cloned materials / textures /
+            // meshes those renderers referenced — they linger in the asset
+            // graph (and VRAM, including the normal maps) until something
+            // forces a sweep.  UnloadUnusedAssets is async; we don't need to
+            // wait for it.  Without this, /worldreturn → /rinkreturn cycles
+            // accumulate texture memory.
+            try { Resources.UnloadUnusedAssets(); }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] Resources.UnloadUnusedAssets failed: " + ex.Message);
+            }
+
             Debug.Log("[OWP] Open world visuals torn down (client side).");
         }
 
