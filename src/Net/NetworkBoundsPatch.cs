@@ -1,65 +1,51 @@
 using System;
-using System.Collections.Generic;
 using System.Reflection;
-using System.Reflection.Emit;
 using HarmonyLib;
-using Unity.Netcode;
 using UnityEngine;
 
 namespace MyPuckMod.Net
 {
     /// <summary>
     /// Extends Puck's network position quantisation so the open-world platform
-    /// (located ~200 m from origin) does not wrap around back to the rink.
+    /// reaches arbitrary distances from the rink without losing precision.
     ///
     /// Vanilla Puck quantises positions through SynchronizedObjectManager:
     ///     short encoded = (short)(position * 655f);
     /// shorts are signed 16-bit so the maximum representable position is
     ///     32767 / 655 ≈ 50 m
-    /// Anything beyond ~50 m wraps around (the "network loop" the player sees
-    /// when standing at x = 200 in the open world).  We swap the constant 655f
-    /// for our own static field whose value defaults to vanilla but switches to
-    /// 100f when the open world is active.  100f gives ~327 m of range, which
-    /// comfortably contains x = 200.
+    /// We Harmony-prefix both <c>EncodeSynchronizedObject</c> and
+    /// <c>DecodeSynchronizedObjectData</c>, write our own quantisation into
+    /// <c>__result</c>, and return false to skip the original body entirely.
+    /// Our prefix calls <see cref="ChunkRegistry"/>'s axis helpers, which
+    /// subtract / add a per-object chunk offset before / after the 16-bit
+    /// clamp.  Range becomes unlimited (well, ±4 km at chunk-index sbyte
+    /// resolution) at vanilla 1.5 mm precision.
     ///
-    /// CompetitiveAdjustments uses the same trick with its own field
-    /// (ArenaBoundsHelper.ActivePrecision).  When that mod is loaded we mirror
-    /// our value into its field too so the two mods agree on a single
-    /// quantisation factor.
+    /// CompetitiveAdjustments coexistence: that mod transpiles the same two
+    /// methods to swap 655f for its own field.  Because our prefix returns
+    /// false, the (transpiled) original body never executes — their IL
+    /// changes become inert.  We still mirror our chosen precision into
+    /// their <c>DashFallMod.ArenaBoundsHelper.ActivePrecision</c> field so
+    /// any unrelated code in their mod that reads the constant sees a
+    /// consistent value.
     /// </summary>
     public static class NetworkBoundsPatch
     {
-        // Vanilla constant in SynchronizedObjectManager.
+        // Vanilla constant in SynchronizedObjectManager.  The chunked mode
+        // keeps this value — the whole point of chunking is to retain the
+        // 1.5 mm grid that 655 gives you.
         private const float VANILLA_PRECISION = 655f;
 
-        // Precision used while the open world is active.
-        //
-        //   max representable position = 32767 / precision
-        //   grid step (visible jitter)  = 1 / precision
-        //
-        //   precision  range      step
-        //   ─────────  ─────────  ──────
-        //   655        ~50  m     1.5 mm   ← vanilla
-        //   300        ~109 m     3.3 mm   ← compadjust uses this
-        //   200        ~164 m     5.0 mm
-        //   100        ~327 m     10  mm
-        //   75         ~437 m     13  mm   ← current — wide bounds, lean on smoothing
-        //
-        // Range × precision is a fixed product (32767, the 16-bit short
-        // range), so we can't get both wide bounds AND dense grid without
-        // patching the wire format itself.  We picked range here and rely on
-        // NetworkSmoothingTweak to mask the resulting grid steps.
-        public const float OPEN_WORLD_PRECISION = 75f;
-
-        // Field read at runtime by the patched Encode/Decode methods.  Changing
-        // this value affects every subsequent network tick.
-        public static float ActivePrecision = VANILLA_PRECISION;
+        // Master switch — true once <see cref="EnableOpenWorldPrecision"/>
+        // has flipped chunking on.  Exposed publicly so call sites can
+        // branch on it (currently nothing reads it externally — kept as a
+        // hook for future toggles).
+        public static bool ChunksEnabled => ChunkRegistry.ChunksActive;
 
         private static Harmony _harmony;
         private static bool _patched;
 
-        // Reflection cache for the CompetitiveAdjustments field, if that mod
-        // happens to be loaded alongside us.
+        // Reflection cache for the CompetitiveAdjustments field.
         private static FieldInfo _compAdjustPrecisionField;
         private static bool _compAdjustLookupDone;
 
@@ -68,10 +54,11 @@ namespace MyPuckMod.Net
         // ──────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Apply the Harmony patches.  Safe to call repeatedly.  Should be called
-        /// from BOTH the server and the client because encode and decode share
-        /// the same constant — if either side runs vanilla while the other runs
-        /// patched, every networked position will appear scaled wrong.
+        /// Install the Harmony prefixes.  Safe to call repeatedly.  Should be
+        /// called from both server and client because encode/decode share a
+        /// single implementation — if either side runs vanilla / a different
+        /// mod's quantiser while the other runs patched, every networked
+        /// position will appear scaled or offset wrong.
         /// </summary>
         public static void EnsurePatched()
         {
@@ -87,16 +74,17 @@ namespace MyPuckMod.Net
 
                 if (encode == null || decode == null)
                 {
-                    Debug.LogWarning("[OWP] Could not find SynchronizedObjectManager encode/decode methods — network loop fix disabled.");
+                    Debug.LogWarning("[OWP] Could not find SynchronizedObjectManager encode/decode methods — chunked sync disabled.");
                     return;
                 }
 
-                var transpiler = new HarmonyMethod(typeof(NetworkBoundsPatch), nameof(PrecisionTranspiler));
-                _harmony.Patch(encode, transpiler: transpiler);
-                _harmony.Patch(decode, transpiler: transpiler);
+                _harmony.Patch(encode,
+                    prefix: new HarmonyMethod(typeof(NetworkBoundsPatch), nameof(EncodePrefix)));
+                _harmony.Patch(decode,
+                    prefix: new HarmonyMethod(typeof(NetworkBoundsPatch), nameof(DecodePrefix)));
 
                 _patched = true;
-                Debug.Log("[OWP] Network bounds Harmony patches applied (vanilla precision " + VANILLA_PRECISION + " is now configurable).");
+                Debug.Log("[OWP] NetworkBoundsPatch: full-replacement prefixes installed on EncodeSynchronizedObject / DecodeSynchronizedObjectData.");
             }
             catch (Exception ex)
             {
@@ -104,38 +92,53 @@ namespace MyPuckMod.Net
             }
         }
 
-        /// <summary>Switches the active precision so positions out to ~327 m are representable.</summary>
+        /// <summary>
+        /// Activate chunked sync mode.  Precision stays at 655 (the chunked
+        /// mode's whole purpose is to keep vanilla precision), per-object
+        /// offsets become live, and the server-side hysteresis sweep starts
+        /// announcing chunk changes.  Idempotent.
+        ///
+        /// CompetitiveAdjustments coexistence is transparent: our prefix
+        /// returns false so their transpiled body never runs, and we mirror
+        /// 655 into their precision field so any unrelated code reading that
+        /// constant in their mod stays consistent.
+        /// </summary>
         public static void EnableOpenWorldPrecision()
         {
             EnsurePatched();
-            ActivePrecision = OPEN_WORLD_PRECISION;
-            MirrorIntoCompAdjust(OPEN_WORLD_PRECISION);
-            Debug.Log($"[OWP] Network precision switched to {OPEN_WORLD_PRECISION} (open world range).");
+
+            ChunkRegistry.ActivePrecision = VANILLA_PRECISION;
+            ChunkRegistry.ChunksActive = true;
+            MirrorIntoCompAdjust(VANILLA_PRECISION);
+
+            ChunkSyncServer.Enable();
+            ChunkSyncClient.Enable();
+
+            Debug.Log("[OWP] Chunked network sync ACTIVE — precision " + VANILLA_PRECISION + " (1.5 mm grid), unlimited range.");
         }
 
-        /// <summary>Restores vanilla precision so the rink works at full fidelity.</summary>
+        /// <summary>Returns to vanilla precision with no chunking — used when leaving the open world.</summary>
         public static void RestoreVanillaPrecision()
         {
-            ActivePrecision = VANILLA_PRECISION;
+            ChunkSyncServer.Disable();
+            ChunkSyncClient.Disable();
+            ChunkRegistry.ChunksActive = false;
+            ChunkRegistry.Clear();
+            ChunkRegistry.ActivePrecision = VANILLA_PRECISION;
             MirrorIntoCompAdjust(VANILLA_PRECISION);
-            Debug.Log($"[OWP] Network precision restored to vanilla {VANILLA_PRECISION}.");
+            Debug.Log("[OWP] Network precision restored to vanilla " + VANILLA_PRECISION + " (chunks disabled).");
         }
 
-        /// <summary>
-        /// Removes the Harmony patches entirely.  Called from OnDisable.
-        /// Mirrors CompetitiveAdjustments.RemoveNetworkBoundsPatches: restore
-        /// unconditionally so we always clear our value out of the
-        /// CompetitiveAdjustments mirror field if it's loaded.
-        /// </summary>
+        /// <summary>Full teardown — unpatches Harmony and clears all state.</summary>
         public static void Disable()
         {
-            // 1. Reset our own field + the compadjust mirror first.  Doing
-            //    this before unpatch means any in-flight Encode/Decode call
-            //    sees vanilla precision immediately.
-            ActivePrecision = VANILLA_PRECISION;
+            ChunkSyncServer.Disable();
+            ChunkSyncClient.Disable();
+            ChunkRegistry.ChunksActive = false;
+            ChunkRegistry.Clear();
+            ChunkRegistry.ActivePrecision = VANILLA_PRECISION;
             MirrorIntoCompAdjust(VANILLA_PRECISION);
 
-            // 2. Unpatch Harmony so the IL goes back to the literal 655f.
             if (_harmony != null)
             {
                 try { _harmony.UnpatchSelf(); }
@@ -144,38 +147,70 @@ namespace MyPuckMod.Net
             }
 
             _patched = false;
-            Debug.Log($"[OWP] Network bounds patches removed; precision restored to vanilla {VANILLA_PRECISION}.");
+            Debug.Log("[OWP] NetworkBoundsPatch fully disabled.");
         }
 
         // ──────────────────────────────────────────────────────────────────
-        // Harmony transpiler
+        // Harmony prefixes — full-replacement encode / decode.
+        //
+        // Both methods are pure transforms with no side effects in the
+        // SynchronizedObjectManager itself.  We can replace them outright by
+        // writing __result and returning false; any other mod's transpiler
+        // on these methods becomes dead code.
+        //
+        // Rotation is quantised independently of position with a different
+        // constant (32767f) — we replicate that math verbatim.  Position
+        // goes through the chunk helpers so offsets are applied per axis.
         // ──────────────────────────────────────────────────────────────────
 
-        public static IEnumerable<CodeInstruction> PrecisionTranspiler(IEnumerable<CodeInstruction> instructions)
+        // ReSharper disable once UnusedMember.Global
+        public static bool EncodePrefix(
+            ulong networkObjectId,
+            Vector3 position,
+            Quaternion rotation,
+            ref System.ValueTuple<ushort, short[], short[]> __result)
         {
-            var precisionField = typeof(NetworkBoundsPatch).GetField(
-                nameof(ActivePrecision),
-                BindingFlags.Static | BindingFlags.Public);
+            ushort id = (ushort)networkObjectId;
 
-            int replaced = 0;
-            foreach (var instruction in instructions)
-            {
-                if (instruction.opcode == OpCodes.Ldc_R4
-                    && instruction.operand is float f
-                    && Mathf.Approximately(f, VANILLA_PRECISION)
-                    && precisionField != null)
-                {
-                    yield return new CodeInstruction(OpCodes.Ldsfld, precisionField);
-                    replaced++;
-                }
-                else
-                {
-                    yield return instruction;
-                }
-            }
+            short rx = (short)(rotation.x * 32767f);
+            short ry = (short)(rotation.y * 32767f);
+            short rz = (short)(rotation.z * 32767f);
+            short rw = (short)(rotation.w * 32767f);
 
-            if (replaced == 0)
-                Debug.LogWarning("[OWP] PrecisionTranspiler: no ldc.r4 655 instructions found — another mod may have already patched this method.");
+            short px = ChunkRegistry.EncodeX(position.x, id);
+            short py = ChunkRegistry.EncodeY(position.y);
+            short pz = ChunkRegistry.EncodeZ(position.z, id);
+
+            __result = new System.ValueTuple<ushort, short[], short[]>(
+                id,
+                new short[] { px, py, pz },
+                new short[] { rx, ry, rz, rw });
+
+            return false; // skip the original (possibly transpiled) body
+        }
+
+        // ReSharper disable once UnusedMember.Global
+        public static bool DecodePrefix(
+            SynchronizedObjectData synchronizedObjectData,
+            ref System.ValueTuple<ushort, Vector3, Quaternion> __result)
+        {
+            ushort id = synchronizedObjectData.NetworkObjectId;
+
+            float rx = synchronizedObjectData.Rx / 32767f;
+            float ry = synchronizedObjectData.Ry / 32767f;
+            float rz = synchronizedObjectData.Rz / 32767f;
+            float rw = synchronizedObjectData.Rw / 32767f;
+
+            float px = ChunkRegistry.DecodeX(synchronizedObjectData.X, id);
+            float py = ChunkRegistry.DecodeY(synchronizedObjectData.Y);
+            float pz = ChunkRegistry.DecodeZ(synchronizedObjectData.Z, id);
+
+            __result = new System.ValueTuple<ushort, Vector3, Quaternion>(
+                id,
+                new Vector3(px, py, pz),
+                new Quaternion(rx, ry, rz, rw));
+
+            return false;
         }
 
         // ──────────────────────────────────────────────────────────────────
@@ -190,7 +225,6 @@ namespace MyPuckMod.Net
             try
             {
                 _compAdjustPrecisionField.SetValue(null, value);
-                Debug.Log($"[OWP] Mirrored precision {value} into CompetitiveAdjustments.ArenaBoundsHelper.ActivePrecision.");
             }
             catch (Exception ex)
             {

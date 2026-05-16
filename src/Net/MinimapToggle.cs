@@ -67,11 +67,38 @@ namespace MyPuckMod.Net
             }
             else
             {
-                // Clear our direct display override first, then ask UIMinimap
-                // to Show via its normal path so SettingsManager checks run.
+                // Clear our direct display override.  Visibility is then
+                // dictated by whether we're in active play or the locker
+                // room / main menu — mirroring the game's own controllers
+                // (UIMinimapController.Event_OnShowMinimapChanged gates
+                // Show/Hide on Phase != LockerRoom).  Calling Show()
+                // unconditionally here was leaving the minimap visible
+                // in the locker room after a disconnect.
                 if (minimap.View != null)
                     minimap.View.style.display = DisplayStyle.Flex;
-                minimap.Show();
+
+                if (IsInLockerRoomOrMenu())
+                    minimap.Hide();
+                else
+                    minimap.Show();
+            }
+        }
+
+        // Match UIMinimapController's own visibility gating.  Wrapped in a
+        // try because GlobalStateManager / UIState are game-internal types
+        // that might change between Puck builds; returning "looks like a
+        // menu" on any reflection failure keeps us erring toward hidden,
+        // which is the safer default.
+        private static bool IsInLockerRoomOrMenu()
+        {
+            try
+            {
+                var uiState = GlobalStateManager.UIState;
+                return uiState.Phase == UIPhase.LockerRoom;
+            }
+            catch
+            {
+                return true;
             }
         }
 

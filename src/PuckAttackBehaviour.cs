@@ -207,10 +207,6 @@ namespace MyPuckMod
             // Tracked rink renderers/colliders belong to the unloaded scene —
             // forget them so the next level_default load walks fresh.
             Net.ArenaHider.RestoreAll();
-            // Same idea for the smoothing override: the next scene's
-            // SynchronizedObjectManager instance starts from the player's
-            // saved setting, so we need to capture that fresh on re-entry.
-            Net.NetworkSmoothingTweak.Restore();
         }
 
         private void RemoveSunlight()

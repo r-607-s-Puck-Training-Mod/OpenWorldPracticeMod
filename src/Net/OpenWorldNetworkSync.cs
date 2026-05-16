@@ -55,6 +55,10 @@ namespace MyPuckMod.Net
         // update its transform".  Used by MovingTarget.Respawn so client
         // visuals follow the authoritative server target after it teleports.
         private const string CMM_PROP_MOVE         = "OWPMOD/PropMove";
+        // Server → clients: per-object chunk offset announcements (single
+        // update or bulk snapshot).  Reliable; handled by ChunkSyncClient.
+        // Routed here so all CMM handler registration lives in one place.
+        private const string CMM_CHUNKS            = ChunkSyncServer.CmmName;
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -148,8 +152,9 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_SPAWN,       OnPropSpawnMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_CLEAR,       OnPropClearMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_MOVE,        OnPropMoveMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_CHUNKS,           ChunkSyncClient.OnChunkMessage);
                     _registered = true;
-                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove).");
+                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks).");
                 }
                 catch (Exception ex)
                 {
@@ -237,6 +242,7 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_SPAWN);
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_CLEAR);
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_MOVE);
+                _cmm.UnregisterNamedMessageHandler(CMM_CHUNKS);
             }
             catch { }
             _registered = false;

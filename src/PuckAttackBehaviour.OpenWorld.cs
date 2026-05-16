@@ -271,20 +271,6 @@ namespace MyPuckMod
             // Echo / muffled-sound fix from CompetitiveAdjustments.
             AudioEnvironmentTweaks.ExtendForOpenWorld();
 
-            // NetworkSmoothingTweak.EnableForOpenWorld() used to fire here to
-            // mask the open-world precision's ~13 mm grid steps.  Removed:
-            // the user prefers vanilla smoothing behavior (whatever they have
-            // configured in Puck's settings).  The Restore() calls on /rinkreturn
-            // and OnDisable remain as harmless no-ops in case it's ever
-            // re-enabled.
-
-            // PatchStickJiggle-style tween-on-snap: Harmony postfix on
-            // SynchronizedObject.OnClientTick that DOKill(false)s any in-flight
-            // tween and lerps from the current pose toward the new network
-            // target over serverDeltaTime.  Hides the 13 mm quantisation grid
-            // without flipping UseNetworkSmoothing.
-            NetworkJitterFix.Enable();
-
             Vector3 spawnPos = Vector3.zero;
             spawnPos.y = 0.05f;
             Quaternion spawnRot = Quaternion.identity;
@@ -600,9 +586,7 @@ namespace MyPuckMod
             }
 
             AudioEnvironmentTweaks.Restore();
-            NetworkSmoothingTweak.Restore();
             QualitySettingsTweak.Restore();
-            NetworkJitterFix.Disable();
 
             // Local renderers come back so the rink is visible again.  We do
             // not flip the server-side colliders here — that's handled when
