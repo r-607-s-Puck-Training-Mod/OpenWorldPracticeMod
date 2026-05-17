@@ -32,6 +32,7 @@ namespace MyPuckMod.Net
             MinimapToggle.Enable();
             WarmupPuckSuppressor.Enable();
             TimerPausePatch.Enable();
+            VotingDisablePatch.Enable();
             ChatBypassPatch.Enable();
             // Install the SynchronizedObjectManager transpiler.  Defaults to
             // vanilla precision so it's a no-op until /openworld asks for the
@@ -49,6 +50,7 @@ namespace MyPuckMod.Net
             MinimapToggle.Restore();
             WarmupPuckSuppressor.Disable();
             TimerPausePatch.Disable();
+            VotingDisablePatch.Disable();
             ChatBypassPatch.Disable();
             // Belt + braces: even if the IL patch lingers, force ActivePrecision
             // back to vanilla so the local encode/decode matches a vanilla

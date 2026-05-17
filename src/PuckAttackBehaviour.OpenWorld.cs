@@ -336,7 +336,55 @@ namespace MyPuckMod
 
             ApplyLighting(obj);
             ApplyDistanceCullingLOD(obj);
+            ApplyFrustumCulling(obj);
             return obj;
+        }
+
+        /// <summary>
+        /// Makes Unity's built-in view-frustum culling do its job on every
+        /// renderer in <paramref name="root"/>.  Two fixes:
+        ///   1. <see cref="SkinnedMeshRenderer.updateWhenOffscreen"/> defaults
+        ///      to <c>true</c> on a lot of authored prefabs, which forces the
+        ///      renderer to skip frustum culling and stay "always visible" for
+        ///      animation reasons.  We don't animate the platform geometry, so
+        ///      flipping it off lets the camera cull these meshes when off-screen.
+        ///   2. <see cref="Mesh.RecalculateBounds"/> on each MeshFilter mesh —
+        ///      bundled meshes occasionally ship with stale / over-large AABBs
+        ///      from the source authoring tool, which makes Unity think they're
+        ///      always in view.  Recalculating from vertex positions gives the
+        ///      culler a tight AABB to test against.  Idempotent.
+        /// Pairs with <see cref="ApplyDistanceCullingLOD"/>: that handles
+        /// distance/size culling; this fixes the directional (look-away) case.
+        /// </summary>
+        private static void ApplyFrustumCulling(GameObject root)
+        {
+            if (root == null) return;
+
+            int skinnedFixed = 0;
+            foreach (var smr in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                if (smr == null) continue;
+                if (smr.updateWhenOffscreen)
+                {
+                    smr.updateWhenOffscreen = false;
+                    skinnedFixed++;
+                }
+            }
+
+            int boundsRecalced = 0;
+            foreach (var mf in root.GetComponentsInChildren<MeshFilter>(true))
+            {
+                if (mf == null || mf.sharedMesh == null) continue;
+                // Cheap, idempotent — Mesh.RecalculateBounds rewrites the AABB
+                // from the vertex buffer.  Safe to call on a bundled mesh; the
+                // bundle's mesh is owned by this load, not the prefab asset.
+                try { mf.sharedMesh.RecalculateBounds(); boundsRecalced++; }
+                catch { }
+            }
+
+            if (skinnedFixed > 0 || boundsRecalced > 0)
+                Debug.Log("[OWP] FrustumCull: " + skinnedFixed + " skinned renderer(s) opted in, "
+                          + boundsRecalced + " mesh AABB(s) refreshed on " + root.name + ".");
         }
 
         // Cull threshold expressed as a fraction of screen height.  Renderers
