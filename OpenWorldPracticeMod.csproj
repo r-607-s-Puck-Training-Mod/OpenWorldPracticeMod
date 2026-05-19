@@ -21,6 +21,7 @@
   <Target Name="PostBuild" AfterTargets="Build">
     <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir)" />
     <Copy SourceFiles="C:\Users\Amiki\OneDrive\Desktop\Desk\Development\OpenWorldPracticeMod\OpenworldAssets\puckobjects" DestinationFolder="$(buildDir)" />
+    <Copy SourceFiles="C:\Users\Amiki\OneDrive\Desktop\Desk\Development\OpenWorldPracticeMod\OpenworldAssets\welcome.png" DestinationFolder="$(buildDir)" />
   </Target>
 
 </Project>

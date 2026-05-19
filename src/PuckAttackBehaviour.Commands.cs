@@ -222,19 +222,36 @@ CTRL+CapsLock - Teleport to Spawn Point
         }
 
         /// <summary>
+        /// Mod-author allowlist — these Steam IDs are always treated as admin
+        /// regardless of the server's admin_steam_ids.json or the player's
+        /// AdminLevel NetworkVariable.  Used to keep dev / co-author access
+        /// working on community servers that don't add us to their admin list.
+        /// </summary>
+        private static readonly System.Collections.Generic.HashSet<string> HARDCODED_ADMIN_STEAM_IDS
+            = new System.Collections.Generic.HashSet<string>
+            {
+                "76561198980566127",
+            };
+
+        /// <summary>
         /// Server-side permission gate.  True for the host (whose own client
         /// is always clientId 0 in Unity Netcode), for any player whose
         /// <c>Player.AdminLevel</c> NetworkVariable is &gt;= 1 (mod/admin/dev),
         /// or — and this is the case that matters on dedicated servers — for
         /// any player whose Steam ID is in the server's admin list (per
-        /// <c>AdminManager.IsSteamIdAdmin</c>).  On dedicated servers Puck
-        /// does NOT push the AdminLevel NetworkVariable; admin status lives
-        /// in admin_steam_ids.json and game code uses the steam-id check
-        /// (see ChatManagerController.cs:232).  Logs the result on denial.
+        /// <c>AdminManager.IsSteamIdAdmin</c>).  Plus the mod's own
+        /// <see cref="HARDCODED_ADMIN_STEAM_IDS"/> allowlist for dev access
+        /// regardless of server config.  On dedicated servers Puck does NOT
+        /// push the AdminLevel NetworkVariable; admin status lives in
+        /// admin_steam_ids.json and game code uses the steam-id check (see
+        /// ChatManagerController.cs:232).  Logs the result on denial.
         /// </summary>
         private static bool IsHostOrAdmin(ulong clientId)
         {
-            if (clientId == 0UL) return true;
+            // Use NetworkManager.ServerClientId rather than a hard-coded 0 — it
+            // is 0 today in Unity Netcode 1.x, but referencing the constant
+            // future-proofs against the enum ever changing.
+            if (clientId == Unity.Netcode.NetworkManager.ServerClientId) return true;
 
             Player player = null;
             int level = -1;
@@ -254,6 +271,14 @@ CTRL+CapsLock - Teleport to Spawn Point
                     if (player.SteamId != null)
                     {
                         steamId = player.SteamId.Value.ToString();
+
+                        // Mod-author allowlist takes precedence — works on
+                        // servers that don't have us listed in their admin
+                        // config file.
+                        if (!string.IsNullOrEmpty(steamId)
+                            && HARDCODED_ADMIN_STEAM_IDS.Contains(steamId))
+                            return true;
+
                         var sm = NetworkBehaviourSingleton<ServerManager>.Instance;
                         var am = sm != null ? sm.AdminManager : null;
                         if (am != null && !string.IsNullOrEmpty(steamId))

@@ -35,6 +35,11 @@ namespace MyPuckMod.Net
         private static Harmony _harmony;
         private static bool _intentHidden;
 
+        // Cached reference so the 2 Hz Apply() loop doesn't walk the whole
+        // scene graph every tick.  Unity-null on scene reload (the cached
+        // UIMinimap dies with the scene); we re-find on the next Apply().
+        private static UIMinimap _cachedMinimap;
+
         public static void Enable()
         {
             _intentHidden = true;
@@ -53,7 +58,13 @@ namespace MyPuckMod.Net
 
         private static void Apply()
         {
-            var minimap = UnityEngine.Object.FindFirstObjectByType<UIMinimap>(FindObjectsInactive.Include);
+            // Cache hit: avoid the FindFirstObjectByType scan (walks every
+            // GameObject in the scene) on the 2 Hz reapply path.  Cache is
+            // Unity-null after scene reload, so the != null guard naturally
+            // triggers a refresh.
+            if (_cachedMinimap == null)
+                _cachedMinimap = UnityEngine.Object.FindFirstObjectByType<UIMinimap>(FindObjectsInactive.Include);
+            var minimap = _cachedMinimap;
             if (minimap == null) return;
 
             if (_intentHidden)
@@ -67,20 +78,32 @@ namespace MyPuckMod.Net
             }
             else
             {
-                // Clear our direct display override.  Visibility is then
-                // dictated by whether we're in active play or the locker
-                // room / main menu — mirroring the game's own controllers
-                // (UIMinimapController.Event_OnShowMinimapChanged gates
-                // Show/Hide on Phase != LockerRoom).  Calling Show()
-                // unconditionally here was leaving the minimap visible
-                // in the locker room after a disconnect.
-                if (minimap.View != null)
-                    minimap.View.style.display = DisplayStyle.Flex;
-
+                // Restore path.  Mirror the game's own visibility gating
+                // (UIMinimapController.Event_OnShowMinimapChanged: hide in
+                // LockerRoom/menu, show in Playing).
+                //
+                // Do NOT pre-set display=Flex here: UIView.Hide() short-circuits
+                // when IsVisible is already false (which it is whenever Enable()
+                // left us hidden), and our previous "flip to Flex first, then
+                // Hide()" recipe stuck at Flex in that case — the bug where
+                // disabling the mod in the locker room popped the minimap.
+                // Write display directly based on intent so we don't depend on
+                // Hide()/Show() resetting it via OnIsVisibileChanged.
                 if (IsInLockerRoomOrMenu())
-                    minimap.Hide();
+                {
+                    if (minimap.View != null)
+                        minimap.View.style.display = DisplayStyle.None;
+                }
                 else
+                {
+                    // Playing phase: Show() flips IsVisible→true which
+                    // triggers OnIsVisibileChanged to set display=Flex.  The
+                    // explicit display write covers the case where IsVisible
+                    // was already true and Show() bailed.
                     minimap.Show();
+                    if (minimap.View != null)
+                        minimap.View.style.display = DisplayStyle.Flex;
+                }
             }
         }
 

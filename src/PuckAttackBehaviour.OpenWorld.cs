@@ -658,6 +658,39 @@ namespace MyPuckMod
             Debug.Log("[OWP] Open world visuals torn down (client side).");
         }
 
+        /// <summary>
+        /// Unconditional client-side visual cleanup.  Unlike
+        /// <see cref="ApplyReturnClientSide"/>, this runs regardless of the
+        /// <c>_openWorldSpawnedClient</c> flag — necessary because a scene
+        /// transition resets that flag before this can fire (e.g. on
+        /// disconnect from a modded server).  Idempotent: each step no-ops
+        /// when its target is already gone.
+        /// </summary>
+        public void CleanupLocalOpenWorldVisuals()
+        {
+            if (sunLightObject != null)
+            {
+                Destroy(sunLightObject);
+                sunLightObject = null;
+            }
+
+            foreach (GameObject obj in openWorldClientObjects)
+            {
+                if (obj != null) Destroy(obj);
+            }
+            openWorldClientObjects.Clear();
+
+            Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
+            if (scoreboard != null) scoreboard.TurnOn();
+
+            AudioEnvironmentTweaks.Restore();
+            QualitySettingsTweak.Restore();
+            ArenaHider.RestoreAll();
+
+            _openWorldSpawnedClient = false;
+            clampEnabled = true;
+        }
+
         // ────────────────────────────────────────────────────────────────
         // Coroutines + helpers
         // ────────────────────────────────────────────────────────────────
@@ -703,7 +736,11 @@ namespace MyPuckMod
             sunLightObject.transform.position = center;
             sunLightObject.transform.rotation = Quaternion.Euler(60f, 0f, 0f);
 
-            Object.DontDestroyOnLoad(sunLightObject);
+            // Scene-scoped on purpose: previously DontDestroyOnLoad, which
+            // caused the sun to survive disconnecting from an OWP server and
+            // keep casting shadows on the next (vanilla) server's scene.
+            // ApplyOpenWorldClientSide respawns it whenever the open world
+            // is re-entered, so persistence buys nothing.
             light.cullingMask = ~0;
 
             Debug.Log("Sun light spawned above course");

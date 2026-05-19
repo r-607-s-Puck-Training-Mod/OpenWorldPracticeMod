@@ -127,21 +127,42 @@ namespace MyPuckMod.Net
                 if (NameMatches(n, "rafter"))    return true;
                 if (NameMatches(n, "ceiling"))   return true;
                 if (NameMatches(n, "roof"))      return true;
-                // Catch scoreboards / overhead lights that aren't parented
-                // under the arena root (level_default places these as
-                // siblings).  Be conservative on "light" — only match the
-                // arena overhead lamps, not stray Light components on
-                // unrelated objects (those have a Light component, not a
-                // Renderer named "light", so this string match is fine).
                 if (NameMatches(n, "scoreboard")) return true;
-                if (NameMatches(n, "light"))      return true;
                 if (NameMatches(n, "lamp"))       return true;
+                // Arena overhead-light meshes.  Match prefixes (Light_, Lights_)
+                // and exact stems instead of bare "light" — substring would
+                // catch unrelated names like "highlight", "lightpole",
+                // "Spotlight*", or modded-map objects.
+                if (IsLightNodeName(n)) return true;
             }
             return false;
         }
 
         private static bool NameMatches(string name, string needle)
             => name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0;
+
+        // Word-stem-style match for "light" — bare substring would catch
+        // "highlight", "lightpole" etc. on a modded map.  We accept:
+        //   * the literal token "light" / "lights" (case-insensitive)
+        //   * prefixes followed by a separator: "Light_", "Lights_",
+        //     "Light.", "Light-", "Light "
+        // The Stadium overhead-light hierarchy in level_default uses
+        // "Lights" / "Light_*" naming per the decompile.
+        private static bool IsLightNodeName(string n)
+        {
+            if (string.IsNullOrEmpty(n)) return false;
+            if (n.Equals("light",  StringComparison.OrdinalIgnoreCase)) return true;
+            if (n.Equals("lights", StringComparison.OrdinalIgnoreCase)) return true;
+            if (StartsWithToken(n, "light_"))  return true;
+            if (StartsWithToken(n, "lights_")) return true;
+            if (StartsWithToken(n, "light."))  return true;
+            if (StartsWithToken(n, "light-"))  return true;
+            if (StartsWithToken(n, "light "))  return true;
+            return false;
+        }
+
+        private static bool StartsWithToken(string s, string token)
+            => s.StartsWith(token, StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
         /// Disable colliders on the "Boards" and "Ice" Unity layers across

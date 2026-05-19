@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.UIElements;
@@ -20,18 +21,33 @@ namespace MyPuckMod.UI
         private UITK.UIDocument _doc;
         private UITK.VisualElement _panel;
         private UITK.VisualElement _backdrop;
+        private UITK.VisualElement _welcomeSectionVE;
         private UITK.VisualElement _commandsSectionVE;
         private UITK.VisualElement _helpSectionVE;
         private UITK.ScrollView _commandsScroll;
+        private UITK.Button _tabWelcome;
         private UITK.Button _tabCommands;
         private UITK.Button _tabHelp;
         private UITK.VisualElement _captureOverlay;
         private UITK.Label _captureLabel;
 
+        // Singleton accessor — PuckAttackBehaviour uses this to auto-open the
+        // panel on the Welcome tab when a player joins an OWP server.
+        public static OWPUI Instance { get; private set; }
+
         private bool _isVisible;
         private bool _savedCursorState;
         private CursorLockMode _prevLockState = CursorLockMode.None;
         private bool _prevCursorVisible;
+
+        // Game-wide input suppression flag.  Setting UIState.IsMouseRequired=true
+        // gates PlayerInput.UpdateInputs and every InputAction handler in
+        // PlayerInput.cs (jump, twist, dash, stick raycast, move) on the
+        // !IsMouseRequired check, which is the game's intended pattern.  We
+        // capture the previous value so closing the panel doesn't blindly
+        // clear it when some other game UI was already holding it true.
+        private bool _prevIsMouseRequired;
+        private bool _savedMouseRequiredState;
 
         private bool _isCapturing;
         private UITK.Button _captureButton;
@@ -42,8 +58,14 @@ namespace MyPuckMod.UI
         private int _captureBestWeight;
         private OWPKeybindManager.KeyChord _captureBestChord;
 
-        private enum UiTab { Commands, Settings, Help }
-        private UiTab _activeTab = UiTab.Commands;
+        private enum UiTab { Welcome, Commands, Settings, Help }
+        private UiTab _activeTab = UiTab.Welcome;
+
+        // Cached welcome image — loaded once from disk and reused for the
+        // life of the session.  Texture2D is OK as a static cache because the
+        // controller GameObject is DontDestroyOnLoad and re-enabling the mod
+        // re-creates the OWPUI but reuses the same image bytes.
+        private static Texture2D _welcomeTexture;
 
         // SETTINGS tab references — built once, kept in sync with config.
         private UITK.VisualElement _settingsSectionVE;
@@ -170,7 +192,11 @@ namespace MyPuckMod.UI
 
         private static Font GetUIFont()
         {
+            // Cached Unity object may have been destroyed by a scene reload —
+            // Unity-null overload returns true in that case, so the != null
+            // guard naturally re-resolves below.
             if (_uiFont != null) return _uiFont;
+            _uiFont = null;
             try
             {
                 var uiManager = MonoBehaviourSingleton<UIManager>.Instance;
@@ -219,6 +245,11 @@ namespace MyPuckMod.UI
         }
 
         // ── Lifecycle ──────────────────────────────────────────────────
+        private void Awake()
+        {
+            Instance = this;
+        }
+
         private void Start()
         {
             // Skip UI on dedicated server (no display).
@@ -233,9 +264,24 @@ namespace MyPuckMod.UI
 
         private void OnDestroy()
         {
+            if (Instance == this) Instance = null;
             _panel?.RemoveFromHierarchy();
             _backdrop?.RemoveFromHierarchy();
             _captureOverlay?.RemoveFromHierarchy();
+        }
+
+        /// <summary>
+        /// Opens the panel on the Welcome tab.  Called from
+        /// <c>PuckAttackBehaviour</c> on the per-join welcome trigger, so
+        /// new players see the mod intro card the moment they connect.
+        /// Safe to call any time: no-op on dedicated server (the UI is
+        /// disabled there in <see cref="Start"/>).
+        /// </summary>
+        public void ShowOnWelcomeTab()
+        {
+            if (!enabled) return;
+            ShowUI();
+            ShowTab(UiTab.Welcome);
         }
 
         public void ToggleUI()
@@ -256,6 +302,8 @@ namespace MyPuckMod.UI
             UnityEngine.Cursor.lockState = CursorLockMode.None;
             UnityEngine.Cursor.visible = true;
 
+            SuppressPlayerInput();
+
             _backdrop.style.display = DisplayStyle.Flex;
             _panel.style.display    = DisplayStyle.Flex;
             _isVisible = true;
@@ -271,7 +319,57 @@ namespace MyPuckMod.UI
             _backdrop.style.display = DisplayStyle.None;
             _panel.style.display    = DisplayStyle.None;
             _isVisible = false;
+            // Restore IsMouseRequired BEFORE the cursor — the game pipes
+            // IsMouseRequired changes through ApplicationManager.SetMouseVisibility,
+            // which also writes cursor state.  Doing it first lets our explicit
+            // RestoreCursor have the final say.
+            RestorePlayerInput();
             RestoreCursor();
+        }
+
+        /// <summary>
+        /// Sets <c>GlobalStateManager.UIState.IsMouseRequired</c> to true so
+        /// the player's stick, movement, jump, twist, dash, blade-angle, slide,
+        /// sprint, talk and stop inputs all gate off (every action handler in
+        /// <c>PlayerInput.cs</c> checks <c>!IsMouseRequired</c>).  Snapshots
+        /// the previous value so close can restore — important if another
+        /// game UI was already holding the flag true when ours opened.
+        /// </summary>
+        private void SuppressPlayerInput()
+        {
+            try
+            {
+                _prevIsMouseRequired = GlobalStateManager.UIState.IsMouseRequired;
+                _savedMouseRequiredState = true;
+                if (!_prevIsMouseRequired)
+                {
+                    GlobalStateManager.SetUIState(new Dictionary<string, object>
+                    {
+                        { "isMouseRequired", true },
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SuppressPlayerInput failed: " + ex.Message);
+            }
+        }
+
+        private void RestorePlayerInput()
+        {
+            if (!_savedMouseRequiredState) return;
+            try
+            {
+                GlobalStateManager.SetUIState(new Dictionary<string, object>
+                {
+                    { "isMouseRequired", _prevIsMouseRequired },
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] RestorePlayerInput failed: " + ex.Message);
+            }
+            _savedMouseRequiredState = false;
         }
 
         private void RestoreCursor()
@@ -361,6 +459,22 @@ namespace MyPuckMod.UI
                 UnityEngine.Cursor.lockState = CursorLockMode.None;
             if (!UnityEngine.Cursor.visible)
                 UnityEngine.Cursor.visible = true;
+
+            // Re-assert input suppression every frame while the panel is up.
+            // UIManager.CheckMouseRequirement (called on registered UIView
+            // state changes) doesn't know about our panel and would reset
+            // IsMouseRequired to false if any vanilla view closed mid-session.
+            if (!GlobalStateManager.UIState.IsMouseRequired)
+            {
+                try
+                {
+                    GlobalStateManager.SetUIState(new Dictionary<string, object>
+                    {
+                        { "isMouseRequired", true },
+                    });
+                }
+                catch { }
+            }
         }
 
         // ── UI construction ────────────────────────────────────────────
@@ -454,12 +568,15 @@ namespace MyPuckMod.UI
                 _panel.Add(tabBar);
                 ForceUIFont(_panel);
 
+                _tabWelcome  = MakeTab("WELCOME",  () => ShowTab(UiTab.Welcome));
                 _tabCommands = MakeTab("COMMANDS", () => ShowTab(UiTab.Commands));
                 _tabSettings = MakeTab("SETTINGS", () => ShowTab(UiTab.Settings));
                 _tabHelp     = MakeTab("HELP",     () => ShowTab(UiTab.Help));
+                tabBar.Add(_tabWelcome);
                 tabBar.Add(_tabCommands);
                 tabBar.Add(_tabSettings);
                 tabBar.Add(_tabHelp);
+                AddTabHover(_tabWelcome,  () => _activeTab == UiTab.Welcome);
                 AddTabHover(_tabCommands, () => _activeTab == UiTab.Commands);
                 AddTabHover(_tabSettings, () => _activeTab == UiTab.Settings);
                 AddTabHover(_tabHelp,     () => _activeTab == UiTab.Help);
@@ -472,21 +589,40 @@ namespace MyPuckMod.UI
                 scroll.style.flexGrow = 1;
                 _panel.Add(scroll);
 
+                _welcomeSectionVE  = new UITK.VisualElement();
                 _commandsSectionVE = new UITK.VisualElement();
                 _settingsSectionVE = new UITK.VisualElement();
                 _helpSectionVE     = new UITK.VisualElement();
+                scroll.Add(_welcomeSectionVE);
                 scroll.Add(_commandsSectionVE);
                 scroll.Add(_settingsSectionVE);
                 scroll.Add(_helpSectionVE);
 
+                BuildWelcomeSection();
                 BuildCommandsSection();
                 BuildSettingsSection();
                 BuildHelpSection();
 
                 var footer = new UITK.VisualElement();
                 footer.style.flexDirection = UITK.FlexDirection.Row;
-                footer.style.justifyContent = UITK.Justify.FlexEnd;
+                footer.style.alignItems = UITK.Align.Center;
                 footer.style.marginTop = 8;
+
+                // Left side — Steam Workshop link.  Application.OpenURL on
+                // Windows hands the URL to the default browser via shell
+                // execute; Steam's browser protocol handler would take it from
+                // there too, but the https:// link works without it.
+                var workshop = MakeWorkshopButton("WORKSHOP PAGE", () =>
+                {
+                    try { Application.OpenURL("https://steamcommunity.com/sharedfiles/filedetails/?id=3675882707"); }
+                    catch (Exception ex) { Debug.LogWarning("[OWP] OpenURL failed: " + ex.Message); }
+                });
+                footer.Add(workshop);
+
+                // Flexible spacer pushes the reset/close cluster to the right.
+                var footerSpacer = new UITK.VisualElement();
+                footerSpacer.style.flexGrow = 1;
+                footer.Add(footerSpacer);
 
                 var reset = MakeFooterButton("RESET TO DEFAULT", () =>
                 {
@@ -506,7 +642,7 @@ namespace MyPuckMod.UI
                 footer.Add(close);
                 _panel.Add(footer);
 
-                ShowTab(UiTab.Commands);
+                ShowTab(UiTab.Welcome);
 
                 root.Add(_backdrop);
                 root.Add(_panel);
@@ -609,6 +745,49 @@ namespace MyPuckMod.UI
             return b;
         }
 
+        // Steam-blue palette for the workshop button — distinguishes the link
+        // CTA from the neutral RESET / CLOSE on the right.  Self-contained
+        // factory so the click-handler registration only happens once
+        // (the regular MakeFooterButton would Flashable() with the green
+        // accent tint, double-binding hover/leave/up callbacks).
+        private static readonly Color WorkshopBg     = (Color)new Color32(46, 78, 110, 255);
+        private static readonly Color WorkshopBorder = (Color)new Color32(102, 192, 244, 255);
+        private static readonly Color WorkshopAccent = (Color)new Color32(102, 192, 244, 255);
+
+        private UITK.Button MakeWorkshopButton(string text, Action onClick)
+        {
+            var b = new UITK.Button(onClick) { text = text.ToUpperInvariant() };
+            b.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            b.style.height = 42;
+            b.style.fontSize = 13;
+            b.style.unityFontStyleAndWeight = FontStyle.Bold;
+            b.style.letterSpacing = 2;
+            b.style.paddingLeft = 18; b.style.paddingRight = 18;
+            b.style.borderTopLeftRadius = BTN_RADIUS; b.style.borderTopRightRadius = BTN_RADIUS;
+            b.style.borderBottomLeftRadius = BTN_RADIUS; b.style.borderBottomRightRadius = BTN_RADIUS;
+            SetBorderWidth(b, 1f);
+            SetBorderColor(b, WorkshopBorder);
+            b.style.backgroundColor = new UITK.StyleColor(WorkshopBg);
+            b.style.color = TextPrimary;
+            ForceUIFont(b);
+
+            // Custom Flashable using the steam-blue accent so hover/click
+            // tints stay in the same color family as the base.
+            Color hoverBg = Lerp(WorkshopBg, WorkshopAccent, 0.45f);
+            Color flashBg = Lerp(WorkshopBg, WorkshopAccent, 0.7f);
+            bool hover = false, flashing = false;
+            void SetBase() { b.style.backgroundColor = new UITK.StyleColor(WorkshopBg); }
+            b.RegisterCallback<PointerEnterEvent>(_ => { hover = true;  b.style.backgroundColor = new UITK.StyleColor(hoverBg); });
+            b.RegisterCallback<PointerLeaveEvent>(_ => { hover = false; if (!flashing) SetBase(); });
+            b.RegisterCallback<PointerUpEvent>(_ =>
+            {
+                flashing = true;
+                b.style.backgroundColor = new UITK.StyleColor(flashBg);
+                b.schedule.Execute(() => { flashing = false; if (!hover) SetBase(); }).StartingIn(120);
+            });
+            return b;
+        }
+
         private UITK.Button MakeFooterButton(string text, Action onClick)
         {
             var b = new UITK.Button(onClick) { text = text.ToUpperInvariant() };
@@ -626,6 +805,158 @@ namespace MyPuckMod.UI
             ForceUIFont(b);
             AddButtonFlash(b);
             return b;
+        }
+
+        // ── WELCOME tab ────────────────────────────────────────────────
+        // Renders welcome.png from the mod folder.  If the file is missing,
+        // falls back to a styled text card so the tab still renders cleanly.
+        private void BuildWelcomeSection()
+        {
+            _welcomeSectionVE.Clear();
+            _welcomeSectionVE.style.flexDirection = UITK.FlexDirection.Column;
+            _welcomeSectionVE.style.alignItems = UITK.Align.Stretch;
+            _welcomeSectionVE.style.paddingTop = 0;
+            _welcomeSectionVE.style.paddingBottom = 0;
+
+            var tex = LoadWelcomeTexture();
+            if (tex != null)
+            {
+                // Frame clips the image to rounded corners and gives it a
+                // 1px accent border so its own black bezel doesn't blend
+                // into the dark panel.  Stretches to the full content width
+                // (no max-width cap) so the image fills as much of the tab
+                // as the source aspect allows.
+                var frame = new UITK.VisualElement();
+                frame.style.flexGrow = 1;
+                frame.style.borderTopLeftRadius = 10; frame.style.borderTopRightRadius = 10;
+                frame.style.borderBottomLeftRadius = 10; frame.style.borderBottomRightRadius = 10;
+                frame.style.overflow = UITK.Overflow.Hidden;
+                SetBorderWidth(frame, 1f);
+                SetBorderColor(frame, AccentDim);
+                frame.style.backgroundColor = new UITK.StyleColor(new Color32(12, 12, 14, 255));
+
+                var image = new UITK.VisualElement();
+                image.style.backgroundImage = new UITK.StyleBackground(tex);
+                // Background draws at element bounds — recompute height on
+                // resize so the source aspect is preserved without letterbox.
+                image.RegisterCallback<GeometryChangedEvent>(_ =>
+                {
+                    float w = image.resolvedStyle.width;
+                    if (w > 0 && tex.width > 0)
+                    {
+                        float aspect = (float)tex.height / tex.width;
+                        image.style.height = w * aspect;
+                    }
+                });
+                frame.Add(image);
+                _welcomeSectionVE.Add(frame);
+                return;
+            }
+
+            // Fallback when the PNG isn't shipped alongside the DLL — we
+            // still want the tab to be useful, so render the same content
+            // as styled labels.
+            var card = new UITK.VisualElement();
+            card.style.flexDirection = UITK.FlexDirection.Column;
+            card.style.backgroundColor = new UITK.StyleColor(RowBg);
+            card.style.paddingLeft = 24; card.style.paddingRight = 24;
+            card.style.paddingTop = 22;  card.style.paddingBottom = 22;
+            card.style.borderTopLeftRadius = 10; card.style.borderTopRightRadius = 10;
+            card.style.borderBottomLeftRadius = 10; card.style.borderBottomRightRadius = 10;
+
+            var title = new UITK.Label("WELCOME TO r_607's PUCK TRAINING MOD");
+            title.style.color = (Color)new Color32(220, 80, 80, 255);
+            title.style.fontSize = 24;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            title.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(title);
+            card.Add(title);
+
+            var credit = new UITK.Label("This Mod was created by r_607 and Amikiir");
+            credit.style.color = (Color)new Color32(200, 90, 90, 255);
+            credit.style.fontSize = 13;
+            credit.style.unityFontStyleAndWeight = FontStyle.Bold;
+            credit.style.marginTop = 4; credit.style.marginBottom = 18;
+            ForceUIFont(credit);
+            card.Add(credit);
+
+            void Line(string text, Color color, int marginBottom = 10)
+            {
+                var lbl = new UITK.Label(text);
+                lbl.style.color = color;
+                lbl.style.fontSize = 14;
+                lbl.style.unityFontStyleAndWeight = FontStyle.Bold;
+                lbl.style.marginBottom = marginBottom;
+                lbl.style.whiteSpace = UITK.WhiteSpace.Normal;
+                ForceUIFont(lbl);
+                card.Add(lbl);
+            }
+
+            Color orange = (Color)new Color32(230, 140, 60, 255);
+            Color blue   = (Color)new Color32(120, 180, 230, 255);
+
+            Line("Press F1 to Open the UI Menu", orange, 4);
+            Line("All Commands and Hotkeys can be Viewed and Rebinded via the UI Menu", orange, 18);
+            Line("Freely Explore This Frozen River and be as Creative as you wish.", orange, 18);
+            Line("Visit The Steam Workshop page for more info.", blue, 18);
+            Line("Please consider Giving the mod a Thumbs Up on the workshop page.", orange, 0);
+
+            _welcomeSectionVE.Add(card);
+        }
+
+        /// <summary>
+        /// Loads welcome.png from the mod's plugin directory once and caches
+        /// the resulting <see cref="Texture2D"/>.  Returns null (and logs a
+        /// warning) if the file isn't present — the welcome tab falls back to
+        /// a styled-text card in that case.
+        /// </summary>
+        private static Texture2D LoadWelcomeTexture()
+        {
+            if (_welcomeTexture != null) return _welcomeTexture;
+
+            try
+            {
+                string modPath = Path.GetDirectoryName(
+                    System.Reflection.Assembly.GetExecutingAssembly().Location);
+                if (string.IsNullOrEmpty(modPath)) return null;
+
+                string[] candidates =
+                {
+                    Path.Combine(modPath, "welcome.png"),
+                    Path.Combine(modPath, "Windows", "welcome.png"),
+                    Path.Combine(modPath, "Linux",   "welcome.png"),
+                };
+
+                foreach (var p in candidates)
+                {
+                    if (!File.Exists(p)) continue;
+                    byte[] bytes = File.ReadAllBytes(p);
+                    // mipChain=false / linear=false — these are UI assets, not
+                    // PBR textures; the default sRGB sampling renders them
+                    // exactly like the source file.
+                    var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                    tex.name = "OWP_WelcomeImage";
+                    tex.hideFlags = HideFlags.HideAndDontSave;
+                    if (tex.LoadImage(bytes))
+                    {
+                        _welcomeTexture = tex;
+                        Debug.Log("[OWP] Welcome image loaded from " + p
+                                  + " (" + tex.width + "x" + tex.height + ").");
+                        return _welcomeTexture;
+                    }
+                    Debug.LogWarning("[OWP] welcome.png found at " + p
+                                     + " but Texture2D.LoadImage failed.");
+                    UnityEngine.Object.Destroy(tex);
+                }
+
+                Debug.LogWarning("[OWP] welcome.png not found next to mod DLL — Welcome tab will use text fallback.");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] LoadWelcomeTexture failed: " + ex.Message);
+            }
+            return null;
         }
 
         // ── COMMANDS tab (rebindable) ──────────────────────────────────
@@ -1318,9 +1649,11 @@ namespace MyPuckMod.UI
         private void ShowTab(UiTab t)
         {
             _activeTab = t;
+            _welcomeSectionVE.style.display  = (t == UiTab.Welcome)  ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             _commandsSectionVE.style.display = (t == UiTab.Commands) ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             _settingsSectionVE.style.display = (t == UiTab.Settings) ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             _helpSectionVE.style.display     = (t == UiTab.Help)     ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            SetTabVisual(_tabWelcome,  _activeTab == UiTab.Welcome);
             SetTabVisual(_tabCommands, _activeTab == UiTab.Commands);
             SetTabVisual(_tabSettings, _activeTab == UiTab.Settings);
             SetTabVisual(_tabHelp,     _activeTab == UiTab.Help);

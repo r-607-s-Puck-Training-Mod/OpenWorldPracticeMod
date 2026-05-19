@@ -34,6 +34,7 @@ namespace MyPuckMod.Net
             TimerPausePatch.Enable();
             VotingDisablePatch.Enable();
             ChatBypassPatch.Enable();
+            UnlimitedSpawnsPatch.Enable();
             // Install the SynchronizedObjectManager transpiler.  Defaults to
             // vanilla precision so it's a no-op until /openworld asks for the
             // wide range; we still gate the install itself on ModPresence so a
@@ -47,11 +48,28 @@ namespace MyPuckMod.Net
             Active = false;
             Debug.Log("[OWP] ModPresence: INACTIVE (vanilla server or disconnected).");
 
+            // Tear down any lingering open-world visuals on this client.
+            // Without this, leaving an OWP server (which fired Enter and
+            // spawned the sun + platforms) and joining a vanilla one could
+            // leave the directional sun + scoreboard-off state bleeding into
+            // the new session — bug report: r607 ponce → vanilla still had
+            // the open-world shadows until the game restarted.
+            var pab = PuckAttackBehaviour.Instance;
+            if (pab != null)
+            {
+                try { pab.CleanupLocalOpenWorldVisuals(); }
+                catch (System.Exception ex)
+                {
+                    Debug.LogWarning("[OWP] ModPresence.Deactivate: client visual cleanup failed: " + ex.Message);
+                }
+            }
+
             MinimapToggle.Restore();
             WarmupPuckSuppressor.Disable();
             TimerPausePatch.Disable();
             VotingDisablePatch.Disable();
             ChatBypassPatch.Disable();
+            UnlimitedSpawnsPatch.Disable();
             // Belt + braces: even if the IL patch lingers, force ActivePrecision
             // back to vanilla so the local encode/decode matches a vanilla
             // server's encode/decode if we just disconnected from a modded one.

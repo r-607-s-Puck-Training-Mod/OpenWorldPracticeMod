@@ -123,7 +123,18 @@ namespace MyPuckMod
                 spawnPos += playerForward * speedBonus;
             }
 
-            spawnPos.y = 0.2f;
+            // Find ground at the proposed XZ.  Hardcoded Y=0.2 worked on the
+            // rink (player feet ≈ 0) but on the open-world platforms the
+            // walkable surface sits well above Y=0, so the legacy line
+            // buried the puck underneath the platform mesh.  Raycast pattern
+            // mirrors SpawnPuckInFront / SpawnTarget elsewhere in this file.
+            {
+                Vector3 origin = new Vector3(spawnPos.x, playerBody.position.y + 5f, spawnPos.z);
+                if (Physics.Raycast(origin, Vector3.down, out RaycastHit groundHit, 20f))
+                    spawnPos.y = groundHit.point.y + 0.2f;
+                else
+                    spawnPos.y = playerBody.position.y + 0.2f;
+            }
             spawnPos = ClampToRink(spawnPos);
 
             puckBody.position = spawnPos;

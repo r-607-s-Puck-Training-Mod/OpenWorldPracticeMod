@@ -38,6 +38,18 @@ namespace MyPuckMod.Net
         {
             if (NetworkRoles.IsDedicatedServer) return; // server has no audio
 
+            // Scene unload destroys the cached zone (Unity-null).  Forget the
+            // stale "originals" — they belonged to a different AudioReverbZone
+            // instance — so the freshly-found zone's defaults get captured
+            // correctly on the re-find below.  Without this, Restore() would
+            // write the *previous* zone's originals into the new zone.
+            if (_cachedZone == null && _modified)
+            {
+                _modified = false;
+                _originalMinDistance = -1f;
+                _originalMaxDistance = -1f;
+            }
+
             if (_cachedZone == null)
                 _cachedZone = Resources.FindObjectsOfTypeAll<AudioReverbZone>()
                     .FirstOrDefault(z => z != null && z.gameObject.scene.IsValid());

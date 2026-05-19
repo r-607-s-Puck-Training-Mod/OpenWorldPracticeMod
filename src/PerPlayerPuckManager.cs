@@ -27,6 +27,7 @@ namespace MyPuckMod
 
         private static Action<Dictionary<string, object>> _onPlayerAdded;
         private static Action<Dictionary<string, object>> _onPlayerRemoved;
+        private static Action<Dictionary<string, object>> _onSceneLoaded;
         private static bool _hooked;
 
         // ── Lifecycle ──────────────────────────────────────────────────
@@ -36,8 +37,10 @@ namespace MyPuckMod
             if (_hooked) return;
             _onPlayerAdded   = OnPlayerAdded;
             _onPlayerRemoved = OnPlayerRemoved;
+            _onSceneLoaded   = OnSceneLoaded;
             EventManager.AddEventListener("Event_Everyone_OnPlayerAdded",   _onPlayerAdded);
             EventManager.AddEventListener("Event_Everyone_OnPlayerRemoved", _onPlayerRemoved);
+            EventManager.AddEventListener("Event_OnSceneLoaded",            _onSceneLoaded);
             _hooked = true;
             Debug.Log("[OWP] PerPlayerPuckManager initialized.");
         }
@@ -47,6 +50,7 @@ namespace MyPuckMod
             if (!_hooked) return;
             try { EventManager.RemoveEventListener("Event_Everyone_OnPlayerAdded",   _onPlayerAdded); }   catch { }
             try { EventManager.RemoveEventListener("Event_Everyone_OnPlayerRemoved", _onPlayerRemoved); } catch { }
+            try { EventManager.RemoveEventListener("Event_OnSceneLoaded",            _onSceneLoaded); }   catch { }
             _hooked = false;
 
             // Server: despawn every tracked puck.
@@ -78,6 +82,28 @@ namespace MyPuckMod
             if (player == null || player.IsReplay.Value) return;
 
             EnsurePuckFor(player);
+        }
+
+        // Scene reload destroys all spawned Pucks.  Our dict would otherwise
+        // accumulate Unity-null entries forever — EnsurePuckFor's null check
+        // means lookups still re-spawn correctly, but the dict grows
+        // monotonically over a long session.  Wipe it on scene change so the
+        // table reflects reality.  Saved spawn points are *not* cleared:
+        // PlayerPosition transforms live in the next scene's hierarchy and
+        // SetSpawnPoint captures positions in world space — survivable.
+        private static void OnSceneLoaded(Dictionary<string, object> msg)
+        {
+            if (_pucks.Count == 0) return;
+            int dropped = 0;
+            // Drop only Unity-null entries.  Live pucks across scene reloads
+            // are rare (scene reload generally destroys NetworkObjects) but
+            // not impossible on host migration; leave those alone.
+            var stale = new List<ulong>();
+            foreach (var kvp in _pucks)
+                if (kvp.Value == null) stale.Add(kvp.Key);
+            foreach (var id in stale) { _pucks.Remove(id); dropped++; }
+            if (dropped > 0)
+                Debug.Log("[OWP] PerPlayerPuckManager: dropped " + dropped + " stale puck entries on scene load.");
         }
 
         private static void OnPlayerRemoved(Dictionary<string, object> msg)
@@ -290,7 +316,22 @@ namespace MyPuckMod
             if (fromFront)
                 spawnPos += playerForward * (playerSpeed * 0.75f);
 
-            spawnPos.y = 0.2f;
+            // Find the ground at the proposed spawn XZ.  The old line
+            //     spawnPos.y = 0.2f;
+            // hardcoded the puck Y just above the rink ice, but on the
+            // open-world platforms the walkable surface is well above
+            // Y=0 — that left the aerial-pass puck buried underneath the
+            // platform mesh.  Raycast down from above the player's height
+            // and seat the puck on whatever surface is found.  Falls back
+            // to player Y + small offset when the raycast misses (e.g.
+            // aerial pass over a platform edge).
+            {
+                Vector3 origin = new Vector3(spawnPos.x, pb.position.y + 5f, spawnPos.z);
+                if (Physics.Raycast(origin, Vector3.down, out RaycastHit groundHit, 20f))
+                    spawnPos.y = groundHit.point.y + 0.2f;
+                else
+                    spawnPos.y = pb.position.y + 0.2f;
+            }
 
             float predictionTime = Mathf.Clamp(0.8f + (playerSpeed * 0.22f), 0.65f, 1.1f);
             float forwardSpeed = Vector3.Dot(playerVel, playerForward);
@@ -373,6 +414,29 @@ namespace MyPuckMod
         }
 
         public static bool HasSpawnPoint(ulong clientId) => _savedPos.ContainsKey(clientId);
+
+        /// <summary>
+        /// Reverse-lookup: given a Puck (e.g. the one in a collision callback),
+        /// return the owning Player by matching against our spawn registry.
+        /// Returns null if the puck wasn't spawned by us (vanilla puck) or the
+        /// owner has since disconnected.  Server-side only — clients don't
+        /// populate <see cref="_pucks"/>.
+        /// </summary>
+        public static Player TryGetOwnerOfPuck(Puck puck)
+        {
+            if (puck == null) return null;
+            if (!NetworkRoles.IsServer) return null;
+
+            ulong ownerId = ulong.MaxValue;
+            foreach (var kvp in _pucks)
+            {
+                if (kvp.Value == puck) { ownerId = kvp.Key; break; }
+            }
+            if (ownerId == ulong.MaxValue) return null;
+
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            return pm != null ? pm.GetPlayerByClientId(ownerId) : null;
+        }
 
         // ── Vanilla per-player spawn (Player.PlayerPosition) ───────────────
 

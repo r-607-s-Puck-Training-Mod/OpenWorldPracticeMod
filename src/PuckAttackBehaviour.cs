@@ -85,8 +85,16 @@ namespace MyPuckMod
         // player sees it exactly once per session join, regardless of puck
         // count or warmup state.  Resets on Deactivate (disconnect) so a
         // reconnect re-shows it.
+        //
+        // Debounced: a momentary blip (Active flickers off→on inside a few
+        // seconds) used to retrigger the welcome popup on every flip.
+        // _modPresenceLastFlipAt gates the reset so flips inside the cooldown
+        // window are ignored — real disconnect/reconnect cycles take far
+        // longer than this and still re-show normally.
         private bool _modPresenceWasActive;
         private bool _welcomeShown;
+        private float _modPresenceLastFlipAt = float.NegativeInfinity;
+        private const float WELCOME_REARM_COOLDOWN_SEC = 5f;
 
         // Event manager listeners
         private System.Action<Dictionary<string, object>> onSceneLoadedAction;
@@ -337,11 +345,22 @@ namespace MyPuckMod
 
             // Drain prop-spawn queue + clear latch.  Done on the main thread
             // so Instantiate() is safe; the CMM callbacks only enqueue.
-            while (OpenWorldNetworkSync.PendingPropSpawns.Count > 0)
+            // Capped per frame: /randomgates broadcasts 200 spawns at once
+            // (100 cgate + 100 ncgate) which used to drain in a single frame
+            // and cause a visible hitch on lower-spec clients.  Spreading
+            // across ~25 frames @ MAX_SPAWNS_PER_FRAME=8 keeps Instantiate
+            // cost below ~10 ms per tick while still completing within ~400 ms.
+            const int MAX_SPAWNS_PER_FRAME = 8;
+            int spawnsThisFrame = 0;
+            while (OpenWorldNetworkSync.PendingPropSpawns.Count > 0
+                   && spawnsThisFrame < MAX_SPAWNS_PER_FRAME)
             {
                 var p = OpenWorldNetworkSync.PendingPropSpawns.Dequeue();
                 ApplyPropSpawnClientSide(p.Id, p.Type, p.Pos, p.Rot, p.Scale);
+                spawnsThisFrame++;
             }
+            // Moves are cheap (no Instantiate) — drain them all so animated
+            // targets stay in sync without backlog.
             while (OpenWorldNetworkSync.PendingPropMoves.Count > 0)
             {
                 var m = OpenWorldNetworkSync.PendingPropMoves.Dequeue();
@@ -387,15 +406,18 @@ namespace MyPuckMod
             // activation (host on scene load) would write before the chat UI
             // is initialised and the message would be silently dropped.
             bool active = Net.ModPresence.Active;
-            if (active && !_modPresenceWasActive)
+            if (active != _modPresenceWasActive)
             {
-                _welcomeShown = false; // fresh join — re-arm the welcome
+                // Debounce: only re-arm the welcome if the previous flip was
+                // far enough in the past to count as a real session change.
+                // Without this, a momentary network blip (active false→true
+                // inside a few hundred ms) re-popped the welcome panel.
+                float now = Time.unscaledTime;
+                if (now - _modPresenceLastFlipAt > WELCOME_REARM_COOLDOWN_SEC)
+                    _welcomeShown = false;
+                _modPresenceLastFlipAt = now;
+                _modPresenceWasActive = active;
             }
-            else if (!active && _modPresenceWasActive)
-            {
-                _welcomeShown = false; // disconnected — re-arm for the next session
-            }
-            _modPresenceWasActive = active;
 
             if (active && !_welcomeShown)
             {
@@ -407,6 +429,16 @@ namespace MyPuckMod
                     Invoke(nameof(ScrollChatToBottom), 0.01f);
                     _welcomeShown = true;
                     Debug.Log("[OWP] Welcome message shown (per-player local).");
+
+                    // Pop the F1 panel open on the Welcome tab.  Once per join
+                    // (gated by _welcomeShown above), client-only, and no-ops
+                    // on a dedicated server because OWPUI disables itself in
+                    // batch-mode / null-graphics environments.
+                    try { UI.OWPUI.Instance?.ShowOnWelcomeTab(); }
+                    catch (System.Exception ex)
+                    {
+                        Debug.LogWarning("[OWP] Welcome auto-open failed: " + ex.Message);
+                    }
                 }
             }
 

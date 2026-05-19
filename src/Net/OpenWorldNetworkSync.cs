@@ -66,6 +66,7 @@ namespace MyPuckMod.Net
         private static bool _registered;
         private static NetworkManager _nmForCallback;
         private static bool _connectCallbackHooked;
+        private static NetworkManager _nmForDisconnectCallback;
         private static bool _disconnectCallbackHooked;
 
         // Tracks the local NetworkManager state across Update ticks so we can
@@ -185,12 +186,17 @@ namespace MyPuckMod.Net
             // Local-client disconnect notification.  When the local NM stops
             // being a client (kicked / left server) we want to tear down
             // ModPresence — the polling fallback below also covers it but the
-            // event-driven path is snappier.
-            if (nm.IsClient && !_disconnectCallbackHooked)
+            // event-driven path is snappier.  Track which NM we hooked so a
+            // singleton swap (main menu → new server → another server) re-binds
+            // to the fresh NM instead of leaving the callback dangling on a
+            // recycled one.
+            if (nm.IsClient && (_nmForDisconnectCallback != nm || !_disconnectCallbackHooked))
             {
+                UnhookDisconnectCallback();
                 try
                 {
                     nm.OnClientDisconnectCallback += OnClientDisconnect_Local;
+                    _nmForDisconnectCallback = nm;
                     _disconnectCallbackHooked = true;
                 }
                 catch (Exception ex)
@@ -259,12 +265,16 @@ namespace MyPuckMod.Net
         private static void UnhookDisconnectCallback()
         {
             if (!_disconnectCallbackHooked) return;
-            var nm = NetworkManager.Singleton;
+            // Prefer the NM we actually hooked, not the current singleton —
+            // those can differ after a singleton swap, and -= against the new
+            // one is a silent no-op while the old one keeps the dangling ref.
+            var nm = _nmForDisconnectCallback ?? NetworkManager.Singleton;
             if (nm != null)
             {
                 try { nm.OnClientDisconnectCallback -= OnClientDisconnect_Local; } catch { }
             }
             _disconnectCallbackHooked = false;
+            _nmForDisconnectCallback = null;
         }
 
         private static void OnClientDisconnect_Local(ulong clientId)
@@ -320,8 +330,12 @@ namespace MyPuckMod.Net
             try
             {
                 var writer = new FastBufferWriter(1, Allocator.Temp);
-                cmm.SendNamedMessageToAll(CMM_OPEN_WORLD_ENTER, writer);
-                Debug.Log("[OWP] Sent OpenWorld ENTER to " + remoteClients + " clients.");
+                try
+                {
+                    cmm.SendNamedMessageToAll(CMM_OPEN_WORLD_ENTER, writer);
+                    Debug.Log("[OWP] Sent OpenWorld ENTER to " + remoteClients + " clients.");
+                }
+                finally { writer.Dispose(); }
             }
             catch (Exception ex)
             {
@@ -340,8 +354,12 @@ namespace MyPuckMod.Net
             try
             {
                 var writer = new FastBufferWriter(1, Allocator.Temp);
-                cmm.SendNamedMessage(CMM_HELLO, clientId, writer);
-                Debug.Log("[OWP] Sent Hello to client " + clientId + ".");
+                try
+                {
+                    cmm.SendNamedMessage(CMM_HELLO, clientId, writer);
+                    Debug.Log("[OWP] Sent Hello to client " + clientId + ".");
+                }
+                finally { writer.Dispose(); }
             }
             catch (Exception ex)
             {
@@ -357,8 +375,12 @@ namespace MyPuckMod.Net
             try
             {
                 var writer = new FastBufferWriter(1, Allocator.Temp);
-                cmm.SendNamedMessage(CMM_OPEN_WORLD_ENTER, clientId, writer);
-                Debug.Log("[OWP] Sent OpenWorld ENTER to late-joining client " + clientId + ".");
+                try
+                {
+                    cmm.SendNamedMessage(CMM_OPEN_WORLD_ENTER, clientId, writer);
+                    Debug.Log("[OWP] Sent OpenWorld ENTER to late-joining client " + clientId + ".");
+                }
+                finally { writer.Dispose(); }
             }
             catch (Exception ex)
             {
@@ -377,8 +399,12 @@ namespace MyPuckMod.Net
             try
             {
                 var writer = new FastBufferWriter(1, Allocator.Temp);
-                cmm.SendNamedMessageToAll(CMM_OPEN_WORLD_LEAVE, writer);
-                Debug.Log("[OWP] Sent OpenWorld LEAVE to " + remoteClients + " clients.");
+                try
+                {
+                    cmm.SendNamedMessageToAll(CMM_OPEN_WORLD_LEAVE, writer);
+                    Debug.Log("[OWP] Sent OpenWorld LEAVE to " + remoteClients + " clients.");
+                }
+                finally { writer.Dispose(); }
             }
             catch (Exception ex)
             {
@@ -464,7 +490,8 @@ namespace MyPuckMod.Net
             try
             {
                 var writer = new FastBufferWriter(1, Allocator.Temp);
-                cmm.SendNamedMessageToAll(CMM_PROP_CLEAR, writer);
+                try { cmm.SendNamedMessageToAll(CMM_PROP_CLEAR, writer); }
+                finally { writer.Dispose(); }
             }
             catch (Exception ex)
             {
