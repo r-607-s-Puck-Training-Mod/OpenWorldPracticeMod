@@ -21,6 +21,7 @@
   <ItemGroup>
     <ModAssets Include="OpenworldAssets\puckobjects" />
     <ModAssets Include="OpenworldAssets\welcome.png" />
+    <ModAssets Include="OpenworldAssets\open world showcase v1.mp4" />
   </ItemGroup>
 
   <Target Name="PostBuild" AfterTargets="Build">

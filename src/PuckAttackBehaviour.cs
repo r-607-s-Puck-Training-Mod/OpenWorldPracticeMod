@@ -330,6 +330,12 @@ namespace MyPuckMod
             // re-trying registration each frame until it succeeds.
             OpenWorldNetworkSync.EnsureRegistered();
 
+            // Drive the post-spawn retry window for the theatre video screen,
+            // in case another mod / base-game subsystem creates the screen
+            // GameObject a few frames after our open-world spawn.  Cheap and
+            // self-disarming once attached or the window expires.
+            TheatreVideoScreen.Tick();
+
             // Apply pending client-side open-world events triggered by
             // server CMM messages.
             if (OpenWorldNetworkSync.PendingClientEnter)

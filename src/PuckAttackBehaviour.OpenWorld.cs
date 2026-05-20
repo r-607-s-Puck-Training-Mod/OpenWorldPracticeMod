@@ -281,6 +281,9 @@ namespace MyPuckMod
             GameObject platformsObj  = SpawnClientSideObject(platformsPrefab,  spawnPos, spawnRot);
             GameObject platformTObj  = SpawnClientSideObject(platformTPrefab,  spawnPos, spawnRot);
 
+            // Drive the "TheatreVideoScreen" GameObject baked into the platforms.
+            TheatreVideoScreen.TryAttach(platformObj, platformNCObj, platformsObj, platformTObj);
+
             // Disable existing directional lights and add our own warm sun
             // for the open-world platform area.
             Light[] allLights = Object.FindObjectsByType<Light>(FindObjectsSortMode.None);
@@ -602,6 +605,11 @@ namespace MyPuckMod
         {
             if (!_openWorldSpawnedClient) return;
 
+            // Tear down the video screen BEFORE destroying the platform GO it
+            // lives under — otherwise the VideoPlayer / RenderTexture leak
+            // their native resources.
+            TheatreVideoScreen.Detach();
+
             foreach (GameObject obj in openWorldClientObjects)
             {
                 if (obj != null)
@@ -674,6 +682,10 @@ namespace MyPuckMod
                 Destroy(sunLightObject);
                 sunLightObject = null;
             }
+
+            // Same reason as in ApplyReturnClientSide: detach the video
+            // screen before the platform GOs go away.
+            TheatreVideoScreen.Detach();
 
             foreach (GameObject obj in openWorldClientObjects)
             {
