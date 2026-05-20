@@ -18,10 +18,18 @@
     <buildDir>C:\Program Files (x86)\Steam\steamapps\common\Puck\Plugins\OpenWorldPracticeMod\</buildDir>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ModAssets Include="OpenworldAssets\puckobjects" />
+    <ModAssets Include="OpenworldAssets\welcome.png" />
+  </ItemGroup>
+
   <Target Name="PostBuild" AfterTargets="Build">
+    <!-- Steam Plugins folder: full mod payload (dll + assets) -->
     <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir)" />
-    <Copy SourceFiles="C:\Users\Amiki\OneDrive\Desktop\Desk\Development\OpenWorldPracticeMod\OpenworldAssets\puckobjects" DestinationFolder="$(buildDir)" />
-    <Copy SourceFiles="C:\Users\Amiki\OneDrive\Desktop\Desk\Development\OpenWorldPracticeMod\OpenworldAssets\welcome.png" DestinationFolder="$(buildDir)" />
+    <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(buildDir)" />
+
+    <!-- Project bin output: mirror the assets alongside the dll that dotnet already drops there -->
+    <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(OutputPath)" />
   </Target>
 
 </Project>
