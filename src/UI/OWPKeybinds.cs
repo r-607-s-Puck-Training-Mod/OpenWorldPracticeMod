@@ -19,6 +19,22 @@ namespace MyPuckMod.UI
         // player velocity) — MaxPractice-style.  When false (default), the
         // legacy "2.1m in front, ice-raycast" behaviour is used.
         public bool SpawnPuckOverStick = false;
+
+        // Visual puck size override.  1.0 = vanilla; clamped to
+        // [PuckScaleMin, PuckScaleMax] on send.  Persisted locally so the
+        // preference survives a restart, but the server is authoritative —
+        // /owp_pucksize sends the value, and on every puck spawn the server
+        // applies + replicates the scale via OWPMOD/PuckScale so other
+        // players see the same puck size you do.
+        public float PuckScale = 1f;
+    }
+
+    /// <summary>Allowed range for the puck-scale preference.</summary>
+    public static class OWPPuckScaleRange
+    {
+        public const float Min  = 0.85f;
+        public const float Max  = 1.0f;
+        public const float Step = 0.01f;
     }
 
     public static class OWPKeybindManager

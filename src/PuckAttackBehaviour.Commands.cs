@@ -19,13 +19,15 @@ namespace MyPuckMod
             Debug.Log("Chat command received: " + command);
 
             // ── Per-player puck binds ────────────────────────────────
-            // All of these are authoritative on the server and use the
-            // sender's single tracked puck (teleport, don't respawn).
-            if (command == "/owp_spawn"   ||
-                command == "/owp_fpfwd"   || command == "/owp_fpback"   ||
-                command == "/owp_apfwd"   || command == "/owp_apback"   ||
-                command == "/owp_lift"    || command == "/owp_rhit"     ||
-                command == "/owp_setspawn"|| command == "/owp_tpspawn")
+            // All /owp_* commands are authoritative on the server and route
+            // through HandleOwpBindCommand which knows how to parse optional
+            // arguments (e.g. "/owp_spawn stick", "/owp_pucksize 1.5").
+            // Match on the head before any space so arg-bearing commands
+            // still resolve here instead of falling through to other gates.
+            string head = command;
+            int sp = command.IndexOf(' ');
+            if (sp > 0) head = command.Substring(0, sp);
+            if (head.StartsWith("/owp_", System.StringComparison.OrdinalIgnoreCase))
             {
                 HandleOwpBindCommand(command, clientId);
                 return;
@@ -178,14 +180,41 @@ CTRL+CapsLock - Teleport to Spawn Point
         {
             if (!NetworkRoles.IsServer) return;
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
-            Player player = pm != null ? pm.GetPlayerByClientId(clientId) : null;
-            if (player == null) { Debug.LogWarning("[OWP] No Player for clientId " + clientId); return; }
-
             // Allow "command arg1 arg2..." syntax — e.g. "/owp_spawn stick"
             // opts into MaxPractice-style spawning.  Unknown args are ignored.
             string[] parts = command.Split(' ');
             string cmd = parts[0];
+
+            // /owp_pucksize is special — it stores a per-client scale
+            // preference, no Player object needed.  Pre-handle before the
+            // PlayerManager lookup so it works on the host's connect path
+            // where ModPresence.Activate sends our local preference BEFORE
+            // the host's local client has been resolved into a Player by
+            // PlayerManager (LocalClientId is set, but the corresponding
+            // Player NetworkObject hasn't spawned yet).  Without this the
+            // preference was silently dropped on every host session start.
+            if (string.Equals(cmd, "/owp_pucksize", System.StringComparison.OrdinalIgnoreCase))
+            {
+                if (parts.Length < 2
+                    || !float.TryParse(parts[1],
+                        System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out var requestedScale))
+                {
+                    SendOwpFeedback("Usage: /owp_pucksize <0.85-1.0>", clientId);
+                    return;
+                }
+                PerPlayerPuckManager.SetPuckScale(clientId, requestedScale);
+                SendOwpFeedback("Puck size set to "
+                    + PerPlayerPuckManager.GetPuckScaleFor(clientId)
+                        .ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
+                    clientId);
+                return;
+            }
+
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            Player player = pm != null ? pm.GetPlayerByClientId(clientId) : null;
+            if (player == null) { Debug.LogWarning("[OWP] No Player for clientId " + clientId); return; }
 
             string feedback = null;
             switch (cmd)
@@ -216,10 +245,20 @@ CTRL+CapsLock - Teleport to Spawn Point
                         feedback = "Teleported to spawn point";
                     }
                     break;
+                // /owp_pucksize is handled above the Player lookup — see the
+                // early-return at the top of this method.
             }
 
             if (feedback != null) SendOwpFeedback(feedback, clientId);
         }
+
+        /// <summary>
+        /// Public wrapper for the network layer.  OpenWorldNetworkSync calls
+        /// this to compute the admin-status payload sent to each client right
+        /// after Hello.  Keeping the underlying gate private prevents external
+        /// callers from bypassing the IsServer check that the senders enforce.
+        /// </summary>
+        public static bool IsHostOrAdminPublic(ulong clientId) => IsHostOrAdmin(clientId);
 
         /// <summary>
         /// Mod-author allowlist — these Steam IDs are always treated as admin

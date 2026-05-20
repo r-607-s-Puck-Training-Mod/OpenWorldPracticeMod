@@ -153,6 +153,22 @@ namespace MyPuckMod.UI
             "ZIGZAG DRILL", "RANDOM GATES",
         };
 
+        // Labels that map to commands gated by the server's IsHostOrAdmin
+        // check (Commands.cs).  Hidden from non-admin clients so random
+        // users don't see binds for commands the server will reject.
+        // Mirrors the gate set: /rinkreturn, /worldreturn, /clearobjects,
+        // /target, /targeteasy, /targethard, /p1, /gr, /spawnzigzag,
+        // /randomgates.
+        private static readonly HashSet<string> ADMIN_ONLY_LABELS =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "RETURN TO RINK", "RETURN TO WORLD",
+            "CLEAR PROPS",
+            "TARGET", "TARGET EASY", "TARGET HARD",
+            "OBSTACLE COURSE", "GRID REFERENCE",
+            "ZIGZAG DRILL", "RANDOM GATES",
+        };
+
         // ── Styling ─────────────────────────────────────────────────────
         // Modern dark palette — deeper blacks, single saturated accent for
         // active states, soft borders for definition without "boxy" lines.
@@ -286,12 +302,24 @@ namespace MyPuckMod.UI
 
         public void ToggleUI()
         {
+            // Defensive — Update gates the F1 press too, but external callers
+            // (skills, hotkey rebinds, future code) should also be a no-op on
+            // vanilla servers where the mod is inert.  Don't bring the panel
+            // up at all if ModPresence isn't active.
+            if (!Net.ModPresence.Active) { if (_isVisible) HideUI(); return; }
             if (_isVisible) HideUI();
             else ShowUI();
         }
 
         private void ShowUI()
         {
+            // Same gate at the Show entry point: covers ShowOnWelcomeTab and
+            // any future code path that bypasses ToggleUI.  Without this the
+            // welcome auto-popup could briefly flash if the per-join trigger
+            // fired before ModPresence flipped on (it's gated upstream, but
+            // belt + braces never hurts here).
+            if (!Net.ModPresence.Active) return;
+
             if (_panel == null) CreateUI();
             if (_panel == null) return;
 
@@ -308,7 +336,13 @@ namespace MyPuckMod.UI
             _panel.style.display    = DisplayStyle.Flex;
             _isVisible = true;
 
+            // Rebuild on every open so the admin-flag state at the moment of
+            // viewing controls what's visible — covers the case where the
+            // admin-status CMM message arrived after the panel was first
+            // constructed.  Also picks up any persisted-config changes.
             LoadRowsFromConfig();
+            BuildSettingsSection();
+            BuildHelpSection();
         }
 
         private void HideUI()
@@ -982,10 +1016,13 @@ namespace MyPuckMod.UI
             _settingsSectionVE.Add(MakeSectionHeader("PREFERENCES",
                 "Tweak how the bound actions behave."));
 
-            // Read latest persisted value from config so the toggle reflects
+            // Read latest persisted values from config so the controls reflect
             // saved state when the panel re-opens.
             OWPKeybindManager.LoadConfig();
             _spawnModeOverStickUI = OWPKeybindManager.Config.SpawnPuckOverStick;
+            _puckScaleUI = Mathf.Clamp(OWPKeybindManager.Config.PuckScale,
+                                       OWPPuckScaleRange.Min,
+                                       OWPPuckScaleRange.Max);
 
             _settingsSectionVE.Add(BuildToggleRow(
                 "SPAWN PUCK OVER STICK",
@@ -999,6 +1036,161 @@ namespace MyPuckMod.UI
                     OWPKeybindManager.Config.SpawnPuckOverStick = v;
                     OWPKeybindManager.SaveConfig();
                 }));
+
+            _settingsSectionVE.Add(BuildSliderRow(
+                "PUCK SIZE",
+                "Visual scale of YOUR puck — every other player sees the "
+              + "same size you set here.  1.0× = vanilla (max), range "
+              + "0.85×–1.0× in 0.01 steps.  Affects collision radius too, "
+              + "so smaller pucks are harder to hit but bounce slightly "
+              + "differently.",
+                OWPPuckScaleRange.Min, OWPPuckScaleRange.Max, step: OWPPuckScaleRange.Step,
+                getter: () => _puckScaleUI,
+                setter: v =>
+                {
+                    _puckScaleUI = Mathf.Clamp(v, OWPPuckScaleRange.Min, OWPPuckScaleRange.Max);
+                    OWPKeybindManager.Config.PuckScale = _puckScaleUI;
+                    OWPKeybindManager.SaveConfig();
+                    // Push to server.  Bypasses chat — same CMM path /owp_*
+                    // commands use so the rate-limited chat bucket isn't
+                    // an issue when the user drags the slider quickly.
+                    string text = "/owp_pucksize " + _puckScaleUI.ToString("0.00",
+                        System.Globalization.CultureInfo.InvariantCulture);
+                    try { Net.OpenWorldNetworkSync.SendCommandToServer(text); }
+                    catch (Exception ex) { Debug.LogWarning("[OWP] /owp_pucksize send failed: " + ex.Message); }
+                }));
+        }
+
+        // Slider model field — mirrors the saved config value so the
+        // BuildSliderRow getter sees a stable handle.
+        private float _puckScaleUI = 1f;
+
+        /// <summary>
+        /// Stepper row: label + description on the left, "[−] value [+]" on
+        /// the right.  Built out of regular styled buttons because the
+        /// UITK <c>Slider</c> default stylesheet doesn't load in this mod
+        /// context — the track + thumb render invisibly and the row looks
+        /// empty.  Also, only the +/- click paths fire <paramref name="setter"/>;
+        /// the initial display only refreshes the value label, so re-opening
+        /// the panel doesn't spuriously push the current value to the server.
+        /// </summary>
+        private UITK.VisualElement BuildSliderRow(string label, string description,
+            float min, float max, float step,
+            System.Func<float> getter, System.Action<float> setter)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 8;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 14; row.style.paddingRight = 14;
+            row.style.paddingTop  = 10; row.style.paddingBottom = 10;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 12;
+
+            var title = new UITK.Label(label);
+            title.style.fontSize = 14;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            ForceUIFont(title);
+            textCol.Add(title);
+
+            var desc = new UITK.Label(description);
+            desc.style.fontSize = 11;
+            desc.style.color = TextMuted;
+            desc.style.marginTop = 2;
+            desc.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(desc);
+            textCol.Add(desc);
+
+            row.Add(textCol);
+
+            // Stepper: [-]  [value]  [+]
+            var stepper = new UITK.VisualElement();
+            stepper.style.flexDirection = UITK.FlexDirection.Row;
+            stepper.style.alignItems = UITK.Align.Center;
+            stepper.style.justifyContent = UITK.Justify.FlexEnd;
+            stepper.style.flexShrink = 0;
+
+            UITK.Button MakeStepperButton(string text)
+            {
+                var b = new UITK.Button() { text = text };
+                b.style.width = 36; b.style.height = 32;
+                b.style.minWidth = 36; b.style.maxWidth = 36;
+                b.style.paddingLeft = 0; b.style.paddingRight = 0;
+                b.style.paddingTop = 0; b.style.paddingBottom = 0;
+                b.style.fontSize = 18;
+                b.style.unityFontStyleAndWeight = FontStyle.Bold;
+                b.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+                b.style.borderTopLeftRadius = BTN_RADIUS; b.style.borderTopRightRadius = BTN_RADIUS;
+                b.style.borderBottomLeftRadius = BTN_RADIUS; b.style.borderBottomRightRadius = BTN_RADIUS;
+                SetBorderWidth(b, 0f);
+                b.style.backgroundColor = new UITK.StyleColor(ButtonBg);
+                b.style.color = TextPrimary;
+                ForceUIFont(b);
+                AddButtonFlash(b);
+                return b;
+            }
+
+            // ASCII "-" / "+" only — the panel font ships without U+2212
+            // glyph coverage so the "−" we tried before rendered as a blank
+            // tofu and the button looked empty (just a dark rectangle).
+            var minusBtn = MakeStepperButton("-");
+            var plusBtn  = MakeStepperButton("+");
+
+            var valueLabel = new UITK.Label();
+            valueLabel.style.minWidth = 72; valueLabel.style.maxWidth = 72;
+            valueLabel.style.fontSize = 14;
+            valueLabel.style.color = Accent;
+            valueLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
+            valueLabel.style.letterSpacing = 1;
+            valueLabel.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            valueLabel.style.marginLeft = 8; valueLabel.style.marginRight = 8;
+            ForceUIFont(valueLabel);
+
+            void RefreshLabel()
+            {
+                float v = Mathf.Clamp(getter(), min, max);
+                valueLabel.text = v.ToString("0.00",
+                    System.Globalization.CultureInfo.InvariantCulture) + "×";
+            }
+
+            void StepBy(float delta)
+            {
+                float raw = getter() + delta;
+                float snapped = Mathf.Round(raw / step) * step;
+                snapped = Mathf.Clamp(snapped, min, max);
+                // Skip the setter (which sends a network command) if nothing
+                // actually changed — clicking + at max or − at min shouldn't
+                // chatter on the wire.
+                if (Mathf.Abs(snapped - Mathf.Clamp(getter(), min, max)) < step * 0.5f)
+                {
+                    RefreshLabel();
+                    return;
+                }
+                setter(snapped);
+                RefreshLabel();
+            }
+
+            minusBtn.clicked += () => StepBy(-step);
+            plusBtn.clicked  += () => StepBy(+step);
+
+            // Initial display only — does NOT call setter.  Re-opening the
+            // panel must not spuriously push the current value to the
+            // server (was generating a /owp_pucksize on every F1).
+            RefreshLabel();
+
+            stepper.Add(minusBtn);
+            stepper.Add(valueLabel);
+            stepper.Add(plusBtn);
+            row.Add(stepper);
+            return row;
         }
 
         // Reusable bool toggle row — label + description on the left, a
@@ -1145,8 +1337,14 @@ namespace MyPuckMod.UI
             }
 
             // One fixed row per known command, in the order ALL_COMMAND_LABELS declares.
+            // Admin-only rows are hidden from non-admin clients (they wouldn't
+            // be able to execute the underlying server command anyway).  The
+            // host always sees everything (ModPresence.Activate force-sets the
+            // local admin flag for IsServer).
+            bool admin = Net.OpenWorldNetworkSync.IsLocalAdmin;
             foreach (var label in ALL_COMMAND_LABELS)
             {
+                if (!admin && ADMIN_ONLY_LABELS.Contains(label)) continue;
                 if (!LABEL_TO_COMMAND.TryGetValue(label, out var cmd)) continue;
                 existing.TryGetValue(cmd, out var chords);
                 AddCommandRow(cmd, label, chords ?? new List<string>());
@@ -1277,7 +1475,9 @@ namespace MyPuckMod.UI
         }
 
         // ── HELP tab ───────────────────────────────────────────────────
-        private void BuildHelpSection()
+        private void BuildHelpSection() => BuildHelpSection(Net.OpenWorldNetworkSync.IsLocalAdmin);
+
+        private void BuildHelpSection(bool admin)
         {
             _helpSectionVE.Clear();
             _helpSectionVE.Add(MakeSectionHeader("CHAT COMMANDS",
@@ -1297,16 +1497,25 @@ namespace MyPuckMod.UI
             AddHelpRow("/owp_setspawn",  "Save current spot as your spawn point.");
             AddHelpRow("/owp_tpspawn",   "Teleport back to your saved spawn point.");
             AddHelpRow("/spawnpoint",    "Teleport back to original spawn (keeps sun + lights).");
-            AddHelpRow("/rinkreturn",    "Admin/host: return to rink, tear down open-world visuals.");
-            AddHelpRow("/worldreturn",   "Admin/host: re-apply open-world visuals after /rinkreturn.");
+            if (admin)
+            {
+                AddHelpRow("/rinkreturn",    "Admin/host: return to rink, tear down open-world visuals.");
+                AddHelpRow("/worldreturn",   "Admin/host: re-apply open-world visuals after /rinkreturn.");
+            }
 
-            AddHelpGroup("PRACTICE PROPS");
-            AddHelpRow("/p1",            "Spawn obstacle course preset.");
-            AddHelpRow("/gr",            "Spawn grid reference.");
-            AddHelpRow("/spawnzigzag /szz", "Spawn zigzag drill (warmup only).");
-            AddHelpRow("/target /targeteasy /targethard", "Spawn shooting targets.");
-            AddHelpRow("/randomgates /rg", "Spawn 100 random gates.");
-            AddHelpRow("/clearobjects /co", "Clear spawned practice props.");
+            // PRACTICE PROPS — every entry in this group is admin-gated by
+            // IsHostOrAdmin server-side, so hide the whole group from
+            // non-admin clients to avoid listing commands they can't run.
+            if (admin)
+            {
+                AddHelpGroup("PRACTICE PROPS");
+                AddHelpRow("/p1",            "Spawn obstacle course preset.");
+                AddHelpRow("/gr",            "Spawn grid reference.");
+                AddHelpRow("/spawnzigzag /szz", "Spawn zigzag drill (warmup only).");
+                AddHelpRow("/target /targeteasy /targethard", "Spawn shooting targets.");
+                AddHelpRow("/randomgates /rg", "Spawn 100 random gates.");
+                AddHelpRow("/clearobjects /co", "Clear spawned practice props.");
+            }
 
             AddHelpGroup("MISC");
             AddHelpRow("/modhelp",       "Print this help text into chat.");

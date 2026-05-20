@@ -372,6 +372,15 @@ namespace MyPuckMod
                 ApplyPropClearClientSide();
             }
 
+            // Drain puck-scale broadcasts on the main thread — Transform writes
+            // aren't safe off-thread, and we delivered the queue from a CMM
+            // callback that runs on the network thread.
+            while (OpenWorldNetworkSync.PendingPuckScales.Count > 0)
+            {
+                var s = OpenWorldNetworkSync.PendingPuckScales.Dequeue();
+                PerPlayerPuckManager.ApplyClientPuckScale(s.PuckId, s.Scale);
+            }
+
             // Periodic minimap re-assert.  Cheap (~2 calls/sec, each is a
             // FindFirstObjectByType + a style.display write).  Skipped on
             // vanilla servers / while offline — MinimapToggle is unpatched

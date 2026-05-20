@@ -29,12 +29,31 @@ namespace MyPuckMod.Net
             Active = true;
             Debug.Log("[OWP] ModPresence: ACTIVE (host or modded server detected).");
 
+            // Hosts (server + local client) are always admin — clientId 0
+            // hits the ServerClientId short-circuit in IsHostOrAdmin.  Set
+            // the flag directly so the F1 menu doesn't have to wait for a
+            // CMM round-trip the host never sends to itself.  Dedicated
+            // servers have no UI to care about this.
+            if (NetworkRoles.IsServer)
+                OpenWorldNetworkSync.SetLocalAdmin(true);
+
             MinimapToggle.Enable();
             WarmupPuckSuppressor.Enable();
             TimerPausePatch.Enable();
             VotingDisablePatch.Enable();
             ChatBypassPatch.Enable();
             UnlimitedSpawnsPatch.Enable();
+
+            // Push the local player's saved puck-size preference up to the
+            // server (or apply locally on a host) so the server knows what
+            // scale to use when our puck spawns.  Without this, joining a
+            // new server reverted everyone to 1.0× until they next touched
+            // the slider.  Helper no-ops on default-1.0× to keep wire quiet.
+            try { OpenWorldNetworkSync.SendOwnPuckSizePreferenceIfNonDefault(); }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] PuckScale pref push on activate failed: " + ex.Message);
+            }
             // Install the SynchronizedObjectManager transpiler.  Defaults to
             // vanilla precision so it's a no-op until /openworld asks for the
             // wide range; we still gate the install itself on ModPresence so a
@@ -63,6 +82,11 @@ namespace MyPuckMod.Net
                     Debug.LogWarning("[OWP] ModPresence.Deactivate: client visual cleanup failed: " + ex.Message);
                 }
             }
+
+            // Drop the cached admin-status flag so the next session starts
+            // back at "not admin" until the new server says otherwise.  Host
+            // re-Activate re-grants instantly via IsServer.
+            OpenWorldNetworkSync.SetLocalAdmin(false);
 
             MinimapToggle.Restore();
             WarmupPuckSuppressor.Disable();

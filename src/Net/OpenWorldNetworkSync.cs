@@ -59,6 +59,14 @@ namespace MyPuckMod.Net
         // update or bulk snapshot).  Reliable; handled by ChunkSyncClient.
         // Routed here so all CMM handler registration lives in one place.
         private const string CMM_CHUNKS            = ChunkSyncServer.CmmName;
+        // Server → single client: "you are (or are not) an admin on this
+        // server".  Sent on connect right after Hello.  The client uses
+        // this to decide whether admin-only commands are listed in the F1 UI.
+        private const string CMM_ADMIN_STATUS      = "OWPMOD/AdminStatus";
+        // Server → clients: "puck with this id now has this visual scale".
+        // Used by the per-player puck-size preference so other players see
+        // your puck at whatever size you chose.
+        private const string CMM_PUCK_SCALE        = "OWPMOD/PuckScale";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -74,9 +82,41 @@ namespace MyPuckMod.Net
         private static bool _wasClient;
         private static bool _wasServer;
 
+        // Per-session sentinel so we can detect modded-server → vanilla-server
+        // transitions where Unity Netcode doesn't fire the disconnect callback
+        // between sessions (IsClient stays true throughout the swap).  When
+        // LocalClientId changes we treat it as a new session and force-reset
+        // ModPresence so the new server's Hello has to re-confirm modded
+        // status before F1 / keybinds work again.
+        private const ulong NO_LOCAL_CLIENT_ID = ulong.MaxValue;
+        private static ulong _lastSeenLocalClientId = NO_LOCAL_CLIENT_ID;
+
         // Server tracks whether the open world is live, so late-joining
         // clients can be brought up to speed when they connect.
         public static bool ServerOpenWorldActive;
+
+        /// <summary>
+        /// Client-side mirror of the server's admin gate for the local player.
+        /// True when the server told us "you're admin" via
+        /// <c>OWPMOD/AdminStatus</c>.  Defaults true on host (server side) and
+        /// false on a pure client until the message arrives.  Resets to false
+        /// on disconnect / ModPresence.Deactivate.
+        /// </summary>
+        public static bool IsLocalAdmin { get; private set; }
+
+        /// <summary>
+        /// Fires when <see cref="IsLocalAdmin"/> flips so the UI can rebuild
+        /// the COMMANDS / HELP tabs to reveal or hide admin-only rows.
+        /// </summary>
+        public static event System.Action OnLocalAdminChanged;
+
+        internal static void SetLocalAdmin(bool v)
+        {
+            if (IsLocalAdmin == v) return;
+            IsLocalAdmin = v;
+            try { OnLocalAdminChanged?.Invoke(); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] OnLocalAdminChanged handler threw: " + ex.Message); }
+        }
 
         // Set by the receiver so the PuckAttackBehaviour can apply visuals
         // on its next Update tick (we cannot directly call into the behaviour
@@ -154,8 +194,10 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_CLEAR,       OnPropClearMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_MOVE,        OnPropMoveMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CHUNKS,           ChunkSyncClient.OnChunkMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_ADMIN_STATUS,     OnAdminStatusMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_PUCK_SCALE,       OnPuckScaleMessage);
                     _registered = true;
-                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks).");
+                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks/AdminStatus/PuckScale).");
                 }
                 catch (Exception ex)
                 {
@@ -176,6 +218,29 @@ namespace MyPuckMod.Net
                     _nmForCallback = nm;
                     _connectCallbackHooked = true;
                     Debug.Log("[OWP] OnClientConnectedCallback hooked (server).");
+
+                    // Bootstrap: anyone already connected before we hooked
+                    // the callback never received Hello.  Sweep ConnectedClients
+                    // and ship the handshake bundle to each so their F1 menu
+                    // works without requiring a reconnect.  Mirrors what
+                    // OnClientConnected_Server would have done if it had fired
+                    // for them.
+                    foreach (ulong existingId in nm.ConnectedClientsIds)
+                    {
+                        if (nm.IsHost && existingId == nm.LocalClientId) continue;
+                        try
+                        {
+                            SendHelloToClient(existingId);
+                            SendAdminStatusToClient(existingId);
+                            PerPlayerPuckManager.SendAllPuckScalesToClient(existingId);
+                            if (ServerOpenWorldActive)
+                                SendEnterToClient(existingId);
+                        }
+                        catch (Exception ex)
+                        {
+                            Debug.LogWarning("[OWP] Bootstrap handshake to client " + existingId + " failed: " + ex.Message);
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -219,6 +284,35 @@ namespace MyPuckMod.Net
                 if (!nm.IsServer && !nm.IsClient)
                     ModPresence.Deactivate();
             }
+
+            // Session-change detection for pure clients.  When LocalClientId
+            // changes (= we joined a different server) we treat it as a brand
+            // new session and force-reset ModPresence; the new server's
+            // OWPMOD/Hello has to re-confirm modded status before F1 /
+            // keybinds work again.  Covers the modded-server → vanilla-server
+            // case where Unity Netcode skips the disconnect callback during a
+            // direct swap and the legacy "both IsServer + IsClient false"
+            // gate above never fires.  Hosts are exempt because their
+            // IsServer path keeps the mod active independently.
+            if (nm.IsClient && !nm.IsServer)
+            {
+                if (_lastSeenLocalClientId != nm.LocalClientId)
+                {
+                    if (ModPresence.Active)
+                    {
+                        Debug.Log("[OWP] Session change detected (LocalClientId "
+                                  + _lastSeenLocalClientId + " → " + nm.LocalClientId
+                                  + ") — deactivating ModPresence until new Hello arrives.");
+                        ModPresence.Deactivate();
+                    }
+                    _lastSeenLocalClientId = nm.LocalClientId;
+                }
+            }
+            else if (!nm.IsClient)
+            {
+                _lastSeenLocalClientId = NO_LOCAL_CLIENT_ID;
+            }
+
             _wasClient = nm.IsClient;
             _wasServer = nm.IsServer;
         }
@@ -231,9 +325,12 @@ namespace MyPuckMod.Net
             _cmm = null;
             _wasClient = false;
             _wasServer = false;
+            _lastSeenLocalClientId = NO_LOCAL_CLIENT_ID;
             PendingClientEnter = false;
             PendingClientLeave = false;
+            PendingPuckScales.Clear();
             ServerOpenWorldActive = false;
+            SetLocalAdmin(false);
         }
 
         private static void Unregister()
@@ -249,6 +346,8 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_CLEAR);
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_MOVE);
                 _cmm.UnregisterNamedMessageHandler(CMM_CHUNKS);
+                _cmm.UnregisterNamedMessageHandler(CMM_ADMIN_STATUS);
+                _cmm.UnregisterNamedMessageHandler(CMM_PUCK_SCALE);
             }
             catch { }
             _registered = false;
@@ -297,9 +396,32 @@ namespace MyPuckMod.Net
 
             // Always send Hello first — this is the signal pure clients use to
             // gate ModPresence.  Hosts skip self-send (no point) since the
-            // host already activates via IsServer.
+            // host already activates via IsServer.  Admin-status is sent
+            // immediately after so the client's F1 menu knows which rows to
+            // show before they ever open it.
             if (!(nm.IsHost && clientId == nm.LocalClientId))
+            {
                 SendHelloToClient(clientId);
+                SendAdminStatusToClient(clientId);
+
+                // Retry the handshake once a second later.  Some clients
+                // haven't yet registered their CMM handler when the
+                // immediate Hello goes out (mod-load race with Netcode's
+                // connect sequence).  Without the retry, those clients'
+                // ModPresence stays inactive and their F1 menu does
+                // nothing.  Re-sending 1 s later catches the slow-load
+                // path; if the client really is vanilla, the resend is
+                // received and dropped harmlessly.
+                var pab = PuckAttackBehaviour.Instance;
+                if (pab != null && pab.isActiveAndEnabled)
+                    pab.StartCoroutine(ResendHandshakeLater(clientId, 1f));
+            }
+
+            // Late-join: push every active puck-scale override so the new
+            // client sees existing players' resized pucks immediately
+            // instead of normal-sized until the owner re-spawns.
+            try { PerPlayerPuckManager.SendAllPuckScalesToClient(clientId); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] SendAllPuckScalesToClient failed: " + ex.Message); }
 
             if (!ServerOpenWorldActive) return;
             // Host's own clientId doesn't need a CMM message — it already
@@ -307,6 +429,43 @@ namespace MyPuckMod.Net
             if (nm.IsHost && clientId == nm.LocalClientId) return;
 
             SendEnterToClient(clientId);
+        }
+
+        /// <summary>
+        /// Re-fires the Hello + AdminStatus + puck-scale bundle to a single
+        /// client after a delay.  Backup for the case where the client's
+        /// CMM handler wasn't registered yet when the immediate dispatch
+        /// in <see cref="OnClientConnected_Server"/> fired.  No-op if the
+        /// client disconnected during the delay.
+        /// </summary>
+        private static System.Collections.IEnumerator ResendHandshakeLater(ulong clientId, float delaySec)
+        {
+            yield return new UnityEngine.WaitForSeconds(delaySec);
+
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer) yield break;
+            // Explicit loop instead of LINQ Contains — Unity.Collections.
+            // FixedStringMethods.Contains is also in scope and the compiler
+            // picks the wrong overload for ulong.
+            bool stillConnected = false;
+            foreach (var id in nm.ConnectedClientsIds)
+            {
+                if (id == clientId) { stillConnected = true; break; }
+            }
+            if (!stillConnected) yield break;
+            if (nm.IsHost && clientId == nm.LocalClientId) yield break;
+
+            try
+            {
+                SendHelloToClient(clientId);
+                SendAdminStatusToClient(clientId);
+                PerPlayerPuckManager.SendAllPuckScalesToClient(clientId);
+                Debug.Log("[OWP] Resent handshake to client " + clientId + " (1 s retry).");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] Handshake retry to client " + clientId + " failed: " + ex.Message);
+            }
         }
 
         // ────────────────────────────────────────────────────────────────
@@ -364,6 +523,101 @@ namespace MyPuckMod.Net
             catch (Exception ex)
             {
                 Debug.LogWarning("[OWP] SendHelloToClient failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server: tell <paramref name="clientId"/> whether they are an admin
+        /// on this server.  Sent right after Hello and any time the gate
+        /// result might have changed (mostly the connect path; promotions
+        /// mid-session aren't surfaced through any vanilla event we can hook).
+        /// Computed using the same <c>PuckAttackBehaviour.IsHostOrAdmin</c>
+        /// path that gates the actual command handlers.
+        /// </summary>
+        public static void SendAdminStatusToClient(ulong clientId)
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            bool isAdmin;
+            try { isAdmin = PuckAttackBehaviour.IsHostOrAdminPublic(clientId); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendAdminStatusToClient: IsHostOrAdminPublic threw: " + ex.Message);
+                return;
+            }
+
+            try
+            {
+                var writer = new FastBufferWriter(1, Allocator.Temp);
+                try
+                {
+                    writer.WriteValueSafe(isAdmin ? (byte)1 : (byte)0);
+                    cmm.SendNamedMessage(CMM_ADMIN_STATUS, clientId, writer);
+                    Debug.Log("[OWP] AdminStatus → client " + clientId + ": " + (isAdmin ? "admin" : "not admin") + ".");
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendAdminStatusToClient failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server → all clients: "puck <paramref name="puckId"/> should
+        /// render at scale <paramref name="scale"/>".  Called from
+        /// <c>PerPlayerPuckManager</c> on every puck spawn for a player with
+        /// a non-default puck-size preference, and on every change to that
+        /// preference.  Clients write the scale into the puck's transform
+        /// on receipt.
+        /// </summary>
+        public static void BroadcastPuckScale(ushort puckId, float scale)
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            try
+            {
+                // 2 (id) + 4 (scale) = 6 bytes.
+                var writer = new FastBufferWriter(8, Allocator.Temp, 32);
+                try
+                {
+                    writer.WriteValueSafe(puckId);
+                    writer.WriteValueSafe(scale);
+                    cmm.SendNamedMessageToAll(CMM_PUCK_SCALE, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastPuckScale failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server → single client: targeted version of <see cref="BroadcastPuckScale"/>.
+        /// Used by the late-join bulk push so new joiners see existing
+        /// resized pucks at the correct size before the owners re-spawn.
+        /// </summary>
+        public static void SendPuckScaleToClient(ulong clientId, ushort puckId, float scale)
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+            try
+            {
+                var writer = new FastBufferWriter(8, Allocator.Temp, 32);
+                try
+                {
+                    writer.WriteValueSafe(puckId);
+                    writer.WriteValueSafe(scale);
+                    cmm.SendNamedMessage(CMM_PUCK_SCALE, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendPuckScaleToClient failed: " + ex.Message);
             }
         }
 
@@ -558,6 +812,40 @@ namespace MyPuckMod.Net
             Debug.Log("[OWP] CMM: Hello received from server — mod is live.");
         }
 
+        /// <summary>
+        /// Read the local <see cref="UI.OWPKeybindConfig.PuckScale"/> from
+        /// disk and ship it to the server as <c>/owp_pucksize &lt;value&gt;</c>
+        /// over the same CMM channel <see cref="SendCommandToServer"/> uses.
+        /// No-op for default (1.0×) so we don't add wire chatter for the
+        /// common case.  Called from <see cref="ModPresence.Activate"/> so
+        /// both pure clients (via Hello) and hosts (via IsServer) push the
+        /// preference once at session start — pure-client send routes
+        /// through CMM, host send short-circuits to a local
+        /// HandleOwpBindCommand call inside SendCommandToServer.
+        /// </summary>
+        internal static void SendOwnPuckSizePreferenceIfNonDefault()
+        {
+            UI.OWPKeybindManager.LoadConfig();
+            var cfg = UI.OWPKeybindManager.Config;
+            if (cfg == null) return;
+
+            float scale = UnityEngine.Mathf.Clamp(cfg.PuckScale,
+                UI.OWPPuckScaleRange.Min,
+                UI.OWPPuckScaleRange.Max);
+
+            // Skip the send if the player is on the default size — no need
+            // to take up CMM bandwidth restating "use vanilla scale".  Use a
+            // half-step epsilon so anything within rounding of 1.0× counts
+            // as default.
+            if (UnityEngine.Mathf.Abs(scale - 1f) < UI.OWPPuckScaleRange.Step * 0.5f)
+                return;
+
+            string cmd = "/owp_pucksize " + scale.ToString("0.00",
+                System.Globalization.CultureInfo.InvariantCulture);
+            SendCommandToServer(cmd);
+            Debug.Log("[OWP] Sent local PuckScale preference (" + cmd + ") on join.");
+        }
+
         private static void OnEnterMessage(ulong senderId, FastBufferReader reader)
         {
             // Clients only — the server already spawned its half before broadcasting.
@@ -647,6 +935,52 @@ namespace MyPuckMod.Net
             if (NetworkRoles.IsServer) return;
             PendingPropClear = true;
         }
+
+        private static void OnAdminStatusMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Host already knows it's admin (clientId == ServerClientId path
+            // in IsHostOrAdmin).  Skip the self-loopback so a host doesn't
+            // briefly flicker.
+            if (NetworkRoles.IsServer) return;
+
+            try
+            {
+                reader.ReadValueSafe(out byte flag);
+                SetLocalAdmin(flag != 0);
+                Debug.Log("[OWP] AdminStatus received: " + (flag != 0 ? "admin" : "not admin") + ".");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnAdminStatusMessage decode failed: " + ex.Message);
+            }
+        }
+
+        private static void OnPuckScaleMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Server-spawned pucks already have the correct local scale set
+            // server-side; no need to react to our own broadcast.
+            if (NetworkRoles.IsServer) return;
+
+            try
+            {
+                reader.ReadValueSafe(out ushort puckId);
+                reader.ReadValueSafe(out float scale);
+                // Drain on the main thread — Update calls PerPlayerPuckManager.ApplyPendingPuckScales.
+                PendingPuckScales.Enqueue(new PendingPuckScale { PuckId = puckId, Scale = scale });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnPuckScaleMessage decode failed: " + ex.Message);
+            }
+        }
+
+        public struct PendingPuckScale
+        {
+            public ushort PuckId;
+            public float  Scale;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingPuckScale> PendingPuckScales
+            = new System.Collections.Generic.Queue<PendingPuckScale>();
 
         private static bool TryGetServerCmm(out CustomMessagingManager cmm, out NetworkManager nm)
         {
