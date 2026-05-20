@@ -120,7 +120,9 @@ namespace MyPuckMod
             Quaternion spawnRot = Quaternion.identity;
 
             GameObject platformObj   = SpawnServerSideObject(platformPrefab,   spawnPos, spawnRot);
-            GameObject platformNCObj = SpawnServerSideObject(platformNCPrefab, spawnPos, spawnRot);
+            // platformNC = gate tops ("black bits") — intentionally not spawned
+            // server-side so they have zero collisions with body / stick / puck.
+            // The client still spawns it for visuals.
             GameObject platformsObj  = SpawnServerSideObject(platformsPrefab,  spawnPos, spawnRot);
             GameObject platformTObj  = SpawnServerSideObject(platformTPrefab,  spawnPos, spawnRot);
 
@@ -138,7 +140,6 @@ namespace MyPuckMod
             // Kinematic Rigidbodies on every collider root so the puck doesn't
             // try to push them.
             SetupKinematic(platformObj);
-            SetupKinematic(platformNCObj);
             SetupKinematic(platformsObj);
             SetupKinematic(platformTObj);
 
