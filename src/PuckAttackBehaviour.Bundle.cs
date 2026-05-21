@@ -122,6 +122,11 @@ namespace MyPuckMod
                     platformTPrefab = bundle.LoadAsset<GameObject>(asset);
                 else if (assetName.Contains("platform"))
                     platformPrefab = bundle.LoadAsset<GameObject>(asset);
+
+                // Standalone TheatreVideoScreen prefab (lives at
+                // assets/openworld/theatre/theatrevideoscreen.prefab in the bundle).
+                if (assetName.Contains("theatrevideoscreen") && asset.EndsWith(".prefab"))
+                    theatreVideoScreenPrefab = bundle.LoadAsset<GameObject>(asset);
             }
         }
     }

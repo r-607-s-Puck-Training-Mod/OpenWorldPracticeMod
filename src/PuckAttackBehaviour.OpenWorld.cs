@@ -280,9 +280,13 @@ namespace MyPuckMod
             GameObject platformNCObj = SpawnClientSideObject(platformNCPrefab, spawnPos, spawnRot);
             GameObject platformsObj  = SpawnClientSideObject(platformsPrefab,  spawnPos, spawnRot);
             GameObject platformTObj  = SpawnClientSideObject(platformTPrefab,  spawnPos, spawnRot);
+            // Standalone screen prefab — preserve the prefab's authored
+            // transform (the creator positions it inside the theatre area, so
+            // overriding pos/rot would land it flat on the ground at spawn).
+            GameObject theatreScreenObj = SpawnClientSideObjectPreserveTransform(theatreVideoScreenPrefab);
 
-            // Drive the "TheatreVideoScreen" GameObject baked into the platforms.
-            TheatreVideoScreen.TryAttach(platformObj, platformNCObj, platformsObj, platformTObj);
+            // Drive the "TheatreVideoScreen" GameObject (now its own prefab).
+            TheatreVideoScreen.TryAttach(theatreScreenObj, platformObj, platformNCObj, platformsObj, platformTObj);
 
             // Disable existing directional lights and add our own warm sun
             // for the open-world platform area.
@@ -305,6 +309,35 @@ namespace MyPuckMod
 
             _openWorldSpawnedClient = true;
             Debug.Log("[OWP] Open world visuals spawned (client side).");
+        }
+
+        /// <summary>
+        /// Same as <see cref="SpawnClientSideObject"/> but instantiates the
+        /// prefab with no position/rotation override, so the authored
+        /// transform on the prefab is preserved.  Used for the standalone
+        /// TheatreVideoScreen prefab, which the artist positions in-place
+        /// inside the theatre area.
+        /// </summary>
+        private GameObject SpawnClientSideObjectPreserveTransform(GameObject prefab)
+        {
+            if (prefab == null) return null;
+
+            GameObject obj = Instantiate(prefab);
+            openWorldClientObjects.Add(obj);
+
+            Collider[] cols = obj.GetComponentsInChildren<Collider>(true);
+            foreach (Collider c in cols)
+                if (c != null) Destroy(c);
+
+            Rigidbody[] rbs = obj.GetComponentsInChildren<Rigidbody>(true);
+            foreach (Rigidbody rb in rbs)
+                if (rb != null) Destroy(rb);
+
+            // Intentionally skip ApplyLighting / ApplyDistanceCullingLOD /
+            // ApplyFrustumCulling: the screen needs its authored material
+            // intact (TheatreVideoScreen swaps it to URP/Unlit for video) and
+            // must stay visible at any distance.
+            return obj;
         }
 
         /// <summary>

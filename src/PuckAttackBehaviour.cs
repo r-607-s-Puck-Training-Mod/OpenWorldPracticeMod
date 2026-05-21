@@ -30,6 +30,7 @@ namespace MyPuckMod
         GameObject platformNCPrefab;
         GameObject platformsPrefab;
         GameObject platformTPrefab;
+        GameObject theatreVideoScreenPrefab;
 
         // ── Open world tracking ────────────────────────────────────────
         private GameObject sunLightObject;
@@ -135,6 +136,10 @@ namespace MyPuckMod
                 EventManager.RemoveEventListener("Event_Server_OnChatCommand", onChatCommandAction);
                 onChatCommandAction = null;
             }
+
+            // Drop ClaimChanged subscribers so dead handlers from a previous
+            // mod-enable cycle don't accumulate across disable/re-enable.
+            TheatreVideoScreen.ResetSubscribers();
         }
 
         void Start()
