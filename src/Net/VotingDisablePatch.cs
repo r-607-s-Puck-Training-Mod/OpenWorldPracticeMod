@@ -128,7 +128,7 @@ namespace MyPuckMod.Net
                             // a null arg gracefully).
                             chat.Server_SendChatMessage(
                                 "<size=70%><color=#FF6666>Game-start voting is disabled on this practice server.</color></size>",
-                                "#e74c3c", clientId);
+                                "#e74c3c", new ulong[] { clientId });
                         }
                     }
                     catch { }

@@ -369,7 +369,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                 // StringUtils.WrapInColor null handling (its internal
                 // behaviour for null is unverified and a missing color
                 // would render the message wrapped in broken TMP markup).
-                chatMgr.Server_SendChatMessage("<size=75%>" + msg + "</size>", "#b8b8b8", clientId);
+                chatMgr.Server_SendChatMessage("<size=75%>" + msg + "</size>", "#b8b8b8", new[] { clientId });
             }
             catch (System.Exception ex)
             {
