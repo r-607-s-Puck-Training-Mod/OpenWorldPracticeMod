@@ -361,7 +361,15 @@ CTRL+CapsLock - Teleport to Spawn Point
                 // Wrap in <size=75%> so mod-authored status pings sit visually
                 // below regular chat — Puck's UIChat doesn't strip rich text
                 // from system messages, so this just works.
-                chatMgr.Server_SendChatMessageToClients("<size=75%>" + msg + "</size>", new[] { clientId });
+                // Puck b897 rename: Server_SendChatMessageToClients →
+                // Server_SendChatMessage with a `color` arg.  Use the
+                // game's SERVER_COLOR (#b8b8b8 gray) — matches the new
+                // convention for system / mod-authored chat lines.
+                // Passing a hex value rather than null avoids relying on
+                // StringUtils.WrapInColor null handling (its internal
+                // behaviour for null is unverified and a missing color
+                // would render the message wrapped in broken TMP markup).
+                chatMgr.Server_SendChatMessage("<size=75%>" + msg + "</size>", "#b8b8b8", clientId);
             }
             catch (System.Exception ex)
             {

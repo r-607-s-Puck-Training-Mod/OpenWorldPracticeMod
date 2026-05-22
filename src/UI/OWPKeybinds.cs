@@ -47,6 +47,39 @@ namespace MyPuckMod.UI
         // JsonUtility-default round-trip — robust against any user value
         // choice, including PuckMass = 0 (the old sentinel field).
         public PresetValues CustomValues;
+
+        // ── Custom minimap (open-world reskin of UIMinimap) ──────────────
+        // MiniMap.png shipped in OpenworldAssets replaces the rink texture.
+        // CenterX/Z + SizeX/Z map world-space player positions onto the
+        // image; tweak live via /owp_map_bounds in chat.  Defaults are a
+        // 300×300 m square centred on world origin — fine as a starting
+        // point; the user calibrates from there.  Field-initializer values
+        // populate when the field is missing from an older saved config
+        // (JsonUtility round-trip), so existing users get sane defaults
+        // without a migration step.
+        public float MinimapCenterX = 0f;
+        public float MinimapCenterZ = 0f;
+        public float MinimapSizeX   = 300f;
+        public float MinimapSizeZ   = 300f;
+
+        // Anchor pixel fractions: where on MiniMap.png the "anchor world
+        // coord" (typically spawn) should appear.  0.5/0.5 = geometric
+        // image centre.  Tune via /owp_map_anchor when the PNG draws
+        // spawn off-centre (e.g. the open-world platforms are skewed in
+        // one direction, so the user drew them with spawn at a non-centre
+        // pixel).  /owp_map_here computes bounds.center so the player's
+        // current world position lands at (AnchorX, AnchorZ) of the image.
+        public float MinimapAnchorX = 0.5f;
+        public float MinimapAnchorZ = 0.5f;
+
+        // Chip scale multiplier applied to every player / puck marker on
+        // the minimap.  1.0 = vanilla USS-defined size; smaller = shrink.
+        // The vanilla USS sizes chips as a large percentage of the rink
+        // container — fine for the original portrait rink shape, but with
+        // our square open-world container the absolute pixel sizes balloon
+        // because the container is now larger.  0.2 is a reasonable default
+        // for a small but visible marker; tunable live via /owp_map_chip_size.
+        public float MinimapChipScale = 0.2f;
     }
 
     public static class OWPKeybindManager

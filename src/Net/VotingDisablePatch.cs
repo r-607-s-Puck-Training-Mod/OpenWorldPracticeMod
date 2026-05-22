@@ -1,19 +1,24 @@
 using System;
 using HarmonyLib;
+using Unity.Collections;
 using Unity.Netcode;
 using UnityEngine;
 
 namespace MyPuckMod.Net
 {
     /// <summary>
-    /// Blocks <c>VoteType.Start</c> and <c>VoteType.Warmup</c> votes on the
-    /// server side so an open-world practice session can't be hijacked into a
-    /// real match by anyone typing <c>/vs</c> or <c>/vw</c>.  <c>VoteType.Kick</c>
-    /// is intentionally left alone — it's a moderation tool, not a game-start
-    /// path (see VoteManagerController.cs:36-61 in the decompile).
+    /// Blocks game-start and warmup votes on the server side so an open-world
+    /// practice session can't be hijacked into a real match by anyone typing
+    /// <c>/vs</c> or <c>/vw</c>.  Kick / forfeit votes are intentionally left
+    /// alone — they're moderation tools, not game-start paths.
     ///
-    /// Mirrors MaxPractice's <c>VoteManager_Server_CreateVote_Patch</c> but
-    /// always-on (no config flag) and gated through ModPresence like the rest
+    /// Targets <c>VoteManager.Server_AddVote</c> (Puck b897 vote rewrite — the
+    /// previous <c>Server_CreateVote(VoteType, …)</c> entry point and the
+    /// <c>VoteType</c> enum were removed).  Vote types are now identified by
+    /// string name; the stock vote names <c>"start"</c> and <c>"warmup"</c>
+    /// are the ones we block here.
+    ///
+    /// Always-on (no config flag) and gated through ModPresence like the rest
     /// of this mod's patches, so vanilla servers are untouched.
     /// </summary>
     public static class VotingDisablePatch
@@ -32,10 +37,10 @@ namespace MyPuckMod.Net
                 if (_harmony == null)
                     _harmony = new Harmony(HARMONY_ID);
 
-                var target = AccessTools.Method(typeof(VoteManager), "Server_CreateVote");
+                var target = AccessTools.Method(typeof(VoteManager), "Server_AddVote");
                 if (target == null)
                 {
-                    Debug.LogWarning("[OWP] VotingDisablePatch: VoteManager.Server_CreateVote not found — /vs and /vw will still work.");
+                    Debug.LogWarning("[OWP] VotingDisablePatch: VoteManager.Server_AddVote not found — /vs and /vw will still work.");
                     return;
                 }
 
@@ -63,25 +68,46 @@ namespace MyPuckMod.Net
         }
 
         // Harmony prefix.  Returning false skips the original so the vote is
-        // never created.  Returning true lets it through (kick votes, or any
-        // call originating off the server — VoteManager itself guards on
-        // IsServer for the rest).
+        // never created.  Returning true lets it through (kick / forfeit /
+        // anything not in our blocklist).
+        //
+        // Param names match the upstream Server_AddVote signature so Harmony
+        // binds them by name even if the parameter order shifts in a future
+        // build:
+        //   Server_AddVote(string name, string title, string description,
+        //                  PlayerTeam[] teams, float timeout, string steamId,
+        //                  int requiredVotes, object data = null)
         // ReSharper disable once UnusedMember.Global
-        public static bool SkipPrefix(VoteType voteType, Player startedBy)
+        public static bool SkipPrefix(string name, string steamId)
         {
             try
             {
                 if (NetworkManager.Singleton == null || !NetworkManager.Singleton.IsServer)
                     return true;
 
-                if (voteType != VoteType.Start && voteType != VoteType.Warmup)
+                // Vote names are case-sensitive in the new API and the stock
+                // ones are lowercase ("start", "warmup", "kick", "forfeit").
+                // Compare case-insensitively for robustness against any
+                // future mixed-case caller.
+                if (!string.Equals(name, "start",  StringComparison.OrdinalIgnoreCase)
+                 && !string.Equals(name, "warmup", StringComparison.OrdinalIgnoreCase))
+                {
                     return true;
+                }
 
+                // Resolve the requester (so we can DM them a status line back).
+                // steamId can be missing for system-triggered votes; in that
+                // case we skip the chat ping and just silently block.
                 ulong clientId = 0UL;
                 try
                 {
-                    if (startedBy != null && startedBy.NetworkObject != null)
-                        clientId = startedBy.NetworkObject.OwnerClientId;
+                    if (!string.IsNullOrEmpty(steamId))
+                    {
+                        var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                        var p = pm != null ? pm.GetPlayerBySteamId(new FixedString32Bytes(steamId)) : null;
+                        if (p != null && p.NetworkObject != null)
+                            clientId = p.NetworkObject.OwnerClientId;
+                    }
                 }
                 catch { }
 
@@ -92,15 +118,23 @@ namespace MyPuckMod.Net
                         var chat = NetworkBehaviourSingleton<ChatManager>.Instance;
                         if (chat != null)
                         {
-                            chat.Server_SendChatMessageToClients(
+                            // Puck b897: Server_SendChatMessageToClients was renamed
+                            // to Server_SendChatMessage with a required `color`
+                            // arg between content and clientIds.  Use ERROR_COLOR
+                            // (#e74c3c) — the inner <color=#FF6666> wrap on the
+                            // message visually wins inside the span, but the
+                            // outer color covers any glyph the inner wrap might
+                            // miss (and avoids relying on WrapInColor handling
+                            // a null arg gracefully).
+                            chat.Server_SendChatMessage(
                                 "<size=70%><color=#FF6666>Game-start voting is disabled on this practice server.</color></size>",
-                                new ulong[] { clientId });
+                                "#e74c3c", clientId);
                         }
                     }
                     catch { }
                 }
 
-                Debug.Log($"[OWP] VotingDisablePatch: blocked {voteType} vote.");
+                Debug.Log("[OWP] VotingDisablePatch: blocked '" + name + "' vote.");
                 return false;
             }
             catch (Exception ex)
