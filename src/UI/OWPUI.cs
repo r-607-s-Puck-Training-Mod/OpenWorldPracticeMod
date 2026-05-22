@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using MyPuckMod.Net;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.UIElements;
@@ -85,8 +86,9 @@ namespace MyPuckMod.UI
         // ── Bindable command list ──────────────────────────────────────
         // Display label → command string.  Every entry here renders as one
         // row in the COMMANDS tab.  /owp_* commands ride the CMM channel;
-        // everything else falls through to chat (server-side IsChatAvailable
-        // patch defangs the rate limiter so this still works on heavy spam).
+        // everything else falls through to chat, which is subject to the
+        // vanilla 3-ticket / 3-regen-per-sec rate limit (the IsChatAvailable
+        // bypass was removed because it also defanged regular chat spam).
         private static readonly Dictionary<string, string> LABEL_TO_COMMAND = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             // Per-player puck binds (CMM-routed)
@@ -1020,9 +1022,7 @@ namespace MyPuckMod.UI
             // saved state when the panel re-opens.
             OWPKeybindManager.LoadConfig();
             _spawnModeOverStickUI = OWPKeybindManager.Config.SpawnPuckOverStick;
-            _puckScaleUI = Mathf.Clamp(OWPKeybindManager.Config.PuckScale,
-                                       OWPPuckScaleRange.Min,
-                                       OWPPuckScaleRange.Max);
+            _presetUI = OWPKeybindManager.Config.Preset;
 
             _settingsSectionVE.Add(BuildToggleRow(
                 "SPAWN PUCK OVER STICK",
@@ -1037,46 +1037,487 @@ namespace MyPuckMod.UI
                     OWPKeybindManager.SaveConfig();
                 }));
 
-            _settingsSectionVE.Add(BuildSliderRow(
-                "PUCK SIZE",
-                "Visual scale of YOUR puck — every other player sees the "
-              + "same size you set here.  1.0× = vanilla (max), range "
-              + "0.85×–1.0× in 0.01 steps.  Affects collision radius too, "
-              + "so smaller pucks are harder to hit but bounce slightly "
-              + "differently.",
-                OWPPuckScaleRange.Min, OWPPuckScaleRange.Max, step: OWPPuckScaleRange.Step,
-                getter: () => _puckScaleUI,
-                setter: v =>
+            _settingsSectionVE.Add(BuildPresetDropdownRow(
+                "CONFIG PRESET",
+                "Picks the physics ruleset applied to YOUR skater, stick, and "
+              + "puck.  Other players are unaffected — everyone can run a "
+              + "different preset on the same server.  Vanilla = base game; "
+              + "Ponce / PHL apply the tournament feels; Custom unlocks "
+              + "per-field sliders below.",
+                getter: () => _presetUI,
+                setter: p =>
                 {
-                    _puckScaleUI = Mathf.Clamp(v, OWPPuckScaleRange.Min, OWPPuckScaleRange.Max);
-                    OWPKeybindManager.Config.PuckScale = _puckScaleUI;
-                    OWPKeybindManager.SaveConfig();
-                    // Push to server.  Bypasses chat — same CMM path /owp_*
-                    // commands use so the rate-limited chat bucket isn't
-                    // an issue when the user drags the slider quickly.
-                    string text = "/owp_pucksize " + _puckScaleUI.ToString("0.00",
-                        System.Globalization.CultureInfo.InvariantCulture);
-                    try { Net.OpenWorldNetworkSync.SendCommandToServer(text); }
-                    catch (Exception ex) { Debug.LogWarning("[OWP] /owp_pucksize send failed: " + ex.Message); }
+                    _presetUI = p;
+                    OWPKeybindManager.Config.Preset = p;
+                    // Picking Custom for the first time seeds CustomValues
+                    // from Ponce (the helper does this lazily) so the sliders
+                    // below have a sensible starting point.  Also push the
+                    // full values to the server so it has them before any
+                    // body / stick / puck spawns.
+                    if (p == ConfigPreset.Custom)
+                    {
+                        var values = OWPKeybindManager.GetOrCreateCustomValues();
+                        OWPKeybindManager.SaveConfig();
+                        try { OpenWorldNetworkSync.SendCustomConfigToServer(values); }
+                        catch (Exception ex) { Debug.LogWarning("[OWP] CustomConfig push on select failed: " + ex.Message); }
+                    }
+                    else
+                    {
+                        OWPKeybindManager.SaveConfig();
+                    }
+                    string text = "/owp_config " + p.ToString().ToLowerInvariant() + " silent";
+                    try { OpenWorldNetworkSync.SendCommandToServer(text); }
+                    catch (Exception ex) { Debug.LogWarning("[OWP] /owp_config send failed: " + ex.Message); }
+                    // Refresh per-field rows below — they switch between
+                    // editable (Custom) and read-only (other presets) and
+                    // their display values come from the active preset.
+                    RebuildCustomFieldsSection();
                 }));
+
+            // Per-field controls below the preset chips.  Always visible;
+            // editable only when preset == Custom (greyed otherwise).
+            _customFieldsSectionVE = new UITK.VisualElement();
+            _customFieldsSectionVE.style.marginTop = 8;
+            _settingsSectionVE.Add(_customFieldsSectionVE);
+            RebuildCustomFieldsSection();
         }
 
-        // Slider model field — mirrors the saved config value so the
-        // BuildSliderRow getter sees a stable handle.
-        private float _puckScaleUI = 1f;
+        // Dropdown model field — mirrors the saved config value so the
+        // BuildPresetDropdownRow getter sees a stable handle.
+        private ConfigPreset _presetUI = ConfigPreset.Vanilla;
+
+        // Container for the per-field stepper / toggle rows that live under
+        // the preset dropdown.  Rebuilt on every preset change so display
+        // values reflect the active preset and the enabled state matches
+        // (editable on Custom, read-only otherwise).
+        private UITK.VisualElement _customFieldsSectionVE;
+
+        // ── Per-field definitions ─────────────────────────────────────
+        // Data-driven row generation — each entry produces one slider or
+        // toggle row in the Custom panel.  Reflection-based get/set via
+        // System.Reflection FieldInfo against PresetValues.  Order in
+        // this list = order in the UI; group with section breaks via
+        // _customCategories below.
+
+        private enum CustomFieldKind { Float, Int, Bool }
+
+        private struct CustomFieldDef
+        {
+            public string Category;
+            public string FieldName;     // matches PresetValues field name (reflection)
+            public string Label;
+            public string Description;
+            public CustomFieldKind Kind;
+            public float Min, Max, Step; // ignored for Bool
+            public string Format;        // float display format, e.g. "0.00"
+        }
+
+        private static readonly CustomFieldDef[] _customFields = new[]
+        {
+            // ── Movement ─────────────────────────────────────────────
+            F("Movement", "TurnAccelerationBase",          "TURN ACCEL BASE",          "Base turning acceleration.",                                            0f, 10f, 0.05f),
+            F("Movement", "TurnBrakeAccelerationBase",     "TURN BRAKE ACCEL BASE",    "Counter-turn braking strength.",                                        0f, 20f, 0.1f),
+            F("Movement", "TurnMaxSpeedBase",              "TURN MAX SPEED BASE",      "Cap on how fast the body can rotate.",                                  0f,  5f, 0.05f),
+            F("Movement", "TurnAccelerationScaling",       "TURN ACCEL SCALING",       "How much turn-accel drops as linear speed grows.",                      0f,  2f, 0.01f),
+            F("Movement", "TurnBrakeAccelerationScaling",  "TURN BRAKE SCALING",       "How much turn-brake drops as linear speed grows.",                      0f,  2f, 0.01f),
+            F("Movement", "TurnMaxSpeedScaling",           "TURN MAX SPEED SCALING",   "How much turn-cap drops as linear speed grows.",                        0f,  1f, 0.01f),
+            F("Movement", "TurnDrag",                      "TURN DRAG",                "Angular-velocity damping when not steering.",                           0f, 10f, 0.1f),
+            F("Movement", "ForwardsAccelerationBase",      "FWD ACCEL BASE",           "Base forward acceleration.",                                            0f, 15f, 0.1f),
+            F("Movement", "ForwardsSprintAccelerationBase","FWD SPRINT ACCEL BASE",    "Sprint forward acceleration.",                                          0f, 15f, 0.1f),
+            F("Movement", "ForwardsAccelerationMin",       "FWD ACCEL MIN",            "Floor for forward accel after speed scaling.",                          0f, 10f, 0.1f),
+            F("Movement", "ForwardsSprintAccelerationMin", "FWD SPRINT ACCEL MIN",     "Floor for forward sprint accel after speed scaling.",                   0f, 10f, 0.1f),
+            F("Movement", "ForwardsAccelerationScaling",   "FWD ACCEL SCALING",        "How fast forward accel drops with speed.",                              0f,  5f, 0.05f),
+            F("Movement", "ForwardsSprintAccelerationScaling","FWD SPRINT ACCEL SCALING","How fast sprint accel drops with speed.",                             0f,  5f, 0.05f),
+            F("Movement", "BackwardsAccelerationBase",     "BACK ACCEL BASE",          "Base backward acceleration.",                                           0f, 15f, 0.1f),
+            F("Movement", "BackwardsSprintAccelerationBase","BACK SPRINT ACCEL BASE",  "Sprint backward acceleration.",                                         0f, 15f, 0.1f),
+            F("Movement", "BackwardsAccelerationMin",      "BACK ACCEL MIN",           "Floor for back accel after speed scaling.",                             0f, 10f, 0.1f),
+            F("Movement", "BackwardsSprintAccelerationMin","BACK SPRINT ACCEL MIN",    "Floor for back sprint accel after speed scaling.",                      0f, 10f, 0.1f),
+            F("Movement", "BackwardsAccelerationScaling",  "BACK ACCEL SCALING",       "How fast back accel drops with speed.",                                 0f,  5f, 0.05f),
+            F("Movement", "BackwardsSprintAccelerationScaling","BACK SPRINT ACCEL SCALING","How fast back sprint accel drops with speed.",                      0f,  5f, 0.05f),
+            F("Movement", "MaxForwardsSpeed",              "MAX FWD SPEED",            "Forward speed cap.",                                                    0f, 15f, 0.1f),
+            F("Movement", "MaxForwardsSprintSpeed",        "MAX FWD SPRINT",           "Sprint forward cap.",                                                   0f, 15f, 0.1f),
+            F("Movement", "MaxBackwardsSpeed",             "MAX BACK SPEED",           "Backward speed cap.",                                                   0f, 15f, 0.1f),
+            F("Movement", "MaxBackwardsSprintSpeed",       "MAX BACK SPRINT",          "Sprint backward cap.",                                                  0f, 15f, 0.1f),
+            F("Movement", "AngularForceMultiplier",        "ANGULAR FORCE MUL",        "Velocity-lean torque multiplier (carve depth).",                        0f, 15f, 0.1f),
+            F("Movement", "SlideTurnMultiplier",           "SLIDE TURN MUL",           "Turn-rate multiplier while sliding.",                                   0f,  5f, 0.05f),
+            F("Movement", "StopDrag",                      "STOP DRAG",                "Linear drag when neither moving nor sprinting.",                        0f, 10f, 0.05f),
+            F("Movement", "SlideDrag",                     "SLIDE DRAG",               "Linear drag while sliding.",                                            0f,  2f, 0.01f),
+            F("Movement", "BalanceRecoveryTime",           "BALANCE RECOVERY",         "Seconds to recover from a wobble (lower = stickier).",                  0f, 10f, 0.1f),
+            F("Movement", "PostSlideTurnTime",             "POST-SLIDE TURN TIME",     "How long the post-slide turn boost lasts.",                             0f,  2f, 0.05f),
+            F("Movement", "PostSlideTurnMax",              "POST-SLIDE TURN MAX",      "Cap on post-slide turn speed.",                                         0f,  5f, 0.05f),
+            F("Movement", "PostSlideTurnAcceleration",     "POST-SLIDE TURN ACCEL",    "Post-slide turn accel.",                                                0f, 10f, 0.1f),
+            F("Movement", "PostSlideBrakeAcceleration",    "POST-SLIDE BRAKE ACCEL",   "Post-slide counter-turn brake.",                                        0f, 20f, 0.1f),
+            // ── Stamina ──────────────────────────────────────────────
+            F("Stamina",  "StaminaRegenerationRate",       "STAMINA REGEN",            "Stamina regenerated per second.",                                       0f, 30f, 0.1f),
+            F("Stamina",  "SprintStaminaDrainRate",        "SPRINT DRAIN",             "Stamina drained per second while sprinting.",                           0f,  5f, 0.05f),
+            F("Stamina",  "SprintStaminaDrainRateOffset",  "SPRINT DRAIN OFFSET",      "Recovery offset added back every other physics tick.",                  0f,  2f, 0.01f),
+            F("Stamina",  "JumpStaminaDrain",              "JUMP DRAIN",               "Stamina cost per jump.",                                                0f,  1f, 0.005f, "0.000"),
+            // ── Stick ────────────────────────────────────────────────
+            B("Stick",    "DisableStickCollision",         "DISABLE STICK COLLISION",  "Stored on preset but currently NOT applied (see code comment)."),
+            B("Stick",    "DisableShaftCollision",         "DISABLE SHAFT COLLISION",  "Stored on preset but currently NOT applied (see code comment)."),
+            B("Stick",    "EnableMidStickCollider",        "ENABLE MID-STICK COLLIDER","Stored on preset but currently NOT applied (see code comment)."),
+            F("Stick",    "StickMass",                     "STICK MASS",               "Rigidbody mass of your stick.",                                         0f,  5f, 0.05f),
+            F("Stick",    "StickOnPuckInverseMass",        "STICK-ON-PUCK INV MASS",   "Effective inverse-mass of your stick while it's touching a puck (lower = heavier stick during contact = puck bounces off harder).  0 disables the override.",           0f,  2f, 0.01f),
+            B("Stick",    "AlterStickPositionerOutput",    "ALTER POSITIONER OUTPUT",  "Whether the StickPositioner output limits should be overridden."),
+            F("Stick",    "ShaftHandleProportionalGain",   "SHAFT P-GAIN",             "PID proportional gain on the shaft handle.",                            0f, 2000f, 25f, "0"),
+            F("Stick",    "StickPositionerOutputMax",      "POSITIONER OUTPUT MAX",    "Cap on the stick-positioner PID output.",                               0f, 3000f, 50f, "0"),
+            B("Stick",    "EnableStickSpeedDecay",         "ENABLE SPEED DECAY",       "If on, fast stick swings auto-cap the positioner output."),
+            I("Stick",    "StickSpeedDecaySpan",           "SPEED DECAY SPAN",         "Smoothing window in physics ticks.",                                    1, 200, 1),
+            F("Stick",    "StickSpeedDecayLimit",          "SPEED DECAY LIMIT",        "Avg speed (m/s) above which the cap kicks in.",                         0f, 50f, 0.5f),
+            F("Stick",    "StickSpeedDecayRate",           "SPEED DECAY RATE",         "How much to clamp per unit over the limit.",                            0f, 20f, 0.25f),
+            F("Stick",    "StickSpeedDecayMin",            "SPEED DECAY FLOOR",        "Minimum output the decay branch will clamp DOWN to.",                   0f, 1000f, 25f, "0"),
+            F("Stick",    "SoftCollisionForce",            "SOFT COLLISION FORCE",     "Push-out force when the stick hits the boards.",                        0f, 50f, 0.5f),
+            F("Stick",    "BladeTargetFocusPointOffsetY",  "BLADE FOCUS Y-OFFSET",     "Vertical offset of the blade-target focus point.",                     -1f,  1f, 0.01f),
+            // ── Puck ─────────────────────────────────────────────────
+            F("Puck",     "PuckMaxSpeed",                  "PUCK MAX SPEED",           "Hard cap on the puck's velocity.",                                      0f, 100f, 0.5f),
+            F("Puck",     "PuckScale",                     "PUCK SCALE",               "Visual size of your puck (1.0 = vanilla).",                             0.5f, 1.5f, 0.01f),
+            F("Puck",     "PuckDrag",                      "PUCK DRAG",                "Linear drag (base).",                                                   0f,  2f, 0.01f),
+            F("Puck",     "PuckMass",                      "PUCK MASS",                "Rigidbody mass of your puck.",                                          0f,  2f, 0.005f, "0.000"),
+            F("Puck",     "PuckStickTensorX",              "STICK TENSOR X",           "Inertia tensor for puck-on-stick contact (X axis).",                    0f, 0.05f, 0.0005f, "0.0000"),
+            F("Puck",     "PuckStickTensorY",              "STICK TENSOR Y",           "Inertia tensor for puck-on-stick contact (Y axis).",                    0f, 0.05f, 0.0005f, "0.0000"),
+            F("Puck",     "PuckStickTensorZ",              "STICK TENSOR Z",           "Inertia tensor for puck-on-stick contact (Z axis).",                    0f, 0.05f, 0.0005f, "0.0000"),
+            B("Puck",     "PuckDragSpeedDependence",       "SPEED-DEPENDENT DRAG",     "If on, drag grows cubically when puck speed exceeds NOMINAL SPEED."),
+            F("Puck",     "PuckNominalSpeed",              "PUCK NOMINAL SPEED",       "Reference speed where the cubic-drag curve crosses base drag.",         0f, 50f, 0.5f),
+            F("Puck",     "PuckDragFactor",                "PUCK DRAG FACTOR",         "Strength of the cubic drag term above NOMINAL SPEED.",                  0f, 0.01f, 0.0001f, "0.0000"),
+            B("Puck",     "EnablePuckThroughGroin",        "PUCK THROUGH GROIN",       "Puck phases through your groin collider (lets it pop the 5-hole).  Skater-only — goalies are unaffected."),
+            // ── Goalie ───────────────────────────────────────────────
+            // Movement caps + positioner-output applied ONLY when the
+            // player is in the Goalie role.  Skater fields above don't
+            // apply to goalies' movement (the reference mod branches at
+            // Movement.Start / StickPositioner.FixedUpdate on Role).
+            F("Goalie",   "GoalieMaxForwardsSpeed",        "GOALIE MAX FWD SPEED",     "Forward speed cap when wielder is a Goalie.",                           0f, 15f, 0.1f),
+            F("Goalie",   "GoalieMaxForwardsSprintSpeed",  "GOALIE MAX FWD SPRINT",    "Sprint forward cap for a Goalie.",                                      0f, 15f, 0.1f),
+            F("Goalie",   "GoalieMaxBackwardsSpeed",       "GOALIE MAX BACK SPEED",    "Backward speed cap for a Goalie.",                                      0f, 15f, 0.1f),
+            F("Goalie",   "GoalieMaxBackwardsSprintSpeed", "GOALIE MAX BACK SPRINT",   "Sprint backward cap for a Goalie.",                                     0f, 15f, 0.1f),
+            F("Goalie",   "GoalieTurnMaxSpeed",            "GOALIE TURN MAX SPEED",    "Cap on Goalie rotation speed.",                                         0f,  5f, 0.05f),
+            F("Goalie",   "GoalieTurnAcceleration",        "GOALIE TURN ACCEL",        "Goalie turn acceleration (static — no speed scaling).",                 0f, 10f, 0.05f),
+            F("Goalie",   "GoalieTurnBrakeAcceleration",   "GOALIE TURN BRAKE",        "Goalie counter-turn brake (static).",                                   0f, 20f, 0.1f),
+            F("Goalie",   "GoalieTurnDrag",                "GOALIE TURN DRAG",         "Goalie angular-velocity damping.",                                      0f, 10f, 0.1f),
+            F("Goalie",   "GoaliePositionerOutputMax",     "GOALIE POSITIONER OUT MAX","Stick-positioner PID output cap for goalies (replaces POSITIONER OUTPUT MAX in that role).", 0f, 3000f, 50f, "0"),
+        };
+
+        private static CustomFieldDef F(string cat, string field, string label, string desc, float min, float max, float step, string fmt = "0.00") =>
+            new CustomFieldDef { Category = cat, FieldName = field, Label = label, Description = desc, Kind = CustomFieldKind.Float, Min = min, Max = max, Step = step, Format = fmt };
+
+        private static CustomFieldDef I(string cat, string field, string label, string desc, int min, int max, int step) =>
+            new CustomFieldDef { Category = cat, FieldName = field, Label = label, Description = desc, Kind = CustomFieldKind.Int, Min = min, Max = max, Step = step, Format = "0" };
+
+        private static CustomFieldDef B(string cat, string field, string label, string desc) =>
+            new CustomFieldDef { Category = cat, FieldName = field, Label = label, Description = desc, Kind = CustomFieldKind.Bool };
+
+        // Active "view" PresetValues — what the rows display.  When the
+        // user is on Custom, this is Config.CustomValues (read AND write).
+        // For Vanilla / Ponce / PHL it's the matching baked constant (or
+        // null for Vanilla, in which case rows display "—").
+        private PresetValues GetActiveDisplayValues()
+        {
+            switch (_presetUI)
+            {
+                case ConfigPreset.Custom: return OWPKeybindManager.GetOrCreateCustomValues();
+                case ConfigPreset.Ponce:  return ConfigPresets.Ponce;
+                case ConfigPreset.PHL:    return ConfigPresets.PHL;
+                default:                  return null; // Vanilla — display dashes
+            }
+        }
+
+        private void RebuildCustomFieldsSection()
+        {
+            if (_customFieldsSectionVE == null) return;
+            _customFieldsSectionVE.Clear();
+
+            // Banner explaining the current state (helps the user
+            // understand why rows are or aren't editable).
+            var banner = new UITK.Label(_presetUI == ConfigPreset.Custom
+                ? "EDITING CUSTOM PRESET — changes save and push to server live."
+                : "DISPLAYING " + _presetUI.ToString().ToUpperInvariant() + " — switch to CUSTOM to edit.");
+            banner.style.fontSize = 11;
+            banner.style.color = _presetUI == ConfigPreset.Custom ? Accent : TextDim;
+            banner.style.unityFontStyleAndWeight = FontStyle.Bold;
+            banner.style.letterSpacing = 1;
+            banner.style.marginTop = 4; banner.style.marginBottom = 8;
+            ForceUIFont(banner);
+            _customFieldsSectionVE.Add(banner);
+
+            bool editable = (_presetUI == ConfigPreset.Custom);
+            string currentCategory = null;
+            foreach (var def in _customFields)
+            {
+                if (def.Category != currentCategory)
+                {
+                    currentCategory = def.Category;
+                    _customFieldsSectionVE.Add(MakeSectionHeader(currentCategory.ToUpperInvariant()));
+                }
+                _customFieldsSectionVE.Add(BuildCustomFieldRow(def, editable));
+            }
+        }
 
         /// <summary>
-        /// Stepper row: label + description on the left, "[−] value [+]" on
-        /// the right.  Built out of regular styled buttons because the
-        /// UITK <c>Slider</c> default stylesheet doesn't load in this mod
-        /// context — the track + thumb render invisibly and the row looks
-        /// empty.  Also, only the +/- click paths fire <paramref name="setter"/>;
-        /// the initial display only refreshes the value label, so re-opening
-        /// the panel doesn't spuriously push the current value to the server.
+        /// One row for one custom-config field.  Steppers for floats / ints,
+        /// toggle pill for bools.  When <paramref name="editable"/> is false
+        /// the controls are still rendered (so the user can see the active
+        /// preset's value) but greyed and unresponsive.
         /// </summary>
-        private UITK.VisualElement BuildSliderRow(string label, string description,
-            float min, float max, float step,
-            System.Func<float> getter, System.Action<float> setter)
+        private UITK.VisualElement BuildCustomFieldRow(CustomFieldDef def, bool editable)
+        {
+            var values = GetActiveDisplayValues();
+            var field = values != null
+                ? typeof(PresetValues).GetField(def.FieldName,
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                : null;
+
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 6;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 14; row.style.paddingRight = 14;
+            row.style.paddingTop = 8; row.style.paddingBottom = 8;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 12;
+
+            var title = new UITK.Label(def.Label);
+            title.style.fontSize = 12;
+            title.style.color = editable ? TextPrimary : TextMuted;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            ForceUIFont(title);
+            textCol.Add(title);
+
+            var desc = new UITK.Label(def.Description);
+            desc.style.fontSize = 10;
+            desc.style.color = TextDim;
+            desc.style.marginTop = 1;
+            desc.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(desc);
+            textCol.Add(desc);
+
+            row.Add(textCol);
+
+            if (def.Kind == CustomFieldKind.Bool)
+            {
+                var pill = new UITK.Button();
+                pill.style.height = 28; pill.style.minWidth = 64; pill.style.maxWidth = 64;
+                pill.style.paddingLeft = 0; pill.style.paddingRight = 0;
+                pill.style.paddingTop = 0; pill.style.paddingBottom = 0;
+                pill.style.marginLeft = 8;
+                pill.style.borderTopLeftRadius = 14; pill.style.borderTopRightRadius = 14;
+                pill.style.borderBottomLeftRadius = 14; pill.style.borderBottomRightRadius = 14;
+                SetBorderWidth(pill, 1f);
+                pill.style.unityFontStyleAndWeight = FontStyle.Bold;
+                pill.style.fontSize = 11;
+                pill.style.letterSpacing = 1;
+                pill.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+                pill.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+                ForceUIFont(pill);
+
+                void RefreshPill()
+                {
+                    bool v = field != null && (bool)field.GetValue(values);
+                    pill.text = field == null ? "—" : (v ? "ON" : "OFF");
+                    pill.style.backgroundColor = new UITK.StyleColor(v && editable ? AccentDim : ButtonBg);
+                    pill.style.color = editable ? (v ? TextPrimary : TextMuted) : TextDim;
+                    SetBorderColor(pill, v && editable ? Accent : PanelBorder);
+                }
+                RefreshPill();
+
+                if (editable && field != null)
+                {
+                    pill.clicked += () =>
+                    {
+                        bool cur = (bool)field.GetValue(values);
+                        field.SetValue(values, !cur);
+                        OnCustomValueEdited();
+                        RefreshPill();
+                    };
+                }
+                row.Add(pill);
+            }
+            else
+            {
+                // Numeric stepper: [-]  [value]  [+]
+                var stepper = new UITK.VisualElement();
+                stepper.style.flexDirection = UITK.FlexDirection.Row;
+                stepper.style.alignItems = UITK.Align.Center;
+                stepper.style.justifyContent = UITK.Justify.FlexEnd;
+                stepper.style.flexShrink = 0;
+
+                UITK.Button MakeBtn(string txt)
+                {
+                    var b = new UITK.Button() { text = txt };
+                    b.style.width = 30; b.style.height = 28;
+                    b.style.minWidth = 30; b.style.maxWidth = 30;
+                    b.style.paddingLeft = 0; b.style.paddingRight = 0;
+                    b.style.paddingTop = 0; b.style.paddingBottom = 0;
+                    b.style.fontSize = 16;
+                    b.style.unityFontStyleAndWeight = FontStyle.Bold;
+                    b.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+                    b.style.borderTopLeftRadius = BTN_RADIUS; b.style.borderTopRightRadius = BTN_RADIUS;
+                    b.style.borderBottomLeftRadius = BTN_RADIUS; b.style.borderBottomRightRadius = BTN_RADIUS;
+                    SetBorderWidth(b, 0f);
+                    b.style.backgroundColor = new UITK.StyleColor(editable ? ButtonBg : TabInactiveBg);
+                    b.style.color = editable ? TextPrimary : TextDim;
+                    ForceUIFont(b);
+                    if (editable) AddButtonFlash(b);
+                    return b;
+                }
+
+                var minus = MakeBtn("-");
+                var plus  = MakeBtn("+");
+
+                // Editable text field instead of a read-only label so users
+                // can type values directly.  Commits on Enter or focus-out;
+                // SetFloat clamps to the field's [Min, Max] so an out-of-range
+                // typed value snaps back on display.
+                var valueField = new UITK.TextField();
+                valueField.style.minWidth = 84; valueField.style.maxWidth = 84;
+                valueField.style.height = 28;
+                valueField.style.fontSize = 12;
+                valueField.style.color = editable ? Accent : TextDim;
+                valueField.style.unityFontStyleAndWeight = FontStyle.Bold;
+                valueField.style.letterSpacing = 1;
+                valueField.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+                valueField.style.marginLeft = 6; valueField.style.marginRight = 6;
+                valueField.style.backgroundColor = new UITK.StyleColor(TextFieldBg);
+                valueField.isReadOnly = !editable;
+                valueField.selectAllOnFocus = true;
+                ForceUIFont(valueField);
+                // The inner TextElement holds the actual text colour /
+                // alignment in UITK 1.x — style on the outer field alone
+                // doesn't reach the rendered glyphs in every Unity build.
+                var inner = valueField.Q(className: "unity-text-element");
+                if (inner != null)
+                {
+                    inner.style.color = editable ? Accent : TextDim;
+                    inner.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+                    inner.style.backgroundColor = new UITK.StyleColor(TextFieldBg);
+                }
+
+                float GetFloat()
+                {
+                    if (field == null) return 0f;
+                    if (def.Kind == CustomFieldKind.Int) return (int)field.GetValue(values);
+                    return (float)field.GetValue(values);
+                }
+                void SetFloat(float v)
+                {
+                    v = Mathf.Clamp(v, def.Min, def.Max);
+                    if (def.Kind == CustomFieldKind.Int)
+                        field.SetValue(values, Mathf.RoundToInt(v));
+                    else
+                        field.SetValue(values, v);
+                    OnCustomValueEdited();
+                }
+                void Refresh()
+                {
+                    string text;
+                    if (field == null)
+                    {
+                        text = "—";
+                    }
+                    else
+                    {
+                        float v = GetFloat();
+                        text = v.ToString(def.Format, System.Globalization.CultureInfo.InvariantCulture);
+                    }
+                    // SetValueWithoutNotify so this doesn't recurse into the
+                    // change callback when stepper buttons drive the value.
+                    valueField.SetValueWithoutNotify(text);
+                }
+                Refresh();
+
+                if (editable && field != null)
+                {
+                    minus.clicked += () =>
+                    {
+                        float raw = GetFloat() - def.Step;
+                        float snapped = Mathf.Round(raw / def.Step) * def.Step;
+                        SetFloat(snapped);
+                        Refresh();
+                    };
+                    plus.clicked += () =>
+                    {
+                        float raw = GetFloat() + def.Step;
+                        float snapped = Mathf.Round(raw / def.Step) * def.Step;
+                        SetFloat(snapped);
+                        Refresh();
+                    };
+
+                    void CommitTyped()
+                    {
+                        string raw = valueField.value;
+                        if (float.TryParse(raw,
+                                System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                out float parsed))
+                        {
+                            SetFloat(parsed);
+                        }
+                        // Always refresh: a parse failure (or an in-range
+                        // typed value that needed format normalisation) both
+                        // need the display reset to the canonical form.
+                        Refresh();
+                    }
+
+                    valueField.RegisterCallback<UITK.FocusOutEvent>(_ => CommitTyped());
+                    valueField.RegisterCallback<UITK.KeyDownEvent>(evt =>
+                    {
+                        if (evt.keyCode == KeyCode.Return || evt.keyCode == KeyCode.KeypadEnter)
+                        {
+                            CommitTyped();
+                            valueField.Blur();
+                            evt.StopPropagation();
+                        }
+                        else if (evt.keyCode == KeyCode.Escape)
+                        {
+                            // Revert: re-display the underlying value
+                            // without committing the in-progress text.
+                            Refresh();
+                            valueField.Blur();
+                            evt.StopPropagation();
+                        }
+                    });
+                }
+
+                stepper.Add(minus);
+                stepper.Add(valueField);
+                stepper.Add(plus);
+                row.Add(stepper);
+            }
+
+            return row;
+        }
+
+        /// <summary>
+        /// Called from every Custom slider / toggle change.  Persists the
+        /// keybind config to disk and pushes the full bundle to the server
+        /// so the patches pick up the new values on the next FixedUpdate
+        /// tick (and immediately for the body / stick / puck one-shot fields
+        /// via PerPlayerConfigManager.SetCustomValues).
+        /// </summary>
+        private void OnCustomValueEdited()
+        {
+            OWPKeybindManager.SaveConfig();
+            try { OpenWorldNetworkSync.SendCustomConfigToServer(OWPKeybindManager.GetOrCreateCustomValues()); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] CustomConfig push on edit failed: " + ex.Message); }
+        }
+
+        /// <summary>
+        /// Three-option preset dropdown: label + description on the left,
+        /// Vanilla / Ponce / PHL chips on the right.  Built as three styled
+        /// buttons rather than a UITK <c>DropdownField</c> because that
+        /// control's default stylesheet doesn't load in the mod context (same
+        /// reason BuildSliderRow used buttons instead of <c>Slider</c>).
+        /// Only the click path fires <paramref name="setter"/>; rebuilding
+        /// the row from saved state never spuriously pushes a /owp_config to
+        /// the server.
+        /// </summary>
+        private UITK.VisualElement BuildPresetDropdownRow(string label, string description,
+            System.Func<ConfigPreset> getter, System.Action<ConfigPreset> setter)
         {
             var row = new UITK.VisualElement();
             row.style.flexDirection = UITK.FlexDirection.Row;
@@ -1111,85 +1552,67 @@ namespace MyPuckMod.UI
 
             row.Add(textCol);
 
-            // Stepper: [-]  [value]  [+]
-            var stepper = new UITK.VisualElement();
-            stepper.style.flexDirection = UITK.FlexDirection.Row;
-            stepper.style.alignItems = UITK.Align.Center;
-            stepper.style.justifyContent = UITK.Justify.FlexEnd;
-            stepper.style.flexShrink = 0;
+            var chips = new UITK.VisualElement();
+            chips.style.flexDirection = UITK.FlexDirection.Row;
+            chips.style.alignItems = UITK.Align.Center;
+            chips.style.justifyContent = UITK.Justify.FlexEnd;
+            chips.style.flexShrink = 0;
 
-            UITK.Button MakeStepperButton(string text)
+            var buttons = new Dictionary<ConfigPreset, UITK.Button>();
+
+            UITK.Button MakeChip(ConfigPreset preset, string text)
             {
                 var b = new UITK.Button() { text = text };
-                b.style.width = 36; b.style.height = 32;
-                b.style.minWidth = 36; b.style.maxWidth = 36;
-                b.style.paddingLeft = 0; b.style.paddingRight = 0;
-                b.style.paddingTop = 0; b.style.paddingBottom = 0;
-                b.style.fontSize = 18;
+                b.style.height = 32;
+                b.style.minWidth = 72;
+                b.style.paddingLeft = 12; b.style.paddingRight = 12;
+                b.style.paddingTop = 0;   b.style.paddingBottom = 0;
+                b.style.marginLeft = 6;
+                b.style.fontSize = 12;
+                b.style.letterSpacing = 2;
                 b.style.unityFontStyleAndWeight = FontStyle.Bold;
                 b.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
-                b.style.borderTopLeftRadius = BTN_RADIUS; b.style.borderTopRightRadius = BTN_RADIUS;
-                b.style.borderBottomLeftRadius = BTN_RADIUS; b.style.borderBottomRightRadius = BTN_RADIUS;
-                SetBorderWidth(b, 0f);
-                b.style.backgroundColor = new UITK.StyleColor(ButtonBg);
-                b.style.color = TextPrimary;
+                b.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+                b.style.borderTopLeftRadius = 16; b.style.borderTopRightRadius = 16;
+                b.style.borderBottomLeftRadius = 16; b.style.borderBottomRightRadius = 16;
+                SetBorderWidth(b, 1f);
                 ForceUIFont(b);
                 AddButtonFlash(b);
+                b.clicked += () =>
+                {
+                    // Skip the setter (which sends a /owp_config) if nothing
+                    // changed — clicking the already-selected chip shouldn't
+                    // chatter on the wire.
+                    if (getter() == preset) return;
+                    setter(preset);
+                    RefreshChipStyles();
+                };
+                buttons[preset] = b;
                 return b;
             }
 
-            // ASCII "-" / "+" only — the panel font ships without U+2212
-            // glyph coverage so the "−" we tried before rendered as a blank
-            // tofu and the button looked empty (just a dark rectangle).
-            var minusBtn = MakeStepperButton("-");
-            var plusBtn  = MakeStepperButton("+");
-
-            var valueLabel = new UITK.Label();
-            valueLabel.style.minWidth = 72; valueLabel.style.maxWidth = 72;
-            valueLabel.style.fontSize = 14;
-            valueLabel.style.color = Accent;
-            valueLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-            valueLabel.style.letterSpacing = 1;
-            valueLabel.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
-            valueLabel.style.marginLeft = 8; valueLabel.style.marginRight = 8;
-            ForceUIFont(valueLabel);
-
-            void RefreshLabel()
+            // Local helper that re-paints every chip according to the current
+            // selection.  Closes over `buttons` and `getter`.
+            void RefreshChipStyles()
             {
-                float v = Mathf.Clamp(getter(), min, max);
-                valueLabel.text = v.ToString("0.00",
-                    System.Globalization.CultureInfo.InvariantCulture) + "×";
-            }
-
-            void StepBy(float delta)
-            {
-                float raw = getter() + delta;
-                float snapped = Mathf.Round(raw / step) * step;
-                snapped = Mathf.Clamp(snapped, min, max);
-                // Skip the setter (which sends a network command) if nothing
-                // actually changed — clicking + at max or − at min shouldn't
-                // chatter on the wire.
-                if (Mathf.Abs(snapped - Mathf.Clamp(getter(), min, max)) < step * 0.5f)
+                ConfigPreset active = getter();
+                foreach (var kvp in buttons)
                 {
-                    RefreshLabel();
-                    return;
+                    bool on = kvp.Key == active;
+                    kvp.Value.style.backgroundColor = new UITK.StyleColor(on ? AccentDim : ButtonBg);
+                    kvp.Value.style.color = on ? TextPrimary : TextMuted;
+                    SetBorderColor(kvp.Value, on ? Accent : PanelBorder);
                 }
-                setter(snapped);
-                RefreshLabel();
             }
 
-            minusBtn.clicked += () => StepBy(-step);
-            plusBtn.clicked  += () => StepBy(+step);
+            chips.Add(MakeChip(ConfigPreset.Vanilla, "VANILLA"));
+            chips.Add(MakeChip(ConfigPreset.Ponce,   "PONCE"));
+            chips.Add(MakeChip(ConfigPreset.PHL,     "PHL"));
+            chips.Add(MakeChip(ConfigPreset.Custom,  "CUSTOM"));
 
-            // Initial display only — does NOT call setter.  Re-opening the
-            // panel must not spuriously push the current value to the
-            // server (was generating a /owp_pucksize on every F1).
-            RefreshLabel();
+            RefreshChipStyles();
 
-            stepper.Add(minusBtn);
-            stepper.Add(valueLabel);
-            stepper.Add(plusBtn);
-            row.Add(stepper);
+            row.Add(chips);
             return row;
         }
 
@@ -1818,7 +2241,12 @@ namespace MyPuckMod.UI
         private static Key KeyCodeToKey(KeyCode kc)
         {
             if (kc >= KeyCode.A && kc <= KeyCode.Z)             return (Key)((int)Key.A       + (kc - KeyCode.A));
-            if (kc >= KeyCode.Alpha0 && kc <= KeyCode.Alpha9)   return (Key)((int)Key.Digit0  + (kc - KeyCode.Alpha0));
+            // Unity's Input System orders the Digit* values as Digit1..Digit9
+            // then Digit0 (Digit0 is at the END, not the start), so the naive
+            // `Digit0 + (Alpha - Alpha0)` arithmetic landed on garbage keys
+            // for the 1-9 row digits — only the 0 key bound correctly.
+            if (kc == KeyCode.Alpha0)                           return Key.Digit0;
+            if (kc >= KeyCode.Alpha1 && kc <= KeyCode.Alpha9)   return (Key)((int)Key.Digit1  + (kc - KeyCode.Alpha1));
             if (kc >= KeyCode.Keypad0 && kc <= KeyCode.Keypad9) return (Key)((int)Key.Numpad0 + (kc - KeyCode.Keypad0));
             if (kc >= KeyCode.F1 && kc <= KeyCode.F12)          return (Key)((int)Key.F1      + (kc - KeyCode.F1));
             switch (kc)

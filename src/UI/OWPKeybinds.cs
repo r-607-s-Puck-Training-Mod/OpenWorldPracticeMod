@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using MyPuckMod.Net;
 using UnityEngine;
 
 namespace MyPuckMod.UI
@@ -20,26 +21,84 @@ namespace MyPuckMod.UI
         // legacy "2.1m in front, ice-raycast" behaviour is used.
         public bool SpawnPuckOverStick = false;
 
-        // Visual puck size override.  1.0 = vanilla; clamped to
-        // [PuckScaleMin, PuckScaleMax] on send.  Persisted locally so the
-        // preference survives a restart, but the server is authoritative —
-        // /owp_pucksize sends the value, and on every puck spawn the server
-        // applies + replicates the scale via OWPMOD/PuckScale so other
-        // players see the same puck size you do.
-        public float PuckScale = 1f;
-    }
+        // Per-player config preset.  Vanilla = base game, no overrides.
+        // Persisted locally so the preference survives a restart, but the
+        // server is authoritative — /owp_config sends the value and on every
+        // puck / body / stick spawn the server applies the preset's values to
+        // that player's avatar.  Remote clients see the resulting puck scale
+        // via OWPMOD/ConfigPreset so each puck renders at the owner's chosen
+        // size.  JsonUtility silently drops the old PuckScale field on load
+        // from pre-preset configs — anyone with a non-default size pre-rename
+        // re-picks via the dropdown.
+        public ConfigPreset Preset = ConfigPreset.Vanilla;
 
-    /// <summary>Allowed range for the puck-scale preference.</summary>
-    public static class OWPPuckScaleRange
-    {
-        public const float Min  = 0.85f;
-        public const float Max  = 1.0f;
-        public const float Step = 0.01f;
+        // User-defined preset values, active when Preset == Custom.  Pushed
+        // to the server via OWPMOD/CustomConfig.  Seeded from Ponce on first
+        // use via OWPKeybindManager.GetOrCreateCustomValues.
+        //
+        // IMPORTANT: this can't be left null and lazy-seeded purely on null
+        // checks — Unity's JsonUtility cannot represent null for nested
+        // [Serializable] reference types.  On the first SaveConfig (which
+        // happens the moment the user toggles any setting), JsonUtility
+        // writes `"CustomValues":{...all-zeros...}` to disk, and the next
+        // LoadConfig returns a non-null PresetValues with every field at 0.
+        // GetOrCreateCustomValues uses the bool Initialized sentinel on the
+        // bundle itself (set true by ConfigPresets.Clone) to detect the
+        // JsonUtility-default round-trip — robust against any user value
+        // choice, including PuckMass = 0 (the old sentinel field).
+        public PresetValues CustomValues;
     }
 
     public static class OWPKeybindManager
     {
         public static OWPKeybindConfig Config { get; private set; } = new OWPKeybindConfig();
+
+        /// <summary>
+        /// Lazily-seed and return the user's Custom preset values.  Seeded
+        /// from Ponce on first call (gives the user a known-good starting
+        /// point — better than zeros).  Caller may mutate the returned
+        /// object directly; subsequent calls return the same instance.
+        ///
+        /// Sentinel: <see cref="PresetValues.Initialized"/>.  ConfigPresets.Clone
+        /// sets it true, so any properly-seeded bundle round-trips as
+        /// Initialized = true through JsonUtility.  A JsonUtility-default
+        /// instance (CustomValues serialised null → reloaded as a non-null
+        /// PresetValues with every field zero) has Initialized = false and
+        /// triggers a reseed.  Robust against any user value choice — the
+        /// old PuckMass &lt;= 0 sentinel wiped real edits the moment the
+        /// user dragged PuckMass down to 0 (the slider's min).
+        ///
+        /// Migration: configs saved before the Initialized field was added
+        /// will deserialise with Initialized = false but otherwise-valid
+        /// data.  Detect that case (any obviously-non-default field present)
+        /// and promote in place rather than wiping the user's edits.
+        /// </summary>
+        public static PresetValues GetOrCreateCustomValues()
+        {
+            if (Config.CustomValues == null)
+            {
+                Config.CustomValues = ConfigPresets.Clone(ConfigPresets.Ponce);
+                return Config.CustomValues;
+            }
+            if (!Config.CustomValues.Initialized)
+            {
+                // Heuristic for migration vs. fresh JsonUtility-default:
+                // if any of these structurally-required fields is non-zero
+                // we have real user data — promote the flag in place.
+                // Otherwise it's an all-zero default and we reseed.
+                var cv = Config.CustomValues;
+                bool hasRealData = cv.PuckMass > 0f
+                                || cv.PuckScale > 0f
+                                || cv.PuckMaxSpeed > 0f
+                                || cv.StickMass > 0f
+                                || cv.MaxForwardsSpeed > 0f;
+                if (hasRealData)
+                    cv.Initialized = true;
+                else
+                    Config.CustomValues = ConfigPresets.Clone(ConfigPresets.Ponce);
+            }
+            return Config.CustomValues;
+        }
 
         private static string GameDir        => Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
         private static string ConfigDir      => Path.Combine(GameDir, "config");

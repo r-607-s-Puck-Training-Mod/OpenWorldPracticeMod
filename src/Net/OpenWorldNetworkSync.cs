@@ -63,10 +63,23 @@ namespace MyPuckMod.Net
         // server".  Sent on connect right after Hello.  The client uses
         // this to decide whether admin-only commands are listed in the F1 UI.
         private const string CMM_ADMIN_STATUS      = "OWPMOD/AdminStatus";
-        // Server → clients: "puck with this id now has this visual scale".
-        // Used by the per-player puck-size preference so other players see
-        // your puck at whatever size you chose.
-        private const string CMM_PUCK_SCALE        = "OWPMOD/PuckScale";
+        // Server → clients: "puck with this id is owned by a player whose
+        // config preset is X (rendering at scale Y)".  Receivers apply
+        // the scale directly to the puck transform.  Replaces the older
+        // OWPMOD/PuckScale message — the per-player size is now one
+        // facet of the broader per-player ConfigPreset system.  The
+        // scale is sent inline (rather than derived from the enum) so
+        // Custom-preset pucks render at the user's chosen size on remote
+        // clients without the remote side needing to know the full
+        // custom values.
+        private const string CMM_CONFIG_PRESET     = "OWPMOD/ConfigPreset";
+        // Client → server: full PresetValues payload for the client's
+        // Custom preset.  Sent on every slider change in the F1 panel,
+        // and on session start if the local Preset == Custom (so the
+        // server has the values before the player spawns).  Bypasses
+        // OWPMOD/Cmd's chat-style /owp_config because the payload is too
+        // big for a chat command argument (~50 floats).
+        private const string CMM_CUSTOM_CONFIG     = "OWPMOD/CustomConfig";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -195,9 +208,10 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_MOVE,        OnPropMoveMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CHUNKS,           ChunkSyncClient.OnChunkMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_ADMIN_STATUS,     OnAdminStatusMessage);
-                    _cmm.RegisterNamedMessageHandler(CMM_PUCK_SCALE,       OnPuckScaleMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_CONFIG_PRESET,    OnConfigPresetMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_CUSTOM_CONFIG,    OnCustomConfigMessage);
                     _registered = true;
-                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks/AdminStatus/PuckScale).");
+                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks/AdminStatus/ConfigPreset/CustomConfig).");
                 }
                 catch (Exception ex)
                 {
@@ -232,7 +246,7 @@ namespace MyPuckMod.Net
                         {
                             SendHelloToClient(existingId);
                             SendAdminStatusToClient(existingId);
-                            PerPlayerPuckManager.SendAllPuckScalesToClient(existingId);
+                            PerPlayerConfigManager.SendAllPresetsToClient(existingId);
                             if (ServerOpenWorldActive)
                                 SendEnterToClient(existingId);
                         }
@@ -328,7 +342,7 @@ namespace MyPuckMod.Net
             _lastSeenLocalClientId = NO_LOCAL_CLIENT_ID;
             PendingClientEnter = false;
             PendingClientLeave = false;
-            PendingPuckScales.Clear();
+            PendingConfigPresets.Clear();
             ServerOpenWorldActive = false;
             SetLocalAdmin(false);
         }
@@ -347,7 +361,8 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_MOVE);
                 _cmm.UnregisterNamedMessageHandler(CMM_CHUNKS);
                 _cmm.UnregisterNamedMessageHandler(CMM_ADMIN_STATUS);
-                _cmm.UnregisterNamedMessageHandler(CMM_PUCK_SCALE);
+                _cmm.UnregisterNamedMessageHandler(CMM_CONFIG_PRESET);
+                _cmm.UnregisterNamedMessageHandler(CMM_CUSTOM_CONFIG);
             }
             catch { }
             _registered = false;
@@ -417,11 +432,11 @@ namespace MyPuckMod.Net
                     pab.StartCoroutine(ResendHandshakeLater(clientId, 1f));
             }
 
-            // Late-join: push every active puck-scale override so the new
+            // Late-join: push every active non-Vanilla preset so the new
             // client sees existing players' resized pucks immediately
             // instead of normal-sized until the owner re-spawns.
-            try { PerPlayerPuckManager.SendAllPuckScalesToClient(clientId); }
-            catch (Exception ex) { Debug.LogWarning("[OWP] SendAllPuckScalesToClient failed: " + ex.Message); }
+            try { PerPlayerConfigManager.SendAllPresetsToClient(clientId); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] SendAllPresetsToClient failed: " + ex.Message); }
 
             if (!ServerOpenWorldActive) return;
             // Host's own clientId doesn't need a CMM message — it already
@@ -459,7 +474,7 @@ namespace MyPuckMod.Net
             {
                 SendHelloToClient(clientId);
                 SendAdminStatusToClient(clientId);
-                PerPlayerPuckManager.SendAllPuckScalesToClient(clientId);
+                PerPlayerConfigManager.SendAllPresetsToClient(clientId);
                 Debug.Log("[OWP] Resent handshake to client " + clientId + " (1 s retry).");
             }
             catch (Exception ex)
@@ -564,61 +579,112 @@ namespace MyPuckMod.Net
         }
 
         /// <summary>
-        /// Server → all clients: "puck <paramref name="puckId"/> should
-        /// render at scale <paramref name="scale"/>".  Called from
-        /// <c>PerPlayerPuckManager</c> on every puck spawn for a player with
-        /// a non-default puck-size preference, and on every change to that
-        /// preference.  Clients write the scale into the puck's transform
-        /// on receipt.
+        /// Server → all clients: "puck <paramref name="puckId"/> is owned by
+        /// a player whose config preset is <paramref name="preset"/> and
+        /// whose puck should render at scale <paramref name="puckScale"/>".
+        /// Server-side helpers resolve the scale (custom-aware) and pass
+        /// it in.  Clients write it directly to the puck transform on
+        /// receipt — no per-preset lookup needed, so Custom pucks render
+        /// at the owner's chosen size even though remotes don't know the
+        /// owner's other custom values.
         /// </summary>
-        public static void BroadcastPuckScale(ushort puckId, float scale)
+        public static void BroadcastConfigPreset(ushort puckId, ConfigPreset preset)
+        {
+            ulong ownerId = OwnerOfPuck(puckId);
+            if (ownerId == NOT_FOUND_OWNER)
+            {
+                // Unowned puck (vanilla face-off puck, stale id, etc.).  Skip
+                // the broadcast — we'd otherwise resolve scale against the
+                // host's custom values, which would mis-scale unrelated pucks.
+                Debug.LogWarning("[OWP] BroadcastConfigPreset: owner not found for puckId=" + puckId + " — skipping.");
+                return;
+            }
+            BroadcastConfigPreset(puckId, preset,
+                PerPlayerConfigManager.ResolvedPuckScale(ownerId, preset));
+        }
+
+        // Sentinel for OwnerOfPuck "not found".  Distinct from
+        // NetworkManager.ServerClientId so callers can tell apart
+        // "the host owns this" from "no owner could be identified".
+        private const ulong NOT_FOUND_OWNER = ulong.MaxValue;
+
+        private static void BroadcastConfigPreset(ushort puckId, ConfigPreset preset, float puckScale)
         {
             if (!TryGetServerCmm(out var cmm, out var nm)) return;
-
             int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
             if (remoteClients <= 0) return;
 
             try
             {
-                // 2 (id) + 4 (scale) = 6 bytes.
-                var writer = new FastBufferWriter(8, Allocator.Temp, 32);
+                // 2 (id) + 1 (preset byte) + 4 (puck scale) = 7 bytes.
+                var writer = new FastBufferWriter(16, Allocator.Temp, 32);
                 try
                 {
                     writer.WriteValueSafe(puckId);
-                    writer.WriteValueSafe(scale);
-                    cmm.SendNamedMessageToAll(CMM_PUCK_SCALE, writer);
+                    writer.WriteValueSafe((byte)preset);
+                    writer.WriteValueSafe(puckScale);
+                    cmm.SendNamedMessageToAll(CMM_CONFIG_PRESET, writer);
                 }
                 finally { writer.Dispose(); }
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[OWP] BroadcastPuckScale failed: " + ex.Message);
+                Debug.LogWarning("[OWP] BroadcastConfigPreset failed: " + ex.Message);
             }
         }
 
         /// <summary>
-        /// Server → single client: targeted version of <see cref="BroadcastPuckScale"/>.
+        /// Server → single client: targeted version of <see cref="BroadcastConfigPreset"/>.
         /// Used by the late-join bulk push so new joiners see existing
         /// resized pucks at the correct size before the owners re-spawn.
         /// </summary>
-        public static void SendPuckScaleToClient(ulong clientId, ushort puckId, float scale)
+        public static void SendConfigPresetToClient(ulong clientId, ushort puckId, ConfigPreset preset)
         {
             if (!TryGetServerCmm(out var cmm, out var nm)) return;
+            ulong ownerId = OwnerOfPuck(puckId);
+            if (ownerId == NOT_FOUND_OWNER)
+            {
+                Debug.LogWarning("[OWP] SendConfigPresetToClient: owner not found for puckId=" + puckId + " — skipping.");
+                return;
+            }
+            float puckScale = PerPlayerConfigManager.ResolvedPuckScale(ownerId, preset);
             try
             {
-                var writer = new FastBufferWriter(8, Allocator.Temp, 32);
+                var writer = new FastBufferWriter(16, Allocator.Temp, 32);
                 try
                 {
                     writer.WriteValueSafe(puckId);
-                    writer.WriteValueSafe(scale);
-                    cmm.SendNamedMessage(CMM_PUCK_SCALE, clientId, writer);
+                    writer.WriteValueSafe((byte)preset);
+                    writer.WriteValueSafe(puckScale);
+                    cmm.SendNamedMessage(CMM_CONFIG_PRESET, clientId, writer);
                 }
                 finally { writer.Dispose(); }
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[OWP] SendPuckScaleToClient failed: " + ex.Message);
+                Debug.LogWarning("[OWP] SendConfigPresetToClient failed: " + ex.Message);
             }
+        }
+
+        // Reverse-lookup helper.  Server-only.  Used to resolve the owner
+        // when we only have a puck NetworkObjectId in hand (broadcast paths).
+        // Returns <see cref="NOT_FOUND_OWNER"/> when no tracked owner exists
+        // (vanilla face-off puck, stale id, etc.) — callers should skip the
+        // broadcast in that case rather than substituting ServerClientId,
+        // which would incorrectly resolve scale against the host's own
+        // custom values.
+        private static ulong OwnerOfPuck(ushort puckId)
+        {
+            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            if (pm == null) return NOT_FOUND_OWNER;
+            foreach (var puck in pm.GetPucks())
+            {
+                if (puck == null) continue;
+                if ((ushort)puck.NetworkObjectId != puckId) continue;
+                var owner = PerPlayerConfigManager.TryGetOwnerOfPuck(puck);
+                return owner != null ? owner.OwnerClientId : NOT_FOUND_OWNER;
+            }
+            return NOT_FOUND_OWNER;
         }
 
         /// <summary>Server: send "enter open world" to a single client (late joiner).</summary>
@@ -813,37 +879,28 @@ namespace MyPuckMod.Net
         }
 
         /// <summary>
-        /// Read the local <see cref="UI.OWPKeybindConfig.PuckScale"/> from
-        /// disk and ship it to the server as <c>/owp_pucksize &lt;value&gt;</c>
+        /// Read the local <see cref="UI.OWPKeybindConfig.Preset"/> from disk
+        /// and ship it to the server as <c>/owp_config &lt;preset&gt;</c>
         /// over the same CMM channel <see cref="SendCommandToServer"/> uses.
-        /// No-op for default (1.0×) so we don't add wire chatter for the
-        /// common case.  Called from <see cref="ModPresence.Activate"/> so
-        /// both pure clients (via Hello) and hosts (via IsServer) push the
+        /// No-op for Vanilla so we don't add wire chatter for the common
+        /// case.  Called from <see cref="ModPresence.Activate"/> so both
+        /// pure clients (via Hello) and hosts (via IsServer) push the
         /// preference once at session start — pure-client send routes
         /// through CMM, host send short-circuits to a local
         /// HandleOwpBindCommand call inside SendCommandToServer.
         /// </summary>
-        internal static void SendOwnPuckSizePreferenceIfNonDefault()
+        internal static void SendOwnConfigPresetIfNotVanilla()
         {
             UI.OWPKeybindManager.LoadConfig();
             var cfg = UI.OWPKeybindManager.Config;
             if (cfg == null) return;
+            if (cfg.Preset == ConfigPreset.Vanilla) return;
 
-            float scale = UnityEngine.Mathf.Clamp(cfg.PuckScale,
-                UI.OWPPuckScaleRange.Min,
-                UI.OWPPuckScaleRange.Max);
-
-            // Skip the send if the player is on the default size — no need
-            // to take up CMM bandwidth restating "use vanilla scale".  Use a
-            // half-step epsilon so anything within rounding of 1.0× counts
-            // as default.
-            if (UnityEngine.Mathf.Abs(scale - 1f) < UI.OWPPuckScaleRange.Step * 0.5f)
-                return;
-
-            string cmd = "/owp_pucksize " + scale.ToString("0.00",
-                System.Globalization.CultureInfo.InvariantCulture);
+            // `silent` suppresses the server's chat echo — joining a server
+            // shouldn't pop a "Config preset set to X" message every session.
+            string cmd = "/owp_config " + cfg.Preset.ToString().ToLowerInvariant() + " silent";
             SendCommandToServer(cmd);
-            Debug.Log("[OWP] Sent local PuckScale preference (" + cmd + ") on join.");
+            Debug.Log("[OWP] Sent local ConfigPreset preference (" + cmd + ") on join.");
         }
 
         private static void OnEnterMessage(ulong senderId, FastBufferReader reader)
@@ -955,7 +1012,7 @@ namespace MyPuckMod.Net
             }
         }
 
-        private static void OnPuckScaleMessage(ulong senderId, FastBufferReader reader)
+        private static void OnConfigPresetMessage(ulong senderId, FastBufferReader reader)
         {
             // Server-spawned pucks already have the correct local scale set
             // server-side; no need to react to our own broadcast.
@@ -964,23 +1021,115 @@ namespace MyPuckMod.Net
             try
             {
                 reader.ReadValueSafe(out ushort puckId);
-                reader.ReadValueSafe(out float scale);
-                // Drain on the main thread — Update calls PerPlayerPuckManager.ApplyPendingPuckScales.
-                PendingPuckScales.Enqueue(new PendingPuckScale { PuckId = puckId, Scale = scale });
+                reader.ReadValueSafe(out byte presetByte);
+                reader.ReadValueSafe(out float puckScale);
+                // Drain on the main thread — Update calls PerPlayerConfigManager.ApplyClientConfigPreset.
+                PendingConfigPresets.Enqueue(new PendingConfigPreset
+                {
+                    PuckId    = puckId,
+                    Preset    = (ConfigPreset)presetByte,
+                    PuckScale = puckScale,
+                });
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[OWP] OnPuckScaleMessage decode failed: " + ex.Message);
+                Debug.LogWarning("[OWP] OnConfigPresetMessage decode failed: " + ex.Message);
             }
         }
 
-        public struct PendingPuckScale
+        public struct PendingConfigPreset
         {
-            public ushort PuckId;
-            public float  Scale;
+            public ushort       PuckId;
+            public ConfigPreset Preset;
+            public float        PuckScale;
         }
-        public static readonly System.Collections.Generic.Queue<PendingPuckScale> PendingPuckScales
-            = new System.Collections.Generic.Queue<PendingPuckScale>();
+        public static readonly System.Collections.Generic.Queue<PendingConfigPreset> PendingConfigPresets
+            = new System.Collections.Generic.Queue<PendingConfigPreset>();
+
+        // ── Custom config payload (client → server) ────────────────────────
+
+        /// <summary>
+        /// Client → server: ship the local user's Custom preset values to
+        /// the server.  Called from the F1 panel on every slider change
+        /// (and from <see cref="SendOwnCustomConfigIfActive"/> on session
+        /// start when the local preset is Custom).  Host short-circuits
+        /// to a direct SetCustomValues call.  Payload is ~210 bytes per
+        /// send — fine, but UI throttles via the chip-stepper model so
+        /// the rate stays under one packet per click.
+        /// </summary>
+        public static void SendCustomConfigToServer(PresetValues values)
+        {
+            if (values == null) return;
+            var nm = NetworkManager.Singleton;
+            if (nm == null) return;
+
+            if (nm.IsServer)
+            {
+                // Host path: skip the wire entirely.
+                PerPlayerConfigManager.SetCustomValues(nm.LocalClientId, values);
+                return;
+            }
+
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(256, Allocator.Temp, 1024);
+                try
+                {
+                    PresetValuesSerializer.Write(writer, values);
+                    cmm.SendNamedMessage(CMM_CUSTOM_CONFIG, NetworkManager.ServerClientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendCustomConfigToServer failed: " + ex.Message);
+            }
+        }
+
+        private static void OnCustomConfigMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Server-only sink.  Pure clients never receive this — but the
+            // CMM register call lives in EnsureRegistered which runs on
+            // every peer, so guard anyway.
+            if (!NetworkRoles.IsServer) return;
+
+            try
+            {
+                var values = PresetValuesSerializer.Read(reader);
+                if (values != null)
+                {
+                    // Trust boundary: clamp every field to the same range
+                    // the F1 UI enforces and strip NaN / Infinity / zero-
+                    // mass values.  Without this a malicious client could
+                    // crash physics by sending PuckMass=0 or NaN turn-accel.
+                    PresetValuesSerializer.Sanitize(values);
+                    PerPlayerConfigManager.SetCustomValues(senderId, values);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnCustomConfigMessage decode failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Read OWPKeybindConfig from disk; if the local Preset is Custom,
+        /// push the values to the server so they're available before the
+        /// body spawns.  Called from ModPresence.Activate alongside the
+        /// /owp_config push.
+        /// </summary>
+        internal static void SendOwnCustomConfigIfActive()
+        {
+            UI.OWPKeybindManager.LoadConfig();
+            var cfg = UI.OWPKeybindManager.Config;
+            if (cfg == null || cfg.Preset != ConfigPreset.Custom) return;
+            var values = UI.OWPKeybindManager.GetOrCreateCustomValues();
+            SendCustomConfigToServer(values);
+            Debug.Log("[OWP] Sent local Custom preset values on join.");
+        }
 
         private static bool TryGetServerCmm(out CustomMessagingManager cmm, out NetworkManager nm)
         {

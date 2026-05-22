@@ -21,7 +21,7 @@ namespace MyPuckMod
             // ── Per-player puck binds ────────────────────────────────
             // All /owp_* commands are authoritative on the server and route
             // through HandleOwpBindCommand which knows how to parse optional
-            // arguments (e.g. "/owp_spawn stick", "/owp_pucksize 1.5").
+            // arguments (e.g. "/owp_spawn stick", "/owp_config ponce").
             // Match on the head before any space so arg-bearing commands
             // still resolve here instead of falling through to other gates.
             string head = command;
@@ -95,7 +95,7 @@ namespace MyPuckMod
                 // the rigidbodies settled with no ice under them and the rink
                 // felt collisionless until something jolted them.
                 TeardownAndRestoreRink();
-                PerPlayerPuckManager.TeleportAllToPlayerPosition();
+                PerPlayerConfigManager.TeleportAllToPlayerPosition();
             }
 
             if (command == "/spawnpoint")
@@ -105,7 +105,7 @@ namespace MyPuckMod
                 // the caller stays "in" the world.
                 var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
                 Player caller = pm != null ? pm.GetPlayerByClientId(clientId) : null;
-                if (caller != null) PerPlayerPuckManager.TeleportToPlayerPosition(caller);
+                if (caller != null) PerPlayerConfigManager.TeleportToPlayerPosition(caller);
             }
 
             if (command == "/worldreturn")
@@ -121,7 +121,7 @@ namespace MyPuckMod
                 // lands everyone they're settling onto the new platform
                 // colliders, not the rink that's about to vanish.
                 ReturnToOpenWorld();
-                PerPlayerPuckManager.TeleportAllToPlayerPosition();
+                PerPlayerConfigManager.TeleportAllToPlayerPosition();
             }
 
             if (command == "/modhelp")
@@ -171,7 +171,7 @@ CTRL+CapsLock - Teleport to Spawn Point
 
         // ────────────────────────────────────────────────────────────────
         // Per-player bind dispatch (server side).  Each /owp_* command
-        // resolves the sender to a Player and routes to PerPlayerPuckManager,
+        // resolves the sender to a Player and routes to PerPlayerConfigManager,
         // which teleports the player's single tracked puck rather than
         // spawning a new one.
         // ────────────────────────────────────────────────────────────────
@@ -185,7 +185,7 @@ CTRL+CapsLock - Teleport to Spawn Point
             string[] parts = command.Split(' ');
             string cmd = parts[0];
 
-            // /owp_pucksize is special — it stores a per-client scale
+            // /owp_config is special — it stores a per-client preset
             // preference, no Player object needed.  Pre-handle before the
             // PlayerManager lookup so it works on the host's connect path
             // where ModPresence.Activate sends our local preference BEFORE
@@ -193,22 +193,27 @@ CTRL+CapsLock - Teleport to Spawn Point
             // PlayerManager (LocalClientId is set, but the corresponding
             // Player NetworkObject hasn't spawned yet).  Without this the
             // preference was silently dropped on every host session start.
-            if (string.Equals(cmd, "/owp_pucksize", System.StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(cmd, "/owp_config", System.StringComparison.OrdinalIgnoreCase))
             {
-                if (parts.Length < 2
-                    || !float.TryParse(parts[1],
-                        System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        out var requestedScale))
+                if (parts.Length < 2 || !ConfigPresets.TryParse(parts[1], out var requestedPreset))
                 {
-                    SendOwpFeedback("Usage: /owp_pucksize <0.85-1.0>", clientId);
+                    SendOwpFeedback("Usage: /owp_config <vanilla|ponce|phl>", clientId);
                     return;
                 }
-                PerPlayerPuckManager.SetPuckScale(clientId, requestedScale);
-                SendOwpFeedback("Puck size set to "
-                    + PerPlayerPuckManager.GetPuckScaleFor(clientId)
-                        .ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
-                    clientId);
+                PerPlayerConfigManager.SetPreset(clientId, requestedPreset);
+                // Suppress the chat echo when the command comes from a
+                // programmatic source (UI dropdown change, ModPresence join push).
+                // The UI / join-push paths append " silent" to the command —
+                // only typed `/owp_config ponce` from chat lacks that suffix
+                // and deserves a confirmation message.
+                bool silent = parts.Length >= 3
+                    && string.Equals(parts[2], "silent", System.StringComparison.OrdinalIgnoreCase);
+                if (!silent)
+                {
+                    SendOwpFeedback("Config preset set to "
+                        + ConfigPresets.DisplayName(PerPlayerConfigManager.GetPresetFor(clientId)),
+                        clientId);
+                }
                 return;
             }
 
@@ -222,30 +227,30 @@ CTRL+CapsLock - Teleport to Spawn Point
                 case "/owp_spawn":
                 {
                     bool overStick = parts.Length > 1 && string.Equals(parts[1], "stick", System.StringComparison.OrdinalIgnoreCase);
-                    PerPlayerPuckManager.SpawnInFront(player, overStick);
+                    PerPlayerConfigManager.SpawnInFront(player, overStick);
                     feedback = overStick ? "Puck spawned over stick" : "Puck spawned";
                     break;
                 }
-                case "/owp_fpfwd":    PerPlayerPuckManager.GroundPass(player, true);                 feedback = "Ground pass forward";   break;
-                case "/owp_fpback":   PerPlayerPuckManager.GroundPass(player, false);                feedback = "Ground pass back";      break;
-                case "/owp_apfwd":    PerPlayerPuckManager.AirPass(player, true,  180f, 0.65f);      feedback = "High pass forward";     break;
-                case "/owp_apback":   PerPlayerPuckManager.AirPass(player, false, 100f, 1f);         feedback = "High pass back";        break;
-                case "/owp_lift":     PerPlayerPuckManager.LiftPuck(player);                         feedback = "Lift puck";             break;
-                case "/owp_rhit":     PerPlayerPuckManager.RandomHitPuck(player);                    feedback = "Random hit";            break;
-                case "/owp_setspawn": PerPlayerPuckManager.SetSpawnPoint(player);                    feedback = "Spawn point set";       break;
+                case "/owp_fpfwd":    PerPlayerConfigManager.GroundPass(player, true);                 feedback = "Ground pass forward";   break;
+                case "/owp_fpback":   PerPlayerConfigManager.GroundPass(player, false);                feedback = "Ground pass back";      break;
+                case "/owp_apfwd":    PerPlayerConfigManager.AirPass(player, true,  180f, 0.65f);      feedback = "High pass forward";     break;
+                case "/owp_apback":   PerPlayerConfigManager.AirPass(player, false, 100f, 1f);         feedback = "High pass back";        break;
+                case "/owp_lift":     PerPlayerConfigManager.LiftPuck(player);                         feedback = "Lift puck";             break;
+                case "/owp_rhit":     PerPlayerConfigManager.RandomHitPuck(player);                    feedback = "Random hit";            break;
+                case "/owp_setspawn": PerPlayerConfigManager.SetSpawnPoint(player);                    feedback = "Spawn point set";       break;
                 case "/owp_tpspawn":
-                    if (!PerPlayerPuckManager.TryTeleportToSpawnPoint(player))
+                    if (!PerPlayerConfigManager.TryTeleportToSpawnPoint(player))
                     {
                         Debug.Log("[OWP] No spawn point set for client " + clientId);
                         feedback = "No spawn point set — use SET SPAWN POINT first";
                     }
                     else
                     {
-                        PerPlayerPuckManager.SpawnInFront(player);
+                        PerPlayerConfigManager.SpawnInFront(player);
                         feedback = "Teleported to spawn point";
                     }
                     break;
-                // /owp_pucksize is handled above the Player lookup — see the
+                // /owp_config is handled above the Player lookup — see the
                 // early-return at the top of this method.
             }
 

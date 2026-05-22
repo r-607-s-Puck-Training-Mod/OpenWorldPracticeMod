@@ -19,7 +19,7 @@ namespace MyPuckMod.Net
     ///
     ///   2. <c>PuckManager.Server_DespawnPucks(bool)</c> → prefix replaces the
     ///      body with a filtered version that despawns only pucks NOT owned by
-    ///      <see cref="PerPlayerPuckManager"/>.  Without this, the despawn cascade
+    ///      <see cref="PerPlayerConfigManager"/>.  Without this, the despawn cascade
     ///      that fires before warmup-/face-off-/replay-spawns nukes every per-player
     ///      puck on the platform.  Replay pucks honour the original includeReplay
     ///      flag so replay tooling still gets a clean slate.
@@ -63,11 +63,60 @@ namespace MyPuckMod.Net
 
                 _patched = true;
                 Debug.Log("[OWP] WarmupPuckSuppressor patched — phase puck spawns blocked, per-player pucks protected from mass despawn.");
+
+                // Catch-up sweep: if the patch landed AFTER the server already
+                // fired its initial Server_SpawnPucksForPhase (timing window
+                // is larger on workshop-loaded mods than on Plugins-folder
+                // mods), the un-owned pucks are sitting in the rink right
+                // now.  Remove them so the practice server starts clean.
+                SweepUnownedPucks();
             }
             catch (Exception ex)
             {
                 Debug.LogWarning("[OWP] WarmupPuckSuppressor patch failed: " + ex.Message);
             }
+        }
+
+        /// <summary>
+        /// Despawn every puck that isn't owned by <see cref="PerPlayerConfigManager"/>.
+        /// Runs once on patch application to handle the case where the
+        /// initial warmup spawn already happened before we could install the
+        /// prefix patch (workshop-mod load order).  Server-only.
+        /// </summary>
+        private static void SweepUnownedPucks()
+        {
+            if (NetworkManager.Singleton == null || !NetworkManager.Singleton.IsServer)
+                return;
+
+            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            if (pm == null) return;
+
+            if (_pucksField == null)
+                _pucksField = AccessTools.Field(typeof(PuckManager), "pucks");
+            if (_pucksField == null) return;
+
+            if (!(_pucksField.GetValue(pm) is System.Collections.IEnumerable list))
+                return;
+
+            var snapshot = new List<Puck>();
+            foreach (var entry in list)
+                if (entry is Puck p) snapshot.Add(p);
+
+            int killed = 0;
+            foreach (Puck puck in snapshot)
+            {
+                if (puck == null) continue;
+                if (PerPlayerConfigManager.IsOwnedPuck(puck)) continue;
+                try { pm.Server_DespawnPuck(puck); killed++; }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[OWP] WarmupPuckSuppressor sweep: Server_DespawnPuck threw: " + ex.Message);
+                }
+            }
+
+            if (killed > 0)
+                Debug.Log("[OWP] WarmupPuckSuppressor sweep on patch-apply: despawned "
+                          + killed + " pre-existing unowned puck(s).");
         }
 
         public static void Disable()
@@ -93,7 +142,7 @@ namespace MyPuckMod.Net
 
         /// <summary>
         /// Replacement for <c>PuckManager.Server_DespawnPucks(bool)</c>: walks
-        /// the puck list ourselves and skips anything <see cref="PerPlayerPuckManager"/>
+        /// the puck list ourselves and skips anything <see cref="PerPlayerConfigManager"/>
         /// owns.  Without this, the game's phase-boundary "wipe all pucks" calls
         /// would also nuke our per-player pucks; players would be left puck-less
         /// until the next character respawn.
@@ -130,7 +179,7 @@ namespace MyPuckMod.Net
                 foreach (Puck puck in snapshot)
                 {
                     if (puck == null) continue;
-                    if (PerPlayerPuckManager.IsOwnedPuck(puck)) { kept++; continue; }
+                    if (PerPlayerConfigManager.IsOwnedPuck(puck)) { kept++; continue; }
                     bool isReplay = puck.IsReplay != null && puck.IsReplay.Value;
                     if (!includeReplay && isReplay) continue;
                     try { __instance.Server_DespawnPuck(puck); killed++; }

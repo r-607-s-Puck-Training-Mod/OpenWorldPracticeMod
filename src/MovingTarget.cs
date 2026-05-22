@@ -19,19 +19,19 @@ namespace MyPuckMod
 
             if (collision.gameObject.name.ToLower().Contains("puck"))
             {
-                // Route the post-hit puck respawn through PerPlayerPuckManager
+                // Route the post-hit puck respawn through PerPlayerConfigManager
                 // keyed on the SHOOTER, not the controller's bookmarked puck.
                 // The old path (mod.SpawnPuckInFront()) operated on whatever
                 // puck Object.Find landed on first — on a dedicated server
                 // with multiple players that's an unrelated puck.
                 //
                 // Resolve owner from the collision's Puck component, then
-                // call PerPlayerPuckManager.SpawnInFront(owner) which uses
+                // call PerPlayerConfigManager.SpawnInFront(owner) which uses
                 // the owner's PlayerBody as the reference frame.  Fall back
                 // to the legacy path if we can't identify the shooter (e.g.
                 // a vanilla puck somehow reached the target).
                 var puckComp = collision.gameObject.GetComponentInParent<Puck>();
-                Player owner = PerPlayerPuckManager.TryGetOwnerOfPuck(puckComp);
+                Player owner = PerPlayerConfigManager.TryGetOwnerOfPuck(puckComp);
                 if (owner != null)
                 {
                     // overStick=false: this runs server-side and the server's
@@ -39,7 +39,7 @@ namespace MyPuckMod
                     // servers (and not the shooter's preference even on a host).
                     // Default to the rink-spawn behavior; players who want
                     // stick-spawn can use /owp_spawn stick instead.
-                    PerPlayerPuckManager.SpawnInFront(owner, overStick: false);
+                    PerPlayerConfigManager.SpawnInFront(owner, overStick: false);
                 }
                 else
                     mod.SpawnPuckInFront();

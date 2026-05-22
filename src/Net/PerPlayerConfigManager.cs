@@ -8,15 +8,22 @@ using UnityEngine;
 namespace MyPuckMod
 {
     /// <summary>
-    /// Server-authoritative per-player puck manager.  Each connected player
-    /// gets a single Puck spawned once and reused for every bind event — puck
-    /// actions teleport + set velocity on that same puck rather than spawning
-    /// a fresh one.  This is the pattern that works on dedicated servers:
-    /// the client sends a chat command, the server runs the action on that
-    /// player's puck, and the game's existing Rigidbody sync replicates
+    /// Server-authoritative per-player puck + config manager.  Each connected
+    /// player gets a single Puck spawned once and reused for every bind event
+    /// — puck actions teleport + set velocity on that same puck rather than
+    /// spawning a fresh one.  This is the pattern that works on dedicated
+    /// servers: the client sends a chat command, the server runs the action
+    /// on that player's puck, and the game's existing Rigidbody sync replicates
     /// state to every client.
+    ///
+    /// Also owns the per-player <see cref="ConfigPreset"/> state — replacing
+    /// the older per-player puck-size preference.  The preset governs the
+    /// player's own skater body / stick / puck values (see <see cref="ConfigPresets"/>).
+    /// Other players' visuals (puck scale) are derived from the preset and
+    /// broadcast over the <c>OWPMOD/ConfigPreset</c> CMM message so remote
+    /// clients render each puck at the owner's chosen size.
     /// </summary>
-    public static class PerPlayerPuckManager
+    public static class PerPlayerConfigManager
     {
         // clientId -> Puck.  Keyed on NetworkManager's OwnerClientId (the
         // same id used by PlayerManager.GetPlayerByClientId and by chat RPCs).
@@ -26,24 +33,32 @@ namespace MyPuckMod
         private static readonly Dictionary<ulong, Vector3>   _savedPos = new Dictionary<ulong, Vector3>();
         private static readonly Dictionary<ulong, Quaternion> _savedRot = new Dictionary<ulong, Quaternion>();
 
-        // Per-player visual puck-scale override.  Sourced from each client's
-        // OWPKeybindConfig.PuckScale, sent server-side via /owp_pucksize.
+        // Per-player config preset.  Sourced from each client's
+        // OWPKeybindConfig.Preset, sent server-side via /owp_config.
         // Survives the player's puck respawning (team switch etc.) so they
         // don't have to re-send on every body spawn.  Cleared on disconnect.
-        private const float DefaultPuckScale = 1f;
-        private const float MinPuckScale     = 0.85f;
-        private const float MaxPuckScale     = 1.0f;
-        private static readonly Dictionary<ulong, float> _puckScales = new Dictionary<ulong, float>();
+        private static readonly Dictionary<ulong, ConfigPreset> _configPresets = new Dictionary<ulong, ConfigPreset>();
 
-        // Client-side: scales received via OWPMOD/PuckScale for pucks that
+        // Per-player Custom preset values (the user-tunable bundle).  Only
+        // populated for clients whose Preset is ConfigPreset.Custom; sent
+        // server-side via the OWPMOD/CustomConfig CMM message whenever the
+        // user changes a slider.  PresetForBody / PresetForStick / etc.
+        // consult this dict (via GetCustomValuesFor) when the player's
+        // preset is Custom, instead of the static Ponce/PHL constants.
+        private static readonly Dictionary<ulong, PresetValues> _customValues = new Dictionary<ulong, PresetValues>();
+
+        // Client-side: scales received via OWPMOD/ConfigPreset for pucks that
         // hadn't yet appeared in PuckManager.GetPucks() at the moment of
         // arrival.  We hook Event_Everyone_OnPuckSpawned and drain matching
         // entries when the puck eventually spawns locally.  Without this,
-        // the race between the puck's NetworkObject sync and our CMM scale
+        // the race between the puck's NetworkObject sync and our CMM preset
         // broadcast meant remote players sometimes never saw resized pucks.
+        // We store the scale directly (not the preset enum) because for
+        // Custom presets the scale is per-owner and can't be derived
+        // remotely from the enum alone — the server sends the scale inline.
         private static readonly Dictionary<ushort, float> _pendingClientScales = new Dictionary<ushort, float>();
-        private static Action<Dictionary<string, object>> _onPuckSpawned;
 
+        private static Action<Dictionary<string, object>> _onPuckSpawned;
         private static Action<Dictionary<string, object>> _onPlayerBodySpawned;
         private static Action<Dictionary<string, object>> _onPlayerBodyDespawned;
         private static Action<Dictionary<string, object>> _onPlayerRemoved;
@@ -84,14 +99,15 @@ namespace MyPuckMod
                 {
                     foreach (var p in pm.GetPlayers())
                     {
-                        if (p == null || p.IsReplay.Value) continue;
+                        if (p == null) continue;
+                        if (p.IsReplay != null && p.IsReplay.Value) continue;
                         if (p.PlayerBody != null && p.IsCharacterSpawned)
                             EnsurePuckFor(p);
                     }
                 }
             }
 
-            Debug.Log("[OWP] PerPlayerPuckManager initialized.");
+            Debug.Log("[OWP] PerPlayerConfigManager initialized.");
         }
 
         public static void Shutdown()
@@ -104,23 +120,22 @@ namespace MyPuckMod
             try { EventManager.RemoveEventListener("Event_Everyone_OnPuckSpawned",         _onPuckSpawned); }         catch { }
             _hooked = false;
 
-            // Server: despawn every tracked puck.
+            // Server: despawn every tracked puck.  TryDespawn fetches its
+            // own PuckManager and falls back to NetworkObject.Despawn if the
+            // singleton is already gone — no outer null-check needed.
             if (NetworkRoles.IsServer)
             {
-                var pm = MonoBehaviourSingleton<PuckManager>.Instance;
-                if (pm != null)
+                foreach (var kvp in _pucks)
                 {
-                    foreach (var kvp in _pucks)
-                    {
-                        if (kvp.Value != null) TryDespawn(kvp.Value);
-                    }
+                    if (kvp.Value != null) TryDespawn(kvp.Value);
                 }
             }
 
             _pucks.Clear();
             _savedPos.Clear();
             _savedRot.Clear();
-            _puckScales.Clear();
+            _configPresets.Clear();
+            _customValues.Clear();
             _pendingClientScales.Clear();
         }
 
@@ -152,7 +167,8 @@ namespace MyPuckMod
             // PlayerBody.Player is set by the time this event fires (game wires
             // it in PlayerBody.OnNetworkSpawn before broadcasting the event).
             Player player = body.Player;
-            if (player == null || player.IsReplay.Value) return;
+            if (player == null) return;
+            if (player.IsReplay != null && player.IsReplay.Value) return;
 
             var pab = PuckAttackBehaviour.Instance;
             if (pab != null && pab.isActiveAndEnabled)
@@ -200,8 +216,49 @@ namespace MyPuckMod
             // reliable key for the despawn callback.
             ulong id = body.OwnerClientId;
             if (_pucks.TryGetValue(id, out var puck) && puck != null)
+            {
+                // Prune the puck snapshot too — same body-despawn event is
+                // the signal that this client's avatar (and its puck) is
+                // going away.  Done before TryDespawn so the puck pointer
+                // is still valid for the GetInstanceID call.
+                try { PlayerConfigPatches.DropPuckSnapshot(puck.GetInstanceID()); }
+                catch { }
                 TryDespawn(puck);
+            }
             _pucks.Remove(id);
+
+            // Prune snapshot entries for the body / its Movement /
+            // VelocityLean / Stick / StickPositioner.  Without this the
+            // patch dicts accumulate dead instance-id entries across a
+            // long session.  Safe to call even if entries don't exist.
+            try
+            {
+                int bodyId = body.GetInstanceID();
+                PlayerConfigPatches.DropBodySnapshot(bodyId);
+                PlayerBody_FixedUpdate_Patch.DropSnapshot(bodyId);
+                if (body.Movement != null)
+                    Movement_FixedUpdate_Patch.DropSnapshot(body.Movement.GetInstanceID());
+                if (body.VelocityLean != null)
+                    VelocityLean_FixedUpdate_Patch.DropSnapshot(body.VelocityLean.GetInstanceID());
+
+                // Stick + StickPositioner live on the Player object — body
+                // despawn is followed shortly by stick despawn, so we can
+                // resolve the player via PlayerBody.Player while it's still
+                // alive.  If it's already nulled out, OnPlayerRemoved will
+                // catch the stragglers.
+                var player = body.Player;
+                if (player != null)
+                {
+                    if (player.Stick != null)
+                        PlayerConfigPatches.DropStickSnapshot(player.Stick.GetInstanceID());
+                    if (player.StickPositioner != null)
+                        StickPositioner_FixedUpdate_Patch.DropSnapshot(player.StickPositioner.GetInstanceID());
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnPlayerBodyDespawned snapshot prune failed: " + ex.Message);
+            }
         }
 
         // Scene reload destroys all spawned Pucks.  Our dict would otherwise
@@ -213,6 +270,16 @@ namespace MyPuckMod
         // SetSpawnPoint captures positions in world space — survivable.
         private static void OnSceneLoaded(Dictionary<string, object> msg)
         {
+            // Pending client-side scales are keyed by puck NetworkObjectId,
+            // which doesn't survive a scene reload — any entry parked here
+            // was waiting for a puck that's now gone.  Wipe wholesale on
+            // every scene change to keep this dict bounded.  Without this,
+            // combined with the ushort truncation of puck IDs, a stale
+            // entry could even apply to an unrelated future puck whose ID
+            // wraps to the same value.
+            if (_pendingClientScales.Count > 0)
+                _pendingClientScales.Clear();
+
             if (_pucks.Count == 0) return;
             int dropped = 0;
             // Drop only Unity-null entries.  Live pucks across scene reloads
@@ -223,7 +290,7 @@ namespace MyPuckMod
                 if (kvp.Value == null) stale.Add(kvp.Key);
             foreach (var id in stale) { _pucks.Remove(id); dropped++; }
             if (dropped > 0)
-                Debug.Log("[OWP] PerPlayerPuckManager: dropped " + dropped + " stale puck entries on scene load.");
+                Debug.Log("[OWP] PerPlayerConfigManager: dropped " + dropped + " stale puck entries on scene load.");
         }
 
         private static void OnPlayerRemoved(Dictionary<string, object> msg)
@@ -240,7 +307,8 @@ namespace MyPuckMod
             _pucks.Remove(id);
             _savedPos.Remove(id);
             _savedRot.Remove(id);
-            _puckScales.Remove(id);
+            _configPresets.Remove(id);
+            _customValues.Remove(id);
         }
 
         // ── Puck accessors ─────────────────────────────────────────────
@@ -283,106 +351,184 @@ namespace MyPuckMod
 
             _pucks[id] = puck;
 
-            // Apply the player's puck-scale preference if non-default, then
-            // broadcast so remote clients see the same size.  Fresh spawns
-            // also need the broadcast — otherwise a re-spawned puck (e.g.
-            // after team switch) would briefly show at vanilla size on
-            // every other client until the next change event.
-            float scale = GetPuckScaleFor(id);
-            if (Mathf.Abs(scale - DefaultPuckScale) > 0.001f)
+            // Apply the player's preset.  ApplyPuckOneShot writes mass /
+            // drag / maxSpeed / stickTensor (and snapshots originals for
+            // a later restore on Vanilla switch).  This is the puck-spawn
+            // application path — bug fix: Puck.OnNetworkPostSpawn fires
+            // BEFORE _pucks is populated, so a Harmony patch on that hook
+            // can't resolve the owner.  Apply explicitly here instead.
+            //
+            // Visual scale + broadcast only for non-Vanilla — Vanilla
+            // pucks render at 1.0× and remote clients default to that.
+            ConfigPreset preset = GetPresetFor(id);
+            try { Net.PlayerConfigPatches.ApplyPuckOneShot(puck); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] ApplyPuckOneShot on spawn failed: " + ex.Message); }
+
+            if (preset != ConfigPreset.Vanilla)
             {
-                ApplyPuckScale(puck, scale);
-                try { Net.OpenWorldNetworkSync.BroadcastPuckScale((ushort)puck.NetworkObjectId, scale); }
-                catch (Exception ex) { Debug.LogWarning("[OWP] BroadcastPuckScale on spawn failed: " + ex.Message); }
+                ApplyPuckScale(puck, ResolvedPuckScale(id, preset));
+                try { Net.OpenWorldNetworkSync.BroadcastConfigPreset((ushort)puck.NetworkObjectId, preset); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] BroadcastConfigPreset on spawn failed: " + ex.Message); }
             }
 
-            Debug.Log("[OWP] Spawned per-player puck for client " + id + " (scale=" + scale.ToString("0.00") + ").");
+            Debug.Log("[OWP] Spawned per-player puck for client " + id + " (preset=" + preset + ").");
             return puck;
         }
 
-        /// <summary>Active scale preference for <paramref name="clientId"/>, or 1.0 if unset.</summary>
-        public static float GetPuckScaleFor(ulong clientId)
-            => _puckScales.TryGetValue(clientId, out var s) ? s : DefaultPuckScale;
+        /// <summary>Active preset for <paramref name="clientId"/>, or Vanilla if unset.</summary>
+        public static ConfigPreset GetPresetFor(ulong clientId)
+            => _configPresets.TryGetValue(clientId, out var p) ? p : ConfigPreset.Vanilla;
 
         /// <summary>
-        /// Server-side handler for <c>/owp_pucksize &lt;value&gt;</c>.  Clamps
-        /// to the allowed range, stores per-client, applies to that player's
-        /// existing puck if any, and broadcasts so other players' visuals
-        /// match.  Clearing back to ~1.0 also broadcasts so existing remote
-        /// scale overrides get reset.
+        /// User-authored values for <paramref name="clientId"/>'s Custom
+        /// preset, or <c>null</c> if the client hasn't pushed any.  Patches
+        /// fall back to vanilla behaviour when null (same as Vanilla preset).
         /// </summary>
-        public static void SetPuckScale(ulong clientId, float requested)
+        public static PresetValues GetCustomValuesFor(ulong clientId)
+            => _customValues.TryGetValue(clientId, out var v) ? v : null;
+
+        /// <summary>
+        /// Server-side handler for <c>OWPMOD/CustomConfig</c>: stores the
+        /// client's full custom-values bundle and, if their active preset
+        /// is Custom, hot-applies the new values to their live avatar.
+        /// </summary>
+        public static void SetCustomValues(ulong clientId, PresetValues values)
         {
             if (!NetworkRoles.IsServer) return;
+            if (values == null) return;
+            _customValues[clientId] = values;
 
-            float scale = Mathf.Clamp(requested, MinPuckScale, MaxPuckScale);
-            _puckScales[clientId] = scale;
+            // If this client is on Custom right now, the new values become
+            // live immediately for body / stick / puck via the same path
+            // SetPreset uses.  Otherwise the values sit until the user
+            // switches to Custom.
+            if (GetPresetFor(clientId) == ConfigPreset.Custom)
+                ReapplyForClient(clientId, ConfigPreset.Custom);
+        }
 
-            // ONLY the requesting client's own puck is touched.  We resolve
-            // the puck by clientId via the per-player dict, scale just that
-            // puck, and broadcast its specific NetworkObjectId — clients
-            // match the id and skip pucks that don't belong to it.  Other
-            // players' pucks remain at their own per-player scale.
+        /// <summary>
+        /// Run the body / stick / puck one-shot apply helpers for the
+        /// given client's current preset.  Extracted from SetPreset so
+        /// SetCustomValues can also trigger a hot-apply when only the
+        /// values changed (not the preset enum itself).
+        /// </summary>
+        private static void ReapplyForClient(ulong clientId, ConfigPreset preset)
+        {
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var player = pm?.GetPlayerByClientId(clientId);
+            if (player != null)
+            {
+                try { Net.PlayerConfigPatches.ApplyBodyOneShot(player.PlayerBody); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] ApplyBodyOneShot reapply failed: " + ex.Message); }
+                try { Net.PlayerConfigPatches.ApplyStickOneShot(player.Stick); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] ApplyStickOneShot reapply failed: " + ex.Message); }
+            }
+
             if (_pucks.TryGetValue(clientId, out var puck) && puck != null)
             {
-                ApplyPuckScale(puck, scale);
-                try { Net.OpenWorldNetworkSync.BroadcastPuckScale((ushort)puck.NetworkObjectId, scale); }
-                catch (Exception ex) { Debug.LogWarning("[OWP] BroadcastPuckScale on /owp_pucksize failed: " + ex.Message); }
-                Debug.Log("[OWP] SetPuckScale: client " + clientId + " puck " + puck.NetworkObjectId
-                          + " → " + scale.ToString("0.00") + " (per-player; other pucks unchanged).");
-            }
-            else
-            {
-                Debug.Log("[OWP] SetPuckScale: client " + clientId + " preference stored as "
-                          + scale.ToString("0.00") + " (will apply when their puck spawns).");
+                try { Net.PlayerConfigPatches.ApplyPuckOneShot(puck); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] ApplyPuckOneShot reapply failed: " + ex.Message); }
+                ApplyPuckScale(puck, ResolvedPuckScale(clientId, preset));
+                try { Net.OpenWorldNetworkSync.BroadcastConfigPreset((ushort)puck.NetworkObjectId, preset); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] BroadcastConfigPreset reapply failed: " + ex.Message); }
             }
         }
 
         /// <summary>
-        /// Late-join: replay every currently-active puck scale to a single
-        /// client.  Called from <c>OpenWorldNetworkSync.OnClientConnected_Server</c>
+        /// Resolved puck scale for a client — for Vanilla / Ponce / PHL
+        /// this is the static value; for Custom it's pulled from the
+        /// stored user values (falling back to 1.0× if the user hasn't
+        /// pushed any yet).
+        /// </summary>
+        internal static float ResolvedPuckScale(ulong clientId, ConfigPreset preset)
+        {
+            if (preset == ConfigPreset.Custom)
+            {
+                var custom = GetCustomValuesFor(clientId);
+                return custom != null ? custom.PuckScale : 1f;
+            }
+            return ConfigPresets.GetPuckScale(preset);
+        }
+
+        /// <summary>
+        /// Server-side handler for <c>/owp_config &lt;preset&gt;</c>.  Stores
+        /// the choice per-client, applies the derived puck scale to that
+        /// player's existing puck if any, and broadcasts so other players'
+        /// visuals match.  Selecting Vanilla also broadcasts so existing
+        /// remote scale overrides get reset to 1.0×.
+        /// </summary>
+        public static void SetPreset(ulong clientId, ConfigPreset preset)
+        {
+            if (!NetworkRoles.IsServer) return;
+
+            _configPresets[clientId] = preset;
+
+            // Hot-swap: re-apply every per-player field for this client's
+            // live avatar so the new preset takes effect immediately
+            // without requiring a respawn.  ApplyXOneShot helpers handle
+            // every direction (non-Vanilla → preset / custom values,
+            // Vanilla → restore originals snapshotted at first-touch).
+            // Movement / stamina / stickPositioner output / puck
+            // speed-dependent drag are rewritten every FixedUpdate from
+            // the preset, so those already pick up the change without an
+            // explicit re-apply.
+            ReapplyForClient(clientId, preset);
+
+            if (_pucks.TryGetValue(clientId, out var p) && p != null)
+                Debug.Log("[OWP] SetPreset: client " + clientId + " puck " + p.NetworkObjectId
+                          + " → " + preset + " (per-player; other pucks unchanged).");
+            else
+                Debug.Log("[OWP] SetPreset: client " + clientId + " preference stored as "
+                          + preset + " (will apply when their puck spawns).");
+        }
+
+        /// <summary>
+        /// Late-join: replay every currently-active non-Vanilla preset to a
+        /// single client.  Called from <c>OpenWorldNetworkSync.OnClientConnected_Server</c>
         /// so a fresh joiner sees existing players' resized pucks at the
         /// right size immediately instead of normal-sized until they
         /// re-spawn.
         /// </summary>
-        public static void SendAllPuckScalesToClient(ulong clientId)
+        public static void SendAllPresetsToClient(ulong clientId)
         {
             if (!NetworkRoles.IsServer) return;
             foreach (var kvp in _pucks)
             {
                 var puck = kvp.Value;
                 if (puck == null) continue;
-                float scale = GetPuckScaleFor(kvp.Key);
-                if (Mathf.Abs(scale - DefaultPuckScale) <= 0.001f) continue;
-                try { Net.OpenWorldNetworkSync.SendPuckScaleToClient(clientId, (ushort)puck.NetworkObjectId, scale); }
-                catch (Exception ex) { Debug.LogWarning("[OWP] SendPuckScaleToClient failed: " + ex.Message); }
+                ConfigPreset preset = GetPresetFor(kvp.Key);
+                if (preset == ConfigPreset.Vanilla) continue;
+                try { Net.OpenWorldNetworkSync.SendConfigPresetToClient(clientId, (ushort)puck.NetworkObjectId, preset); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] SendConfigPresetToClient failed: " + ex.Message); }
             }
         }
 
         private static void ApplyPuckScale(Puck puck, float scale)
         {
             if (puck == null) return;
-            puck.transform.localScale = Vector3.one * Mathf.Clamp(scale, MinPuckScale, MaxPuckScale);
+            puck.transform.localScale = Vector3.one * scale;
         }
 
         /// <summary>
-        /// Client-side: applies an incoming puck-scale broadcast to the local
-        /// visual copy.  Walks the scene to find the puck by NetworkObjectId
-        /// since pure clients don't populate <see cref="_pucks"/>.  Idempotent
-        /// — a duplicate apply is a no-op.
+        /// Client-side: applies an incoming puck-scale broadcast to the
+        /// local visual copy.  Walks the scene to find the puck by
+        /// NetworkObjectId since pure clients don't populate
+        /// <see cref="_pucks"/>.  Idempotent — a duplicate apply is a no-op.
         ///
-        /// If the puck doesn't exist locally yet (the CMM scale message
-        /// raced ahead of the puck's NetworkObject sync), the scale is
-        /// parked in <see cref="_pendingClientScales"/> and applied later
-        /// from <see cref="OnPuckSpawnedEverywhere"/> when the puck actually
+        /// If the puck doesn't exist locally yet (the CMM message raced ahead
+        /// of the puck's NetworkObject sync), the scale is parked in
+        /// <see cref="_pendingClientScales"/> and applied later from
+        /// <see cref="OnPuckSpawnedEverywhere"/> when the puck actually
         /// appears.  Without that retry, remote players sometimes never saw
         /// other players' size changes — the broadcast arrived, found no
         /// matching puck, and was silently dropped.
+        ///
+        /// The <paramref name="preset"/> parameter is informational only
+        /// (logged); the authoritative scale comes from the wire — for
+        /// Custom presets remote clients can't derive scale from the enum.
         /// </summary>
-        public static void ApplyClientPuckScale(ushort puckId, float scale)
+        public static void ApplyClientConfigPreset(ushort puckId, ConfigPreset preset, float scale)
         {
-            float clamped = Mathf.Clamp(scale, MinPuckScale, MaxPuckScale);
-
             var pm = MonoBehaviourSingleton<PuckManager>.Instance;
             if (pm != null)
             {
@@ -390,7 +536,7 @@ namespace MyPuckMod
                 {
                     if (puck == null) continue;
                     if ((ushort)puck.NetworkObjectId != puckId) continue;
-                    puck.transform.localScale = Vector3.one * clamped;
+                    puck.transform.localScale = Vector3.one * scale;
                     _pendingClientScales.Remove(puckId);
                     return;
                 }
@@ -398,14 +544,14 @@ namespace MyPuckMod
 
             // Puck not here yet — park the scale for the spawn event to
             // apply once the NetworkObject finishes syncing locally.
-            _pendingClientScales[puckId] = clamped;
+            _pendingClientScales[puckId] = scale;
         }
 
         /// <summary>
         /// Fires on every peer when a puck spawns (vanilla event raised
         /// from <c>Puck.OnNetworkPostSpawn</c>).  Drains any parked scale
         /// for that puck's id — covers the CMM-arrives-before-puck race
-        /// in <see cref="ApplyClientPuckScale"/>.
+        /// in <see cref="ApplyClientConfigPreset"/>.
         /// </summary>
         private static void OnPuckSpawnedEverywhere(Dictionary<string, object> msg)
         {
@@ -415,9 +561,9 @@ namespace MyPuckMod
             ushort puckId = (ushort)puck.NetworkObjectId;
             if (_pendingClientScales.TryGetValue(puckId, out var scale))
             {
-                puck.transform.localScale = Vector3.one * Mathf.Clamp(scale, MinPuckScale, MaxPuckScale);
+                puck.transform.localScale = Vector3.one * scale;
                 _pendingClientScales.Remove(puckId);
-                Debug.Log("[OWP] Applied pending scale " + scale.ToString("0.00")
+                Debug.Log("[OWP] Applied pending puck scale " + scale.ToString("0.00")
                           + " to puck " + puckId + " on spawn (race fix).");
             }
         }
@@ -476,9 +622,9 @@ namespace MyPuckMod
             if (overStick && player.Stick != null)
             {
                 Vector3 stickSpawnPos = player.Stick.BladeHandlePosition + Vector3.up * 0.5f;
-                Rigidbody stickRb = player.PlayerBody.GetComponent<Rigidbody>();
-                Vector3 stickVel = stickRb != null ? stickRb.linearVelocity : Vector3.zero;
-                TeleportPuck(player, stickSpawnPos, stickVel, Vector3.zero);
+                Rigidbody bodyRb = player.PlayerBody.GetComponent<Rigidbody>();
+                Vector3 bodyVel = bodyRb != null ? bodyRb.linearVelocity : Vector3.zero;
+                TeleportPuck(player, stickSpawnPos, bodyVel, Vector3.zero);
                 return;
             }
 
@@ -645,7 +791,10 @@ namespace MyPuckMod
                 UnityEngine.Random.Range(-2f, 2f));
 
             TeleportPuck(player, spawnPos, Vector3.zero, angVel);
-            Puck puck = EnsurePuckFor(player);
+            // TeleportPuck already ran EnsurePuckFor; fetch the dict entry
+            // directly to randomise the puck's rotation without a second
+            // lazy-spawn round-trip.
+            _pucks.TryGetValue(player.OwnerClientId, out var puck);
             if (puck != null && puck.Rigidbody != null)
                 puck.Rigidbody.rotation = UnityEngine.Random.rotation;
 

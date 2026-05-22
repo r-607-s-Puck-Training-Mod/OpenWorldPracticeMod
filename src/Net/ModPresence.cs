@@ -44,15 +44,30 @@ namespace MyPuckMod.Net
             ChatBypassPatch.Enable();
             UnlimitedSpawnsPatch.Enable();
 
-            // Push the local player's saved puck-size preference up to the
-            // server (or apply locally on a host) so the server knows what
-            // scale to use when our puck spawns.  Without this, joining a
-            // new server reverted everyone to 1.0× until they next touched
-            // the slider.  Helper no-ops on default-1.0× to keep wire quiet.
-            try { OpenWorldNetworkSync.SendOwnPuckSizePreferenceIfNonDefault(); }
+            // Push the local player's saved config preset up to the server
+            // (or apply locally on a host) so the server knows which preset
+            // to apply to our skater / stick / puck when they spawn.
+            // Without this, joining a new server reverted everyone to
+            // Vanilla until they next opened the F1 panel.  Helper no-ops
+            // on Vanilla to keep wire quiet.
+            //
+            // ORDER: send Custom values FIRST, then the preset selection.
+            // The server's /owp_config handler calls ReapplyForClient,
+            // which for Custom reads stored values out of
+            // PerPlayerConfigManager — if the values arrive after the
+            // /owp_config command, ReapplyForClient sees null values and
+            // briefly treats the player as Vanilla.  Harmless on the
+            // initial connect handshake (no body has spawned yet) but
+            // reorder anyway so SetPreset always sees populated values.
+            try { OpenWorldNetworkSync.SendOwnCustomConfigIfActive(); }
             catch (System.Exception ex)
             {
-                Debug.LogWarning("[OWP] PuckScale pref push on activate failed: " + ex.Message);
+                Debug.LogWarning("[OWP] CustomConfig push on activate failed: " + ex.Message);
+            }
+            try { OpenWorldNetworkSync.SendOwnConfigPresetIfNotVanilla(); }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] ConfigPreset push on activate failed: " + ex.Message);
             }
             // Install the SynchronizedObjectManager transpiler.  Defaults to
             // vanilla precision so it's a no-op until /openworld asks for the

@@ -71,7 +71,7 @@ namespace MyPuckMod
         private bool initialized;
         private bool clampEnabled = true;
 
-        // Spawn point handling moved to PerPlayerPuckManager (per-client, server-authoritative).
+        // Spawn point handling moved to PerPlayerConfigManager (per-client, server-authoritative).
 
         // Captured the very first spawn — used by /rinkreturn and /spawnpoint.
         Vector3 originalSpawnPosition;
@@ -383,13 +383,13 @@ namespace MyPuckMod
                 ApplyPropClearClientSide();
             }
 
-            // Drain puck-scale broadcasts on the main thread — Transform writes
-            // aren't safe off-thread, and we delivered the queue from a CMM
-            // callback that runs on the network thread.
-            while (OpenWorldNetworkSync.PendingPuckScales.Count > 0)
+            // Drain config-preset broadcasts on the main thread — Transform
+            // writes aren't safe off-thread, and we delivered the queue from a
+            // CMM callback that runs on the network thread.
+            while (OpenWorldNetworkSync.PendingConfigPresets.Count > 0)
             {
-                var s = OpenWorldNetworkSync.PendingPuckScales.Dequeue();
-                PerPlayerPuckManager.ApplyClientPuckScale(s.PuckId, s.Scale);
+                var s = OpenWorldNetworkSync.PendingConfigPresets.Dequeue();
+                PerPlayerConfigManager.ApplyClientConfigPreset(s.PuckId, s.Preset, s.PuckScale);
             }
 
             // Periodic minimap re-assert.  Cheap (~2 calls/sec, each is a
@@ -464,7 +464,7 @@ namespace MyPuckMod
 
             // Client-side key binds are handled by UI.OWPUI (via the
             // keybind manager), which sends chat commands that the server
-            // routes to PerPlayerPuckManager.  No local puck writes here.
+            // routes to PerPlayerConfigManager.  No local puck writes here.
         }
 
         // ── Chat helpers ───────────────────────────────────────────────
