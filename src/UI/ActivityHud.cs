@@ -49,6 +49,21 @@ namespace MyPuckMod.UI
 
         public bool IsActive => _activeLabel != null;
 
+        /// <summary>
+        /// Label of the currently-active activity (e.g. "Target" / "Target
+        /// Easy" / "Target Hard"), or null when idle.  Read-only snapshot;
+        /// subscribe to <see cref="OnStateChanged"/> to react to flips.
+        /// </summary>
+        public string ActiveLabel => _activeLabel;
+
+        /// <summary>
+        /// Fires after BeginActivity / EndActivity flips the HUD state.
+        /// The OWPUI Activities tab subscribes so a target row's START/STOP
+        /// button flips back to START when the session auto-expires or is
+        /// ended by another path (e.g. a server-side teardown).
+        /// </summary>
+        public static event System.Action OnStateChanged;
+
         // ── Lifecycle ──────────────────────────────────────────────────
 
         public static void EnsureCreated()
@@ -91,13 +106,29 @@ namespace MyPuckMod.UI
             _activeLabel    = label ?? "Activity";
             _activeEndsAt   = Time.unscaledTime + durationSeconds;
             _countdownEndsAt = Time.unscaledTime + 4f;  // 3,2,1,GO ~ 4 s
+            FireStateChanged();
         }
 
         public void EndActivity()
         {
+            bool wasActive = _activeLabel != null;
             _activeLabel     = null;
             _activeEndsAt    = 0f;
             _countdownEndsAt = 0f;
+            if (wasActive) FireStateChanged();
+        }
+
+        private static void FireStateChanged()
+        {
+            // Wrapped so any UI subscriber that throws can't take down the
+            // server-driven state machine.  All subscribers are on the main
+            // thread (BeginActivity / EndActivity are called from CMM drain
+            // or host-local short-circuit, both main-thread).
+            try { OnStateChanged?.Invoke(); }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] ActivityHud.OnStateChanged handler threw: " + ex.Message);
+            }
         }
 
         // ── Per-frame write ────────────────────────────────────────────

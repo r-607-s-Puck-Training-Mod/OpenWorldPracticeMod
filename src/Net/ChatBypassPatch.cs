@@ -100,6 +100,7 @@ namespace MyPuckMod.Net
                 case "/target":
                 case "/targeteasy":
                 case "/targethard":
+                case "/targetstop":
                     return true;
                 default:
                     return false;

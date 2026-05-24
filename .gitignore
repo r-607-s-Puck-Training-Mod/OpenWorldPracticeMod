@@ -1,6 +1,10 @@
 ## Build directories
 bin/
 obj/
+BuildOutput/
+
+## Claude Code agent state
+.claude/
 
 ## User files
 .vs/

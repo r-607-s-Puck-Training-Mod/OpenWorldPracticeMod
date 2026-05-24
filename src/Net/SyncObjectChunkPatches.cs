@@ -155,6 +155,18 @@ namespace MyPuckMod.Net
                     ulong networkObjectId = tuple.Item3;
                     ushort id = (ushort)networkObjectId;
 
+                    // Defensive: if a SO is present in vanilla's
+                    // synchronizedObjects list but missing from our slot
+                    // table (one-frame race between the spawn event reaching
+                    // SynchronizedObjectManagerController vs. ChunkSyncServer,
+                    // or a SO that joined the list via a non-event path),
+                    // the encode below would fall back to offset=0 and
+                    // overflow the short on any world position past ±50 m.
+                    // Initialize the slot here so the very first encode
+                    // uses a correct chunk offset.
+                    if (!ChunkRegistry.TryGet(id, out _))
+                        ChunkSyncServer.InitializeSlotFor(so);
+
                     // CHUNK-AWARE position encode — applies the per-object
                     // chunk offset before the * 655 multiply, expanding
                     // range to ±4 km at vanilla 1.5 mm precision.

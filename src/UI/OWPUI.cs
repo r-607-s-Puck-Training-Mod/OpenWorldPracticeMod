@@ -161,18 +161,43 @@ namespace MyPuckMod.UI
         // to the server (CMM-routed via ChatBypassPatch) and closes the UI
         // so the player can immediately practice.  AdminOnly entries are
         // hidden from non-admins (server would reject them anyway).
-        private static readonly (string Label, string Description, string Command, bool AdminOnly)[] ACTIVITY_BUTTONS =
+        //
+        // StopCommand: when non-null, the row toggles START ↔ STOP.  Click
+        // START sends Command; click STOP sends StopCommand.  null = single-
+        // shot button (no toggle), used for one-time actions like CLEAR
+        // PROPS / RETURN TO RINK / RETURN TO WORLD.
+        //
+        // TargetVariant: when non-null, the row's active flag is also driven
+        // by ActivityHud's state — the row flips back to START when the HUD
+        // reports the activity has ended (timer expiry, server-side
+        // teardown, etc).  Match string is the variant label used by
+        // SpawnTargetForPlayer (matches what ActivityHud.BeginActivity
+        // receives over CMM_ACTIVITY).
+        private static readonly (string Label, string Description, string Command,
+                                  string StopCommand, string TargetVariant, bool AdminOnly)[] ACTIVITY_BUTTONS =
         {
-            ("START TARGET",      "Medium target (~1.5 m) with a 5-minute session timer and performance report.", "/target",      false),
-            ("START TARGET EASY", "Larger target (~2 m) — easier to hit while warming up.",                       "/targeteasy",  false),
-            ("START TARGET HARD", "Small target (~1 m) for tighter accuracy work.",                               "/targethard",  false),
-            ("OBSTACLE COURSE",   "Spawns the preset-1 obstacle course around the world.",                        "/p1",          true),
-            ("ZIGZAG DRILL",      "Lays down a row of zigzag gates to weave through.",                            "/spawnzigzag", true),
-            ("RANDOM GATES",      "Scatters 100 gates across the play area.",                                     "/randomgates", true),
-            ("CLEAR PROPS",       "Removes every spawned prop in the world.",                                     "/clearobjects",true),
-            ("RETURN TO RINK",    "Tears down the open world and teleports everyone back to the rink.",           "/rinkreturn",  true),
-            ("RETURN TO WORLD",   "Re-applies open-world visuals and teleports everyone out into it.",            "/worldreturn", true),
+            ("START TARGET",      "Medium target (~1.5 m) with a 5-minute session timer and performance report.", "/target",      "/targetstop", "Target",      false),
+            ("START TARGET EASY", "Larger target (~2 m) — easier to hit while warming up.",                       "/targeteasy",  "/targetstop", "Target Easy", false),
+            ("START TARGET HARD", "Small target (~1 m) for tighter accuracy work.",                               "/targethard",  "/targetstop", "Target Hard", false),
+            ("OBSTACLE COURSE",   "Spawns the preset-1 obstacle course around the world.",                        "/p1",          "/clearobjects", null, true),
+            ("ZIGZAG DRILL",      "Lays down a row of zigzag gates to weave through.",                            "/spawnzigzag", "/clearobjects", null, true),
+            ("RANDOM GATES",      "Scatters 100 gates across the play area.",                                     "/randomgates", "/clearobjects", null, true),
+            ("CLEAR PROPS",       "Removes every spawned prop in the world.",                                     "/clearobjects", null,           null, true),
+            ("RETURN TO RINK",    "Tears down the open world and teleports everyone back to the rink.",           "/rinkreturn",   null,           null, true),
+            ("RETURN TO WORLD",   "Re-applies open-world visuals and teleports everyone out into it.",            "/worldreturn",  null,           null, true),
         };
+
+        // Per-row "is currently running" state for toggleable Activities
+        // (rows with a non-null StopCommand).  Index matches ACTIVITY_BUTTONS;
+        // parallel storage rather than tuple-mutation because the tuple
+        // array is `readonly`.  Reset on UI rebuild + on prop-clear / target
+        // expiry events so the button can't drift out of sync with reality.
+        private bool[] _activityActive;
+        // Cached row UI handles so ActivityHud's OnStateChanged callback can
+        // re-style the pill without rebuilding the whole tab.  Same indexing
+        // as ACTIVITY_BUTTONS; entries are null until BuildActivitiesSection
+        // creates the row (admin-only rows on a non-admin client stay null).
+        private UITK.Button[] _activityPills;
 
         // ── Styling ─────────────────────────────────────────────────────
         // Modern dark palette — deeper blacks, single saturated accent for
@@ -269,6 +294,11 @@ namespace MyPuckMod.UI
         private void Awake()
         {
             Instance = this;
+            // Subscribe to ActivityHud's authoritative state changes so a
+            // target session that auto-expires (5-min timer) or is ended by
+            // a server-side teardown flips the corresponding Activities
+            // row's STOP pill back to START without requiring a click.
+            UI.ActivityHud.OnStateChanged += OnActivityHudStateChanged;
         }
 
         private void Start()
@@ -286,10 +316,13 @@ namespace MyPuckMod.UI
         private void OnDestroy()
         {
             if (Instance == this) Instance = null;
+            UI.ActivityHud.OnStateChanged -= OnActivityHudStateChanged;
             _panel?.RemoveFromHierarchy();
             _backdrop?.RemoveFromHierarchy();
             _captureOverlay?.RemoveFromHierarchy();
         }
+
+        private void OnActivityHudStateChanged() => SyncActivityRowsFromHud();
 
         /// <summary>
         /// Opens the panel on the Welcome tab.  Called from
@@ -1927,7 +1960,16 @@ namespace MyPuckMod.UI
         {
             _activitiesSectionVE.Clear();
             _activitiesSectionVE.Add(MakeSectionHeader("ACTIVITIES",
-                "Click to start.  The menu will close so you can practice."));
+                "Click to start.  Re-click while running to STOP."));
+
+            // (Re)allocate the parallel state + handle arrays.  Sized to the
+            // full button list (not the filtered admin view) so the index
+            // arithmetic against ACTIVITY_BUTTONS stays clean.  Existing
+            // active-state survives if the count hasn't changed (e.g. admin
+            // status flipped between rebuilds) — otherwise reset.
+            if (_activityActive == null || _activityActive.Length != ACTIVITY_BUTTONS.Length)
+                _activityActive = new bool[ACTIVITY_BUTTONS.Length];
+            _activityPills = new UITK.Button[ACTIVITY_BUTTONS.Length];
 
             bool drewAdminHeader = false;
             for (int i = 0; i < ACTIVITY_BUTTONS.Length; i++)
@@ -1952,12 +1994,44 @@ namespace MyPuckMod.UI
                     drewAdminHeader = true;
                 }
 
-                _activitiesSectionVE.Add(BuildActivityButtonRow(entry.Label, entry.Description, entry.Command));
+                _activitiesSectionVE.Add(BuildActivityButtonRow(i));
             }
         }
 
-        private UITK.VisualElement BuildActivityButtonRow(string label, string description, string command)
+        // Restyle the pill on a single row to its current START/STOP state.
+        // Pulled out of BuildActivityButtonRow so ActivityHud's state-change
+        // callback can flip the pill without rebuilding the row from scratch
+        // (which would lose the closure binding to the click handler).
+        private void StyleActivityPill(UITK.Button pill, int rowIndex)
         {
+            if (pill == null) return;
+            bool active = rowIndex >= 0 && rowIndex < _activityActive.Length && _activityActive[rowIndex];
+            bool hasStop = rowIndex >= 0 && rowIndex < ACTIVITY_BUTTONS.Length
+                           && !string.IsNullOrEmpty(ACTIVITY_BUTTONS[rowIndex].StopCommand);
+
+            if (active && hasStop)
+            {
+                pill.text = "STOP";
+                pill.style.backgroundColor = new UITK.StyleColor(new Color(Danger.r * 0.45f, Danger.g * 0.2f, Danger.b * 0.2f, 1f));
+                pill.style.color = TextPrimary;
+                SetBorderColor(pill, Danger);
+            }
+            else
+            {
+                pill.text = "START";
+                pill.style.backgroundColor = new UITK.StyleColor(AccentDim);
+                pill.style.color = TextPrimary;
+                SetBorderColor(pill, Accent);
+            }
+        }
+
+        private UITK.VisualElement BuildActivityButtonRow(int rowIndex)
+        {
+            var entry = ACTIVITY_BUTTONS[rowIndex];
+            string label       = entry.Label;
+            string description = entry.Description;
+            string command     = entry.Command;
+            string stopCommand = entry.StopCommand;
             // Mirrors BuildToggleRow's visual language so the Activities tab
             // looks like Settings: RowBg card with title + description on the
             // left, and a right-aligned "START" pill button on the right.
@@ -1994,11 +2068,12 @@ namespace MyPuckMod.UI
 
             row.Add(textCol);
 
-            // START pill — same dimensions / colour treatment as the
+            // START / STOP pill — same dimensions / colour treatment as the
             // ON toggle pill in BuildToggleRow so the two tabs feel like
-            // one design system.
+            // one design system.  Colour and label flip via StyleActivityPill
+            // depending on the row's active state (driven by local toggle +
+            // ActivityHud.OnStateChanged for target rows).
             var pill = new UITK.Button();
-            pill.text = "START";
             pill.style.height = 32; pill.style.minWidth = 80; pill.style.maxWidth = 80;
             pill.style.paddingLeft = 0; pill.style.paddingRight = 0;
             pill.style.paddingTop = 0; pill.style.paddingBottom = 0;
@@ -2011,23 +2086,88 @@ namespace MyPuckMod.UI
             pill.style.letterSpacing = 2;
             pill.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
             pill.style.whiteSpace = UITK.WhiteSpace.NoWrap;
-            pill.style.backgroundColor = new UITK.StyleColor(AccentDim);
-            pill.style.color = TextPrimary;
-            SetBorderColor(pill, Accent);
             ForceUIFont(pill);
             AddButtonFlash(pill);
             row.Add(pill);
 
+            _activityPills[rowIndex] = pill;
+            StyleActivityPill(pill, rowIndex);
+
             pill.clicked += () =>
             {
+                bool wasActive = _activityActive[rowIndex];
+                bool hasStop   = !string.IsNullOrEmpty(stopCommand);
+
+                // STOP path — send the row's stop command, flip back to
+                // START locally, and keep the UI open so the user can
+                // immediately start another activity.  Prop-spawn rows
+                // share /clearobjects as their stop, which wipes EVERY
+                // spawned prop — reset all prop-row flags so the visual
+                // matches what the server just did.
+                if (wasActive && hasStop)
+                {
+                    try { Net.OpenWorldNetworkSync.SendCommandToServer(stopCommand); }
+                    catch (Exception ex) { Debug.LogWarning("[OWP] Activity stop send failed: " + ex.Message); }
+
+                    _activityActive[rowIndex] = false;
+                    StyleActivityPill(pill, rowIndex);
+
+                    if (stopCommand == "/clearobjects")
+                        ResetPropRowsOnClearObjects();
+                    return;
+                }
+
+                // START path — send the row's start command, flip to STOP
+                // (only if this row supports stop), then close the panel
+                // so the countdown / spawn is visible on the HUD.
                 try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] Activity send failed: " + ex.Message); }
-                // Close the panel so the activity countdown / spawn is
-                // visible on the now-uncovered HUD.
+
+                if (hasStop)
+                {
+                    _activityActive[rowIndex] = true;
+                    StyleActivityPill(pill, rowIndex);
+                }
                 HideUI();
             };
 
             return row;
+        }
+
+        // When the user (or a sibling row's stop) sends /clearobjects, the
+        // server wipes every spawned prop — so every prop-spawn row's
+        // toggle state goes false.  Walks the button table and resets any
+        // row whose stop command is /clearobjects.
+        private void ResetPropRowsOnClearObjects()
+        {
+            if (_activityActive == null || _activityPills == null) return;
+            for (int i = 0; i < ACTIVITY_BUTTONS.Length; i++)
+            {
+                if (ACTIVITY_BUTTONS[i].StopCommand != "/clearobjects") continue;
+                _activityActive[i] = false;
+                if (_activityPills[i] != null) StyleActivityPill(_activityPills[i], i);
+            }
+        }
+
+        // Called from ActivityHud.OnStateChanged.  Walks the target rows
+        // (those with a TargetVariant tag) and aligns their active flag
+        // with whether the HUD is currently showing that variant — so a
+        // target session that auto-expires (5-min timer) or is ended by a
+        // server-side teardown flips the button back to START without the
+        // user having to click STOP.
+        internal void SyncActivityRowsFromHud()
+        {
+            if (_activityActive == null || _activityPills == null) return;
+            string hudLabel = UI.ActivityHud.Instance != null ? UI.ActivityHud.Instance.ActiveLabel : null;
+            for (int i = 0; i < ACTIVITY_BUTTONS.Length; i++)
+            {
+                string variant = ACTIVITY_BUTTONS[i].TargetVariant;
+                if (string.IsNullOrEmpty(variant)) continue;
+                bool shouldBeActive = hudLabel != null && hudLabel == variant;
+                if (_activityActive[i] == shouldBeActive) continue;
+                _activityActive[i] = shouldBeActive;
+                if (_activityPills[i] != null) StyleActivityPill(_activityPills[i], i);
+            }
         }
 
         // ── Apply / reset ──────────────────────────────────────────────

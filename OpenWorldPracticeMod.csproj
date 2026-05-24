@@ -16,6 +16,7 @@
 
   <PropertyGroup>
     <buildDir>C:\Program Files (x86)\Steam\steamapps\common\Puck\Plugins\OpenWorldPracticeMod\</buildDir>
+    <buildDir2>C:\Users\Amiki\OneDrive\Desktop\Desk\Development\OpenWorldPracticeMod\BuildOutput\OpenWorldPracticeMod\</buildDir2>
   </PropertyGroup>
 
   <ItemGroup>
@@ -26,9 +27,23 @@
   </ItemGroup>
 
   <Target Name="PostBuild" AfterTargets="Build">
+    <!-- MSBuild Copy creates the destination if it's a fresh path, but only
+         when the path ends with a trailing separator. buildDir2 was missing
+         that — the Copy task silently treated the leaf as a file name and
+         the folder never appeared.  Belt-and-braces: explicitly MakeDir
+         both destinations so a fresh clone of the repo doesn't need a
+         manual mkdir before the first build. -->
+    <MakeDir Directories="$(buildDir)" />
+    <MakeDir Directories="$(buildDir2)" />
+
     <!-- Steam Plugins folder: full mod payload (dll + assets) -->
     <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir)" />
     <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(buildDir)" />
+
+    <!-- Repo-local mirror: same payload as Steam Plugins, useful for
+         packaging / committing a shipping copy alongside the source. -->
+    <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir2)" />
+    <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(buildDir2)" />
 
     <!-- Project bin output: mirror the assets alongside the dll that dotnet already drops there -->
     <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(OutputPath)" />

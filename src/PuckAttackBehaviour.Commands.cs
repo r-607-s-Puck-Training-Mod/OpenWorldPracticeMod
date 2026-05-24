@@ -65,6 +65,19 @@ namespace MyPuckMod
                 return;
             }
 
+            // STOP companion to /target* — ends the caller's active target
+            // session early (reports stats, broadcasts despawn).  No-op if
+            // the caller has no active target.  Activities tab toggles
+            // between /target* (START) and /targetstop (STOP) per row.
+            if (command == "/targetstop")
+            {
+                if (_targetsByPlayer.TryGetValue(clientId, out var t) && t != null)
+                {
+                    t.Despawn(reportToOwner: true);
+                }
+                return;
+            }
+
             if (command == "/spawnzigzag" || command == "/szz" ||
                 command == "/p1"          ||
                 command == "/rg"          || command == "/randomgates" ||
@@ -283,6 +296,17 @@ CTRL+CapsLock - Teleport to Spawn Point
                     else if (cmd == "/targeteasy") { variant = "Target Easy"; scale = 2f;   }
                     else                            { variant = "Target";      scale = 1.5f; }
                     inst.SpawnTargetForPlayer(player, scale, variant);
+                    break;
+                }
+                case "/targetstop":
+                {
+                    var inst = Instance;
+                    if (inst != null
+                        && inst._targetsByPlayer.TryGetValue(clientId, out var t)
+                        && t != null)
+                    {
+                        t.Despawn(reportToOwner: true);
+                    }
                     break;
                 }
                 case "/owp_setspawn": PerPlayerConfigManager.SetSpawnPoint(player);                    feedback = "Spawn point set";       break;
