@@ -45,11 +45,29 @@ namespace MyPuckMod
             // relative to the player who actually ran the command — not
             // whatever player Object.FindObjectsByType happened to land on
             // first when the server's local controller initialised.
+            // Target commands are NOT admin-gated — every player can spawn
+            // their own per-player target.  Spawn ownership is keyed on the
+            // caller's clientId so each player gets one target each and a
+            // second /target despawns their previous one.
+            if (command == "/targethard" || command == "/target" || command == "/targeteasy")
+            {
+                var pmTarget = MonoBehaviourSingleton<PlayerManager>.Instance;
+                Player callerTarget = pmTarget != null ? pmTarget.GetPlayerByClientId(clientId) : null;
+                if (callerTarget == null) return;
+
+                string variant;
+                float scale;
+                if (command == "/targethard")      { variant = "Target Hard"; scale = 1f;   }
+                else if (command == "/targeteasy") { variant = "Target Easy"; scale = 2f;   }
+                else                                { variant = "Target";      scale = 1.5f; }
+
+                SpawnTargetForPlayer(callerTarget, scale, variant);
+                return;
+            }
+
             if (command == "/spawnzigzag" || command == "/szz" ||
                 command == "/p1"          ||
-                command == "/gr"          ||
                 command == "/rg"          || command == "/randomgates" ||
-                command == "/targethard"  || command == "/target"      || command == "/targeteasy" ||
                 command == "/clearobjects"|| command == "/co")
             {
                 if (!IsHostOrAdmin(clientId))
@@ -62,12 +80,13 @@ namespace MyPuckMod
                 Player callerProps = pmProps != null ? pmProps.GetPlayerByClientId(clientId) : null;
 
                 if (command == "/spawnzigzag" || command == "/szz") SpawnZigzag(callerProps);
-                else if (command == "/p1")                           { SpawnPreset1(); SpawnPreset1C(); }
-                else if (command == "/gr")                           SpawnGridReference(callerProps);
+                // /p1 used to spawn TWO prefabs (cpreset1 for collidable
+                // obstacles + ncpreset1 for visual decoration around them).
+                // The current bundle ships only cpreset1, so the ncpreset1
+                // call was logging "ncPreset1 is null!" every run and
+                // contributing nothing.  Spawn just the collidable half.
+                else if (command == "/p1")                           SpawnPreset1C();
                 else if (command == "/rg" || command == "/randomgates") SpawnRandomGates(callerProps);
-                else if (command == "/targethard")                   SpawnTarget(callerProps, 1f);
-                else if (command == "/target")                       SpawnTarget(callerProps, 1.5f);
-                else if (command == "/targeteasy")                   SpawnTarget(callerProps, 2f);
                 else if (command == "/clearobjects" || command == "/co")
                 {
                     // Server-side props die here; the CMM PropClear broadcast
@@ -229,6 +248,16 @@ CTRL+CapsLock - Teleport to Spawn Point
                     bool overStick = parts.Length > 1 && string.Equals(parts[1], "stick", System.StringComparison.OrdinalIgnoreCase);
                     PerPlayerConfigManager.SpawnInFront(player, overStick);
                     feedback = overStick ? "Puck spawned over stick" : "Puck spawned";
+                    // If this player has an active target session, count
+                    // the manual spawn toward their session puck-spawn tally
+                    // so the end-of-session report reflects total activity.
+                    var inst = Instance;
+                    if (inst != null
+                        && inst._targetsByPlayer.TryGetValue(clientId, out var activeTarget)
+                        && activeTarget != null)
+                    {
+                        activeTarget.NotifyManualPuckSpawn();
+                    }
                     break;
                 }
                 case "/owp_fpfwd":    PerPlayerConfigManager.GroundPass(player, true);                 feedback = "Ground pass forward";   break;
@@ -237,6 +266,25 @@ CTRL+CapsLock - Teleport to Spawn Point
                 case "/owp_apback":   PerPlayerConfigManager.AirPass(player, false, 100f, 1f);         feedback = "High pass back";        break;
                 case "/owp_lift":     PerPlayerConfigManager.LiftPuck(player);                         feedback = "Lift puck";             break;
                 case "/owp_rhit":     PerPlayerConfigManager.RandomHitPuck(player);                    feedback = "Random hit";            break;
+                // Target commands also arrive here when CMM-rerouted (see
+                // ChatBypassPatch.IsModRoutedNonOwpCommand).  They DON'T
+                // start with /owp_ but the chat-bypass route delivers them
+                // through this same path so vanilla never emits "Unknown
+                // command" / "Chat timeout" for them.
+                case "/target":
+                case "/targeteasy":
+                case "/targethard":
+                {
+                    var inst = Instance;
+                    if (inst == null) break;
+                    string variant;
+                    float scale;
+                    if (cmd == "/targethard")      { variant = "Target Hard"; scale = 1f;   }
+                    else if (cmd == "/targeteasy") { variant = "Target Easy"; scale = 2f;   }
+                    else                            { variant = "Target";      scale = 1.5f; }
+                    inst.SpawnTargetForPlayer(player, scale, variant);
+                    break;
+                }
                 case "/owp_setspawn": PerPlayerConfigManager.SetSpawnPoint(player);                    feedback = "Spawn point set";       break;
                 case "/owp_tpspawn":
                     if (!PerPlayerConfigManager.TryTeleportToSpawnPoint(player))
@@ -252,6 +300,27 @@ CTRL+CapsLock - Teleport to Spawn Point
                     break;
                 // /owp_config is handled above the Player lookup — see the
                 // early-return at the top of this method.
+                default:
+                {
+                    // Admin / world commands (/p1, /spawnzigzag, /rinkreturn,
+                    // /worldreturn, /clearobjects, /spawnpoint, /modhelp...)
+                    // reach HandleOwpBindCommand when the UI Activities tab
+                    // ships them through CMM. Re-enter the full OnChatCommand
+                    // dispatcher so chat-typed and button-clicked paths share
+                    // one source of truth (admin gates included). Guarded
+                    // against /owp_* recursion — OnChatCommand re-routes /owp_*
+                    // back here, which would loop forever on an unknown bind.
+                    if (cmd.StartsWith("/owp_", System.StringComparison.OrdinalIgnoreCase)) break;
+                    var inst = Instance;
+                    if (inst == null) break;
+                    var msg = new Dictionary<string, object>
+                    {
+                        { "command", command },
+                        { "clientId", clientId },
+                    };
+                    inst.OnChatCommand(msg);
+                    break;
+                }
             }
 
             if (feedback != null) SendOwpFeedback(feedback, clientId);
@@ -352,6 +421,14 @@ CTRL+CapsLock - Teleport to Spawn Point
         /// through ChatManager.Client_SendChatMessageRpc so they wouldn't show
         /// up otherwise).
         /// </summary>
+        /// <summary>
+        /// Public wrapper for <see cref="SendOwpFeedback"/> so other
+        /// server-side mod systems (e.g. MovingTarget perf reports) can
+        /// chat a message to a specific client without exposing the
+        /// internal helper itself.
+        /// </summary>
+        internal void SendOwpFeedbackPublic(string msg, ulong clientId) => SendOwpFeedback(msg, clientId);
+
         private static void SendOwpFeedback(string msg, ulong clientId)
         {
             try

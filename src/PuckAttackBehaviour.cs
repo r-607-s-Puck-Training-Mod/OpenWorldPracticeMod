@@ -78,8 +78,11 @@ namespace MyPuckMod
         Quaternion originalSpawnRotation;
         bool hasCapturedOriginalSpawn = false;
 
-        // Chat / warmup helper state
-        private GameObject currentTarget;
+        // Per-player target ownership.  One MovingTarget per clientId.
+        // Spawning a new target for a player despawns their previous one;
+        // disconnect cleans up via OnPlayerRemoved.  Server-only state.
+        internal readonly System.Collections.Generic.Dictionary<ulong, MovingTarget> _targetsByPlayer
+            = new System.Collections.Generic.Dictionary<ulong, MovingTarget>();
 
         // One-shot welcome message state.  Fires on the transition into
         // ModPresence.Active (i.e. join), not on warmup detection — so each
@@ -367,7 +370,7 @@ namespace MyPuckMod
                    && spawnsThisFrame < MAX_SPAWNS_PER_FRAME)
             {
                 var p = OpenWorldNetworkSync.PendingPropSpawns.Dequeue();
-                ApplyPropSpawnClientSide(p.Id, p.Type, p.Pos, p.Rot, p.Scale);
+                ApplyPropSpawnClientSide(p.Id, p.Type, p.Pos, p.Rot, p.Scale, p.OwnerClientId);
                 spawnsThisFrame++;
             }
             // Moves are cheap (no Instantiate) — drain them all so animated
@@ -381,6 +384,22 @@ namespace MyPuckMod
             {
                 OpenWorldNetworkSync.PendingPropClear = false;
                 ApplyPropClearClientSide();
+            }
+            // Per-prop despawns (e.g. per-player target replaced or expired)
+            // — cheaper than a full PropClear and only drops the one visual.
+            while (OpenWorldNetworkSync.PendingPropDespawns.Count > 0)
+            {
+                ushort id = OpenWorldNetworkSync.PendingPropDespawns.Dequeue();
+                ApplyPropDespawnClientSide(id);
+            }
+
+            // Per-player HUD activity updates (target sessions etc).  CMM
+            // delivered on the network thread; apply on the main thread so
+            // the ActivityHud's UI writes are safe.
+            while (OpenWorldNetworkSync.PendingActivities.Count > 0)
+            {
+                var a = OpenWorldNetworkSync.PendingActivities.Dequeue();
+                OpenWorldNetworkSync.ApplyActivityLocally(a.Begin, a.Label, a.DurationSeconds);
             }
 
             // Drain config-preset broadcasts on the main thread — Transform

@@ -38,6 +38,9 @@ namespace MyPuckMod.Net
                 OpenWorldNetworkSync.SetLocalAdmin(true);
 
             MinimapToggle.Enable();
+            // Per-player HUD overlay (period/timer labels show activity
+            // info instead of vanilla phase text).  Idle = "Spawn" / "--:--".
+            UI.ActivityHud.EnsureCreated();
             WarmupPuckSuppressor.Enable();
             TimerPausePatch.Enable();
             VotingDisablePatch.Enable();
@@ -104,6 +107,13 @@ namespace MyPuckMod.Net
             OpenWorldNetworkSync.SetLocalAdmin(false);
 
             MinimapToggle.Restore();
+            // Tear down the HUD overlay so the vanilla scoreboard's
+            // PhaseLabel / TimeLabel are no longer overwritten on the
+            // next server.  EndActivity() also re-resets to "Spawn" /
+            // "--:--" briefly before Shutdown destroys the GameObject —
+            // harmless, vanilla controller writes its own text on the
+            // next Event_Everyone_OnGameStateChanged.
+            UI.ActivityHud.Shutdown();
             WarmupPuckSuppressor.Disable();
             TimerPausePatch.Disable();
             VotingDisablePatch.Disable();

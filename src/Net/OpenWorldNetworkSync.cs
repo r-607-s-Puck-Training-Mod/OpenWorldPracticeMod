@@ -55,6 +55,16 @@ namespace MyPuckMod.Net
         // update its transform".  Used by MovingTarget.Respawn so client
         // visuals follow the authoritative server target after it teleports.
         private const string CMM_PROP_MOVE         = "OWPMOD/PropMove";
+        // Server → clients: destroy a single prop by id.  Fires when a per-
+        // player target expires or is replaced by the same player spawning
+        // another.  PropClear (wipe-all) is too aggressive for that case.
+        private const string CMM_PROP_DESPAWN      = "OWPMOD/PropDespawn";
+        // Server → single client: tell THIS client to start (or end) a
+        // per-player HUD activity (target session, etc.).  Hijacks the
+        // vanilla scoreboard's PhaseLabel + TimeLabel via ActivityHud.
+        // Payload: byte kind (0=end, 1=begin), float durationSec,
+        // ushort labelByteLen, label-bytes (utf8).
+        private const string CMM_ACTIVITY          = "OWPMOD/Activity";
         // Server → clients: per-object chunk offset announcements (single
         // update or bulk snapshot).  Reliable; handled by ChunkSyncClient.
         // Routed here so all CMM handler registration lives in one place.
@@ -148,6 +158,11 @@ namespace MyPuckMod.Net
             public Vector3  Pos;
             public Quaternion Rot;
             public float    Scale;
+            // Owner of this prop (currently only meaningful for Target —
+            // 0 / ServerClientId for non-owned props like gates / zigzags
+            // / grid references).  Used client-side to tint per-player
+            // targets: green if the local client owns it, red otherwise.
+            public ulong    OwnerClientId;
         }
         public static readonly System.Collections.Generic.Queue<PendingPropSpawn> PendingPropSpawns
             = new System.Collections.Generic.Queue<PendingPropSpawn>();
@@ -160,6 +175,9 @@ namespace MyPuckMod.Net
         }
         public static readonly System.Collections.Generic.Queue<PendingPropMove> PendingPropMoves
             = new System.Collections.Generic.Queue<PendingPropMove>();
+
+        public static readonly System.Collections.Generic.Queue<ushort> PendingPropDespawns
+            = new System.Collections.Generic.Queue<ushort>();
 
         public static bool PendingPropClear;
 
@@ -206,6 +224,8 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_SPAWN,       OnPropSpawnMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_CLEAR,       OnPropClearMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_MOVE,        OnPropMoveMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_PROP_DESPAWN,     OnPropDespawnMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_ACTIVITY,         OnActivityMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CHUNKS,           ChunkSyncClient.OnChunkMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_ADMIN_STATUS,     OnAdminStatusMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CONFIG_PRESET,    OnConfigPresetMessage);
@@ -359,6 +379,8 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_SPAWN);
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_CLEAR);
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_MOVE);
+                _cmm.UnregisterNamedMessageHandler(CMM_PROP_DESPAWN);
+                _cmm.UnregisterNamedMessageHandler(CMM_ACTIVITY);
                 _cmm.UnregisterNamedMessageHandler(CMM_CHUNKS);
                 _cmm.UnregisterNamedMessageHandler(CMM_ADMIN_STATUS);
                 _cmm.UnregisterNamedMessageHandler(CMM_CONFIG_PRESET);
@@ -740,7 +762,8 @@ namespace MyPuckMod.Net
         /// remote rendering.  Without this, /target / /p1 etc only appeared
         /// on the host's machine.
         /// </summary>
-        public static void BroadcastPropSpawn(ushort propId, PropType propType, Vector3 pos, Quaternion rot, float scale)
+        public static void BroadcastPropSpawn(ushort propId, PropType propType, Vector3 pos, Quaternion rot, float scale,
+                                               ulong ownerClientId = 0)
         {
             if (!TryGetServerCmm(out var cmm, out var nm)) return;
 
@@ -749,7 +772,7 @@ namespace MyPuckMod.Net
 
             try
             {
-                // 2 (id) + 1 (type) + 12 (pos) + 16 (rot) + 4 (scale) = 35 bytes, round to 64.
+                // 2 (id) + 1 (type) + 12 (pos) + 16 (rot) + 4 (scale) + 8 (owner) = 43 bytes, round to 64.
                 var writer = new FastBufferWriter(64, Allocator.Temp, 256);
                 try
                 {
@@ -759,6 +782,7 @@ namespace MyPuckMod.Net
                     writer.WriteValueSafe(pos);
                     writer.WriteValueSafe(rot);
                     writer.WriteValueSafe(scale);
+                    writer.WriteValueSafe(ownerClientId);
                     cmm.SendNamedMessageToAll(CMM_PROP_SPAWN, writer);
                 }
                 finally { writer.Dispose(); }
@@ -797,6 +821,131 @@ namespace MyPuckMod.Net
             {
                 Debug.LogWarning("[OWP] BroadcastPropMove failed: " + ex.Message);
             }
+        }
+
+        /// <summary>
+        /// Server: destroy a single prop by id on every client.  Per-prop
+        /// scope so target replacement / expiry doesn't wipe everything.
+        /// </summary>
+        public static void BroadcastPropDespawn(ushort propId)
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(4, Allocator.Temp);
+                try
+                {
+                    writer.WriteValueSafe(propId);
+                    cmm.SendNamedMessageToAll(CMM_PROP_DESPAWN, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastPropDespawn failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server → single client: start (or end) an activity on the
+        /// client's HUD overlay (ActivityHud).  Host invokes the local
+        /// ActivityHud directly instead of going through CMM (CMM doesn't
+        /// loop back to self).  kind=1 → begin; kind=0 → end (label +
+        /// duration ignored on end).
+        /// </summary>
+        public static void SendActivityToClient(ulong clientId, bool begin, string label, float durationSeconds)
+        {
+            // Host short-circuit: when sending to ourselves, just drive
+            // the local ActivityHud — CMM SendNamedMessage to self is a
+            // no-op in NGO.
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
+            {
+                ApplyActivityLocally(begin, label, durationSeconds);
+                return;
+            }
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                byte[] labelBytes = string.IsNullOrEmpty(label)
+                    ? System.Array.Empty<byte>()
+                    : System.Text.Encoding.UTF8.GetBytes(label);
+
+                // 1 (kind) + 4 (duration) + 2 (label len) + N (label) bytes.
+                int size = 1 + 4 + 2 + labelBytes.Length;
+                var writer = new FastBufferWriter(size, Allocator.Temp, 256);
+                try
+                {
+                    byte kind = (byte)(begin ? 1 : 0);
+                    writer.WriteValueSafe(kind);
+                    writer.WriteValueSafe(durationSeconds);
+                    ushort labelLen = (ushort)labelBytes.Length;
+                    writer.WriteValueSafe(labelLen);
+                    for (int i = 0; i < labelBytes.Length; i++)
+                        writer.WriteValueSafe(labelBytes[i]);
+                    cmm.SendNamedMessage(CMM_ACTIVITY, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendActivityToClient failed: " + ex.Message);
+            }
+        }
+
+        // Drained on the client side from PuckAttackBehaviour.Update so
+        // ActivityHud writes happen on the main thread (CMM callbacks
+        // arrive on a network thread).
+        public struct PendingActivity
+        {
+            public bool   Begin;
+            public string Label;
+            public float  DurationSeconds;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingActivity> PendingActivities
+            = new System.Collections.Generic.Queue<PendingActivity>();
+
+        private static void OnActivityMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return; // host path uses ApplyActivityLocally
+            try
+            {
+                reader.ReadValueSafe(out byte kind);
+                reader.ReadValueSafe(out float duration);
+                reader.ReadValueSafe(out ushort labelLen);
+                string label = "";
+                if (labelLen > 0)
+                {
+                    var bytes = new byte[labelLen];
+                    for (int i = 0; i < labelLen; i++)
+                        reader.ReadValueSafe(out bytes[i]);
+                    label = System.Text.Encoding.UTF8.GetString(bytes);
+                }
+                PendingActivities.Enqueue(new PendingActivity
+                {
+                    Begin           = kind == 1,
+                    Label           = label,
+                    DurationSeconds = duration,
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnActivityMessage decode failed: " + ex.Message);
+            }
+        }
+
+        // Local-apply helper used by both the host short-circuit (above)
+        // and the client drain path (PuckAttackBehaviour.Update).
+        internal static void ApplyActivityLocally(bool begin, string label, float durationSeconds)
+        {
+            UI.ActivityHud.EnsureCreated();
+            if (begin) UI.ActivityHud.Instance?.BeginActivity(label, durationSeconds);
+            else        UI.ActivityHud.Instance?.EndActivity();
         }
 
         /// <summary>Server: tell every client to destroy their visual props.</summary>
@@ -946,20 +1095,22 @@ namespace MyPuckMod.Net
 
             try
             {
-                ushort id; byte typeByte; Vector3 pos; Quaternion rot; float scale;
+                ushort id; byte typeByte; Vector3 pos; Quaternion rot; float scale; ulong ownerClientId;
                 reader.ReadValueSafe(out id);
                 reader.ReadValueSafe(out typeByte);
                 reader.ReadValueSafe(out pos);
                 reader.ReadValueSafe(out rot);
                 reader.ReadValueSafe(out scale);
+                reader.ReadValueSafe(out ownerClientId);
 
                 PendingPropSpawns.Enqueue(new PendingPropSpawn
                 {
-                    Id    = id,
-                    Type  = (PropType)typeByte,
-                    Pos   = pos,
-                    Rot   = rot,
-                    Scale = scale,
+                    Id            = id,
+                    Type          = (PropType)typeByte,
+                    Pos           = pos,
+                    Rot           = rot,
+                    Scale         = scale,
+                    OwnerClientId = ownerClientId,
                 });
             }
             catch (Exception ex)
@@ -991,6 +1142,22 @@ namespace MyPuckMod.Net
             // own destroy when /clearobjects ran server-side.
             if (NetworkRoles.IsServer) return;
             PendingPropClear = true;
+        }
+
+        private static void OnPropDespawnMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Host already destroyed its own copy when the server-side
+            // despawn ran; skip the loopback so we don't double-Destroy.
+            if (NetworkRoles.IsServer) return;
+            try
+            {
+                reader.ReadValueSafe(out ushort id);
+                PendingPropDespawns.Enqueue(id);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnPropDespawnMessage decode failed: " + ex.Message);
+            }
         }
 
         private static void OnAdminStatusMessage(ulong senderId, FastBufferReader reader)

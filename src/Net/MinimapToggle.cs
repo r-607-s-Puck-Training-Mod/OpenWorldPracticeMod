@@ -1,6 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
+using HarmonyLib;
 using MyPuckMod.UI;
 using UnityEngine;
 using UnityEngine.UIElements;
@@ -48,11 +51,6 @@ namespace MyPuckMod.Net
         // wrapper didn't propagate to the inner Player/Body visual
         // elements (their USS uses specific selectors that won the
         // cascade), so we fell back to a transform-scale approach.
-        // Logged-state guard so the 2 Hz periodic Reapply doesn't spam the
-        // log — only emits when the applied state actually changes.
-        private static string _lastLoggedState;
-        private static bool _treeDumped;
-
         // Snapshot of the pre-override state for clean restore on Disable.
         // Captured the first time we touch the live minimap; cleared on
         // Restore.  StyleBackground is a struct so the snapshot survives
@@ -67,9 +65,36 @@ namespace MyPuckMod.Net
         private static StyleBackground _origForeground;
         private static StyleBackground _origMinimap;
         private static StyleLength _origHeight;
+        private static StyleEnum<ScaleMode> _origScaleMode;
+        private static PlayerTeam _origTeam;
         private static Bounds _origBounds;
         private static bool _haveSnapshot;
         private static bool _hookedSquareGeom;
+
+        // ── Hardcoded minimap parameters ────────────────────────────────
+        // These were previously tunable via /owp_map_* chat commands +
+        // OWPKeybindConfig fields, but the values are stable and tied to
+        // the shipped MiniMap.png — no benefit to user tuning.  Hardcoded
+        // here so they can't drift / be reset accidentally.
+        //
+        //   AnchorX / AnchorZ — where on MiniMap.png the world spawn
+        //     (world origin, 0,0,0) appears.  Read off the marked PNG.
+        //   SizeX / SizeZ     — how many world-metres the image covers
+        //     along each axis.  Hand-calibrated by walking the platforms.
+        //   PuckChipPx        — puck dot pixel size (forced square via
+        //     subtree write in the Harmony postfix).
+        //   PlayerChipScale   — uniform scale applied to player chip
+        //     wrapper (preserves inner number/arrow detail).
+        private const float ANCHOR_X = 0.53f;
+        private const float ANCHOR_Z = 0.37f;
+        private const float SIZE_X = 550f;
+        private const float SIZE_Z = 550f;
+        private const float PUCK_CHIP_PX = 5f;
+        private const float PLAYER_CHIP_SCALE = 0.75f;
+        // Cached callback ref so ApplyRestore can UnregisterCallback when the
+        // mod deactivates — without this the closure outlives the mod's
+        // active window and stays bound to the live VE.
+        private static EventCallback<GeometryChangedEvent> _squareGeomCb;
 
         // Lazy-loaded custom texture.  Cached for the lifetime of the
         // mod load (HideAndDontSave so scene reloads don't destroy it).
@@ -84,6 +109,7 @@ namespace MyPuckMod.Net
         {
             _active = true;
             HookLevelSpawn();
+            PatchChipPostfix();
             Apply();
         }
 
@@ -91,6 +117,7 @@ namespace MyPuckMod.Net
         {
             _active = false;
             UnhookLevelSpawn();
+            UnpatchChipPostfix();
             ApplyRestore();
         }
 
@@ -131,78 +158,31 @@ namespace MyPuckMod.Net
             // minimap from scratch, so the old VisualElement pointers
             // are stale.  Apply re-finds and re-skins.  Also wipe the
             // logged-state guard so the post-level apply gets a log.
+            //
+            // _haveSnapshot is NOT reset.  Puck reuses the same UIDocument
+            // / UIMinimap VisualElement across scene transitions (the panel
+            // root is DontDestroyOnLoad), so a re-Find resolves to the SAME
+            // element we patched.  Re-snapshotting here would capture the
+            // ALREADY-modified styles (square height, custom bg) as the
+            // "original" — then Restore would write our own overrides back
+            // as if they were vanilla.  Keep the snapshot mod-load-scoped:
+            // captured once on first Apply, released on Restore.
             _cachedMinimap = null;
             _cachedBackgroundVE = null;
             _cachedForegroundVE = null;
             _cachedMinimapVE = null;
             _cachedContentVE = null;
-            _haveSnapshot = false;
-            _lastLoggedState = null;
-            _treeDumped = false;
             _hookedSquareGeom = false;
             Apply();
         }
 
-        // Force every chip in Content to a small, fixed visual size.
-        // Two-pronged: style.scale (multiplies the whole subtree visually)
-        // AND explicit pixel sizes on the wrapper + its first descendant
-        // (the "Body" / "Player" element).  Width / height alone didn't
-        // propagate (vanilla USS won the cascade for the inner Body), but
-        // setting both gives us a known base size that scale can shrink
-        // predictably.  Final on-screen size ≈ ChipBasePx * MinimapChipScale.
-        //
-        // Called on every Apply tick so chips added after Apply (later
-        // joins, puck respawns, scene reloads) also get rescaled.
-        private const float ChipBasePx = 28f;
-        private static void ClampMarkerSizes()
-        {
-            if (_cachedContentVE == null) return;
-            float s = UI.OWPKeybindManager.Config.MinimapChipScale;
-            if (s <= 0f) s = 1f; // safety — zero scale would invisibly nuke chips
-            int n = _cachedContentVE.childCount;
-            for (int i = 0; i < n; i++)
-            {
-                var chip = _cachedContentVE[i];
-                if (chip == null) continue;
-                chip.style.width  = ChipBasePx;
-                chip.style.height = ChipBasePx;
-                chip.style.scale  = new StyleScale(new Scale(new Vector2(s, s)));
-                if (chip.childCount > 0)
-                {
-                    var inner = chip[0];
-                    inner.style.width  = ChipBasePx;
-                    inner.style.height = ChipBasePx;
-                }
-            }
-        }
-
-        /// <summary>
-        /// User-driven bounds update (via <c>/owp_map_bounds</c>): writes the
-        /// new values into <see cref="OWPKeybindConfig"/>, persists, and
-        /// pushes them onto the live UIMinimap immediately.
-        /// </summary>
-        public static void SetBoundsAndSave(float centerX, float centerZ, float sizeX, float sizeZ)
-        {
-            // Reject obviously-broken sizes — a zero or negative size
-            // produces a divide-by-zero in WorldPositionToMinimapPosition,
-            // which translates every marker to NaN and visually pegs them
-            // at the corner.  Snap to a small positive minimum.
-            if (sizeX <= 0f) sizeX = 1f;
-            if (sizeZ <= 0f) sizeZ = 1f;
-
-            var cfg = OWPKeybindManager.Config;
-            cfg.MinimapCenterX = centerX;
-            cfg.MinimapCenterZ = centerZ;
-            cfg.MinimapSizeX   = sizeX;
-            cfg.MinimapSizeZ   = sizeZ;
-            OWPKeybindManager.SaveConfig();
-
-            if (_cachedMinimap != null)
-                _cachedMinimap.Bounds = BuildBoundsFromConfig();
-
-            Debug.Log("[OWP] Minimap bounds set: center=(" + centerX + ", " + centerZ
-                      + ") size=(" + sizeX + ", " + sizeZ + ").");
-        }
+        // Chip rendering is handled in the Harmony postfix at the bottom
+        // of this file (UIMinimapUpdatePostfix), which runs after vanilla
+        // UIMinimap.Update writes per-frame position + rotation.  Postfix
+        // is the right hook point: a 2 Hz Apply loop got fought by the 30
+        // Hz vanilla writes (chips would flicker between our values and
+        // vanilla's).  The postfix uses reflection to read the private
+        // puck / player dictionaries and applies size + rotation per chip.
 
         // ── Internals ──────────────────────────────────────────────────
 
@@ -246,15 +226,6 @@ namespace MyPuckMod.Net
                 {
                     Debug.LogWarning("[OWP] MinimapToggle: 'Background' VisualElement not found under MinimapView/Minimap.");
                 }
-
-                // One-shot diagnostic: log the full Minimap subtree on the
-                // first successful resolve so we can see WHAT elements
-                // exist (and which is actually showing the rink texture).
-                if (!_treeDumped && _cachedMinimapVE != null)
-                {
-                    DumpTree(_cachedMinimapVE, 0);
-                    _treeDumped = true;
-                }
             }
 
             // Snapshot first-touch state so Restore can put it back.
@@ -266,9 +237,13 @@ namespace MyPuckMod.Net
                     _origForeground = new StyleBackground(_cachedForegroundVE.resolvedStyle.backgroundImage);
                 if (_cachedMinimapVE != null)
                 {
-                    _origMinimap = new StyleBackground(_cachedMinimapVE.resolvedStyle.backgroundImage);
-                    _origHeight = _cachedMinimapVE.style.height;
+                    _origMinimap   = new StyleBackground(_cachedMinimapVE.resolvedStyle.backgroundImage);
+                    _origHeight    = _cachedMinimapVE.style.height;
+#pragma warning disable CS0618
+                    _origScaleMode = _cachedMinimapVE.style.unityBackgroundScaleMode;
+#pragma warning restore CS0618
                 }
+                _origTeam   = minimap.Team;
                 _origBounds = minimap.Bounds;
                 _haveSnapshot = true;
             }
@@ -289,15 +264,14 @@ namespace MyPuckMod.Net
             // every periodic Reapply.
             if (_cachedMinimapVE != null && !_hookedSquareGeom)
             {
-                EventCallback<GeometryChangedEvent> cb = null;
-                cb = (GeometryChangedEvent _) =>
+                _squareGeomCb = (GeometryChangedEvent _) =>
                 {
                     if (_cachedMinimapVE == null) return;
                     float w = _cachedMinimapVE.resolvedStyle.width;
                     if (w > 0f)
                         _cachedMinimapVE.style.height = w;
                 };
-                _cachedMinimapVE.RegisterCallback(cb);
+                _cachedMinimapVE.RegisterCallback(_squareGeomCb);
                 _hookedSquareGeom = true;
                 // Fire immediately too — if layout's already settled (likely
                 // on a scene-load Reapply) the geometry event won't fire
@@ -346,65 +320,31 @@ namespace MyPuckMod.Net
             // local player joins.
             minimap.Team = PlayerTeam.Blue;
 
-            // Marker-size override.  Walk Content's children (each chip is
-            // a TemplateContainer for a player or puck) and lock their outer
-            // wrapper to a fixed pixel size.  Counters the vanilla USS that
-            // sizes chips as a % of container — after our square-aspect
-            // override the percentages produce oblong / oversized markers.
-            ClampMarkerSizes();
+            // Marker sizing + puck-rotation cancel now run in the Harmony
+            // postfix on UIMinimap.Update (30 Hz, after vanilla writes).
 
-            var bounds = BuildBoundsFromConfig();
-            minimap.Bounds = bounds;
-            string state = (tex != null ? "custom" : "vanilla")
-                           + "|" + bounds.center.x + "," + bounds.center.z
-                           + "|" + bounds.size.x + "," + bounds.size.z;
-            if (state != _lastLoggedState)
+            minimap.Bounds = BuildBoundsFromConfig();
+
+            // Display gating.  Vanilla's UIMinimapController only flips
+            // visibility on Event_OnShowMinimapChanged / OnShowGameUI events
+            // and is a no-op in LockerRoom phase — meaning if the minimap
+            // was already shown when the player went back to the locker
+            // room, vanilla leaves it visible.  Combined with our texture
+            // override, this leaks our open-world map onto the locker-room
+            // screen.  Mirror what vanilla SHOULD have done: force-show in
+            // Play phase, force-hide in LockerRoom / main menu.
+            if (minimap.View != null)
             {
-                _lastLoggedState = state;
-                Debug.Log("[OWP] Minimap applied: bg=" + (tex != null ? "custom" : "vanilla")
-                          + ", bounds center=(" + bounds.center.x + "," + bounds.center.z
-                          + ") size=(" + bounds.size.x + "," + bounds.size.z + ")");
+                if (IsInLockerRoomOrMenu())
+                {
+                    if (minimap.View.style.display != DisplayStyle.None)
+                        minimap.View.style.display = DisplayStyle.None;
+                }
+                else if (minimap.View.style.display == DisplayStyle.None)
+                {
+                    minimap.View.style.display = DisplayStyle.Flex;
+                }
             }
-
-            // Earlier mod builds patched UIMinimap.Show to suppress the
-            // minimap entirely; if the user is upgrading mid-session the
-            // previous build may have stuck the view at display:None.
-            // Unstick it ONLY when the game would otherwise show it
-            // (playing phase) — leave display:None alone in the locker
-            // room so we don't fight the game's natural hide there.
-            if (minimap.View != null
-                && minimap.View.style.display == DisplayStyle.None
-                && !IsInLockerRoomOrMenu())
-            {
-                minimap.View.style.display = DisplayStyle.Flex;
-            }
-        }
-
-        // One-shot diagnostic: log the full visual tree under the
-        // minimap so we can see what elements exist and which one
-        // actually holds the rink texture.  Walks children recursively
-        // with depth-indent + name + class list + a "hasBg" flag for
-        // any element whose resolvedStyle.backgroundImage is non-null.
-        private static void DumpTree(VisualElement el, int depth)
-        {
-            if (el == null) return;
-            var bg = el.resolvedStyle.backgroundImage;
-            bool hasBg = bg.texture != null || bg.sprite != null || bg.vectorImage != null
-                         || bg.renderTexture != null;
-            string indent = new string(' ', depth * 2);
-            string classes = el.GetClasses() != null
-                ? string.Join(".", new List<string>(el.GetClasses()).ToArray())
-                : "";
-            Debug.Log("[OWP] MinimapTree: " + indent
-                      + "<" + (el.GetType().Name) + ">"
-                      + " name='" + (el.name ?? "") + "'"
-                      + (string.IsNullOrEmpty(classes) ? "" : (" classes=." + classes))
-                      + " childCount=" + el.childCount
-                      + (hasBg ? " [HAS BG IMAGE]" : ""));
-            // Cap depth so a deep template doesn't flood the log.
-            if (depth >= 4) return;
-            for (int i = 0; i < el.childCount; i++)
-                DumpTree(el[i], depth + 1);
         }
 
         // Game-controlled minimap visibility mirrors what UIMinimapController
@@ -427,46 +367,316 @@ namespace MyPuckMod.Net
 
         private static void ApplyRestore()
         {
-            var minimap = _cachedMinimap;
-            if (minimap == null || !_haveSnapshot)
+            // Re-resolve the live minimap each time — the cached refs may be
+            // pointing to a destroyed VE from a previous scene, or stale
+            // from a host migration.  Restore must run against whatever
+            // minimap is actually on screen RIGHT NOW.  Falling back to the
+            // cached refs keeps the snapshot-restore path working.
+            var liveMinimap = UnityEngine.Object.FindFirstObjectByType<UIMinimap>(FindObjectsInactive.Include);
+            var minimap = liveMinimap != null ? liveMinimap : _cachedMinimap;
+            bool didRestoreSnapshot = false;
+            bool resetLive = false;
+            try
             {
-                _haveSnapshot = false;
-                _cachedMinimap = null;
-                _cachedBackgroundVE = null;
-                return;
+                if (minimap != null && _haveSnapshot && minimap == _cachedMinimap)
+                {
+                    // Same minimap instance we patched.  Explicitly RELEASE
+                    // every inline override via StyleKeyword.Null so the
+                    // vanilla USS cascade re-applies.  Writing the captured
+                    // snapshot back didn't work on this Unity build —
+                    // backgroundImage stayed pointed at our PNG even after
+                    // a "snapshot write" because the captured value-type
+                    // representation didn't actually clear the override.
+                    // Null is the documented "release the inline override"
+                    // keyword and it works for every style property below.
+                    //
+                    // Held the height-Null change back earlier because
+                    // StyleKeyword.Initial collapsed it to 0; Null is the
+                    // correct keyword (Initial resets to spec default,
+                    // Null clears the inline so USS cascade wins).
+                    if (_cachedBackgroundVE != null)
+                        _cachedBackgroundVE.style.backgroundImage = StyleKeyword.Null;
+                    if (_cachedForegroundVE != null)
+                        _cachedForegroundVE.style.backgroundImage = StyleKeyword.Null;
+                    if (_cachedMinimapVE != null)
+                    {
+                        _cachedMinimapVE.style.backgroundImage = StyleKeyword.Null;
+                        _cachedMinimapVE.style.height = StyleKeyword.Null;
+#pragma warning disable CS0618
+                        _cachedMinimapVE.style.unityBackgroundScaleMode = StyleKeyword.Null;
+#pragma warning restore CS0618
+                    }
+                    // Release any display override we wrote during Apply
+                    // (Flex when entering Play, None when entering Locker
+                    // Room).  Without this, after disconnect the minimap
+                    // stays at whatever display we last forced — which
+                    // breaks vanilla's own show/hide cycle on the next
+                    // server.
+                    if (minimap.View != null)
+                        minimap.View.style.display = StyleKeyword.Null;
+                    minimap.Team   = _origTeam;
+                    minimap.Bounds = _origBounds;
+                    didRestoreSnapshot = true;
+                }
+                else if (minimap != null)
+                {
+                    // Live minimap exists but it's a NEW instance (scene
+                    // transition / host migration / OWP→vanilla swap).
+                    // Our cached snapshot wouldn't apply correctly to a
+                    // different VE — instead release every inline override
+                    // we might have left behind so the vanilla USS / level
+                    // controller can re-apply its own values.  Style
+                    // keyword Initial drops any inline override.
+                    var view = minimap.View;
+                    if (view != null)
+                    {
+                        var miniVE = view.Q<VisualElement>("Minimap");
+                        if (miniVE != null)
+                        {
+                            miniVE.style.backgroundImage = StyleKeyword.Null;
+                            miniVE.style.height          = StyleKeyword.Null;
+#pragma warning disable CS0618
+                            miniVE.style.unityBackgroundScaleMode = StyleKeyword.Null;
+#pragma warning restore CS0618
+                            var bg = miniVE.Q<VisualElement>("Background");
+                            if (bg != null) bg.style.backgroundImage = StyleKeyword.Null;
+                            var fg = miniVE.Q<VisualElement>("Foreground");
+                            if (fg != null) fg.style.backgroundImage = StyleKeyword.Null;
+                        }
+                        // Same display-override release as the snapshot path.
+                        view.style.display = StyleKeyword.Null;
+                    }
+                    resetLive = true;
+                }
+
+                // Unregister the GeometryChangedEvent callback so the closure
+                // doesn't outlive the mod's active window.  Defensive null
+                // checks — any of these can be null if Restore fires before
+                // a successful Apply completed.
+                if (_cachedMinimapVE != null && _squareGeomCb != null)
+                {
+                    try { _cachedMinimapVE.UnregisterCallback(_squareGeomCb); }
+                    catch { }
+                }
+
+                // Reset chip styles on any still-spawned chips on the LIVE
+                // minimap (not the cached one — those VEs may already be
+                // destroyed).  Without this, the per-frame Harmony postfix
+                // has stopped firing (we unpatched) but the inline style.
+                // width / height / scale / rotate we wrote during Apply
+                // persist on the existing chip VEs until they're destroyed.
+                ResetChipStylesOnLiveChips(liveMinimap);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] MinimapToggle.ApplyRestore failed: " + ex.Message);
             }
 
-            if (_cachedBackgroundVE != null)
-                _cachedBackgroundVE.style.backgroundImage = _origBackground;
-            if (_cachedForegroundVE != null)
-                _cachedForegroundVE.style.backgroundImage = _origForeground;
-            if (_cachedMinimapVE != null)
-            {
-                _cachedMinimapVE.style.backgroundImage = _origMinimap;
-                _cachedMinimapVE.style.height = _origHeight;
-            }
-            minimap.Bounds = _origBounds;
-
-            _haveSnapshot = false;
-            _hookedSquareGeom = false;
-            _cachedMinimap = null;
+            // Always clear the full set of cached refs + flags — regardless
+            // of which branch above ran — so a subsequent Enable starts
+            // from a clean slate.  Previously the early-out path only
+            // cleared two of the cached VEs, leaving stale pointers.
+            _origBackground = default;
+            _origForeground = default;
+            _origMinimap    = default;
+            _origHeight     = default;
+            _origScaleMode  = default;
+            _origTeam       = default;
+            _origBounds     = default;
+            _haveSnapshot       = false;
+            _hookedSquareGeom   = false;
+            _squareGeomCb       = null;
+            _cachedMinimap      = null;
             _cachedBackgroundVE = null;
             _cachedForegroundVE = null;
-            _cachedMinimapVE = null;
-            _cachedContentVE = null;
+            _cachedMinimapVE    = null;
+            _cachedContentVE    = null;
+
+            Debug.Log("[OWP] MinimapToggle.Restore complete (snapshot=" + didRestoreSnapshot
+                      + ", reset-live=" + resetLive
+                      + ", liveMinimap=" + (liveMinimap != null ? "found" : "none") + ").");
+        }
+
+        // Walk the puck + player dictionaries and reset the inline styles
+        // our Harmony postfix wrote during active phase.  Vanilla
+        // UIMinimap.Update doesn't reset width/height/scale per frame —
+        // it only writes translate + rotate — so chips would otherwise
+        // keep the mod's override sizing post-Restore.
+        private static void ResetChipStylesOnLiveChips(UIMinimap minimap)
+        {
+            if (minimap == null) return;
+            // Puck chips: every descendant got width/height set + rotate
+            // zeroed.  Reset all back to "use USS / inherited" via the
+            // Initial keyword.
+            if (_puckMapField != null)
+            {
+                var puckDict = _puckMapField.GetValue(minimap) as IDictionary;
+                if (puckDict != null)
+                {
+                    foreach (var val in puckDict.Values)
+                    {
+                        if (val is VisualElement chip) ResetSubtreeStyles(chip);
+                    }
+                }
+            }
+            // Player chips: only the wrapper had style.scale set.
+            if (_playerMapField != null)
+            {
+                var playerDict = _playerMapField.GetValue(minimap) as IDictionary;
+                if (playerDict != null)
+                {
+                    foreach (var val in playerDict.Values)
+                    {
+                        if (!(val is VisualElement chip)) continue;
+                        chip.style.scale = StyleKeyword.Null;
+                    }
+                }
+            }
+        }
+
+        private static void ResetSubtreeStyles(VisualElement el)
+        {
+            if (el == null) return;
+            // Null releases the inline override → USS cascade re-applies.
+            // (Initial would reset to the spec default — for width/height
+            // that's "auto" which on some VEs resolves to 0 and collapses
+            // the element.  Null is the right keyword here.)
+            el.style.width  = StyleKeyword.Null;
+            el.style.height = StyleKeyword.Null;
+            el.style.rotate = StyleKeyword.Null;
+            int n = el.childCount;
+            for (int i = 0; i < n; i++)
+                ResetSubtreeStyles(el[i]);
         }
 
         private static Bounds BuildBoundsFromConfig()
         {
-            var cfg = OWPKeybindManager.Config;
-            // Build a Bounds where size is the world-space rectangle the
-            // image covers (X / Z; Y is unused for top-down projection).
-            // The vanilla minimap formula reads center as an offset added
-            // to world position, not a centroid — passing the user-typed
-            // centre through directly matches that convention.
+            // Auto-anchor world (0, 0) to the ANCHOR_X / ANCHOR_Z image
+            // pixel.  The open-world platforms are laid out around world
+            // origin in Puck (spawn ≡ world (0, 0)), so the spawn dot is
+            // pinned to the marked image pixel regardless of where the
+            // player is standing.
+            //
+            // Vanilla minimap formula:
+            //   vector.x = (worldX + bounds.center.x) / bounds.size.x
+            // Chip-final formula (center-anchored chip):
+            //   final.x = (0.5 - vector.x) * width
+            // We want final.x = AnchorX * width when worldX = 0:
+            //   AnchorX = 0.5 - vector.x   → vector.x = 0.5 - AnchorX
+            //   centre.x = (0.5 - AnchorX) * size.x
+            // Same for z (translate.y keeps sign, final.y formula adds:
+            //   final.y = (0.5 + vector.y) * height
+            //   → vector.y = AnchorZ - 0.5 → centre.z = (AnchorZ - 0.5) * size.z).
+            float cx = (0.5f - ANCHOR_X) * SIZE_X;
+            float cz = (ANCHOR_Z - 0.5f) * SIZE_Z;
             return new Bounds(
-                new Vector3(cfg.MinimapCenterX, 0f, cfg.MinimapCenterZ),
-                new Vector3(Mathf.Max(1f, cfg.MinimapSizeX), 1f, Mathf.Max(1f, cfg.MinimapSizeZ)));
+                new Vector3(cx, 0f, cz),
+                new Vector3(SIZE_X, 1f, SIZE_Z));
+        }
+
+        // ── Harmony postfix on UIMinimap.Update ────────────────────────
+        // Runs 30× / second after vanilla writes per-frame translate +
+        // rotate on each chip.  Responsibilities:
+        //   • Puck chips: zero the rotate (so the dot doesn't visibly spin
+        //     in place when the puck rotates physically) and force the
+        //     subtree to a small square (vanilla USS produces an oval
+        //     under our square-aspect container).
+        //   • Player chips: apply a uniform style.scale so the vanilla
+        //     numbered-arrow visual shrinks proportionally without
+        //     collapsing its inner layout.  Rotation is preserved
+        //     (vanilla writes the facing-direction arrow there).
+        // Both knobs persist to OWPKeybindConfig.  Default puck dot 10 px,
+        // default player scale 0.5×.
+        private const string HARMONY_ID = "openworldpractice.minimapchip";
+        private static Harmony _harmony;
+        private static FieldInfo _puckMapField;
+        private static FieldInfo _playerMapField;
+
+        private static void PatchChipPostfix()
+        {
+            if (_harmony != null) return;
+            try
+            {
+                _harmony = new Harmony(HARMONY_ID);
+                var update = AccessTools.Method(typeof(UIMinimap), "Update");
+                _puckMapField   = AccessTools.Field(typeof(UIMinimap), "puckVisualElementMap");
+                _playerMapField = AccessTools.Field(typeof(UIMinimap), "playerBodyVisualElementMap");
+                if (update == null)
+                {
+                    Debug.LogWarning("[OWP] MinimapToggle: UIMinimap.Update not found — chip override disabled.");
+                    return;
+                }
+                var postfix = new HarmonyMethod(typeof(MinimapToggle), nameof(UIMinimapUpdatePostfix));
+                _harmony.Patch(update, postfix: postfix);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] MinimapToggle.PatchChipPostfix failed: " + ex.Message);
+            }
+        }
+
+        private static void UnpatchChipPostfix()
+        {
+            if (_harmony == null) return;
+            try { _harmony.UnpatchSelf(); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] MinimapToggle.UnpatchChipPostfix failed: " + ex.Message); }
+            _harmony = null;
+        }
+
+        // ReSharper disable once UnusedMember.Global
+        public static void UIMinimapUpdatePostfix(UIMinimap __instance)
+        {
+            if (!_active) return;
+
+            // Puck chips → kill rotate + force subtree square.  Puck visual
+            // is just a dot; ForceSquareSubtree resizes every descendant
+            // so percent-based inner sizing can't produce an oval.
+            if (_puckMapField != null)
+            {
+                var puckDict = _puckMapField.GetValue(__instance) as IDictionary;
+                if (puckDict != null)
+                {
+                    foreach (var val in puckDict.Values)
+                    {
+                        if (!(val is VisualElement chip)) continue;
+                        chip.style.rotate = new Rotate(0f);
+                        ForceSquareSubtree(chip, PUCK_CHIP_PX);
+                    }
+                }
+            }
+
+            // Player chips → style.scale on the wrapper.  Preserves inner
+            // detail (number label, arrow direction) while shrinking the
+            // overall visual.  Rotation NOT touched — vanilla writes the
+            // facing-direction arrow rotation onto an inner element and
+            // that's exactly what we want to see.
+            if (_playerMapField != null)
+            {
+                var playerDict = _playerMapField.GetValue(__instance) as IDictionary;
+                if (playerDict != null)
+                {
+                    foreach (var val in playerDict.Values)
+                    {
+                        if (!(val is VisualElement chip)) continue;
+                        chip.style.scale = new StyleScale(new Scale(new Vector2(PLAYER_CHIP_SCALE, PLAYER_CHIP_SCALE)));
+                    }
+                }
+            }
+        }
+
+        // Recursively set explicit width/height on every descendant of
+        // the chip wrapper.  Aggressive — fine for puck chips because
+        // the puck template is just a dot with no internal layout to
+        // preserve; NOT used on player chips for the opposite reason
+        // (their number/arrow/body would collapse).
+        private static void ForceSquareSubtree(VisualElement el, float px)
+        {
+            if (el == null) return;
+            el.style.width  = px;
+            el.style.height = px;
+            int n = el.childCount;
+            for (int i = 0; i < n; i++)
+                ForceSquareSubtree(el[i], px);
         }
 
         private static Texture2D LoadCustomTexture()

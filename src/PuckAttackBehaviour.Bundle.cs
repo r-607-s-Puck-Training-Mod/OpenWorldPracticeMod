@@ -112,8 +112,17 @@ namespace MyPuckMod
                 else if (assetName.Contains("cpreset1"))
                     preset1CPrefab = bundle.LoadAsset<GameObject>(asset);
 
-                // Order matters: "platformnc" / "platforms" / "platformt" must
-                // each match before the bare "platform" fallback.
+                // Asset-dev confirmed split (May 2026):
+                //   platform   — everything with collisions (rocks, walkable
+                //                surfaces, the main playable geometry).
+                //   platformt  — trees (dense visual filler).
+                //   platforms  — snow (a single huge mesh).
+                //   platformnc — non-collision dressing (gate tops + minor
+                //                aesthetic features; some collidable shapes
+                //                live here too when their authored tri-count
+                //                was too high to keep colliders on).
+                // Order matters: "platformnc" / "platforms" / "platformt"
+                // must each match before the bare "platform" fallback.
                 if (assetName.Contains("platformnc"))
                     platformNCPrefab = bundle.LoadAsset<GameObject>(asset);
                 else if (assetName.Contains("platforms"))

@@ -372,7 +372,17 @@ namespace MyPuckMod
             }
 
             ApplyLighting(obj);
-            ApplyDistanceCullingLOD(obj);
+            // LODs are applied ONLY to the trees prefab (platformt) — they're
+            // dense visual filler that benefits cleanly from distance culling.
+            // The other prefabs deliberately skip LODs:
+            //   platform   — walkable collidable geometry (rocks etc.); popping
+            //                near the edges of the playable area is too visible.
+            //   platforms  — snow (a single huge mesh; culling it doesn't help).
+            //   platformnc — non-collision aesthetic dressing; cheap enough to
+            //                always render, and popping gate tops looks worse
+            //                than the perf they'd save.
+            if (prefab == platformTPrefab)
+                ApplyDistanceCullingLOD(obj);
             ApplyFrustumCulling(obj);
             return obj;
         }

@@ -23,12 +23,12 @@ namespace MyPuckMod.UI
         private UITK.VisualElement _panel;
         private UITK.VisualElement _backdrop;
         private UITK.VisualElement _welcomeSectionVE;
-        private UITK.VisualElement _commandsSectionVE;
-        private UITK.VisualElement _helpSectionVE;
-        private UITK.ScrollView _commandsScroll;
+        private UITK.VisualElement _activitiesSectionVE;
+        private UITK.VisualElement _bindsSectionVE;
+        private UITK.ScrollView _bindsScroll;
         private UITK.Button _tabWelcome;
-        private UITK.Button _tabCommands;
-        private UITK.Button _tabHelp;
+        private UITK.Button _tabActivities;
+        private UITK.Button _tabBinds;
         private UITK.VisualElement _captureOverlay;
         private UITK.Label _captureLabel;
 
@@ -59,7 +59,9 @@ namespace MyPuckMod.UI
         private int _captureBestWeight;
         private OWPKeybindManager.KeyChord _captureBestChord;
 
-        private enum UiTab { Welcome, Commands, Settings, Help }
+        // Tab order on the panel.  Welcome → Activities → Binds → Settings.
+        // (Removed: Help.  Chat-command reference moved into Settings.)
+        private enum UiTab { Welcome, Activities, Binds, Settings }
         private UiTab _activeTab = UiTab.Welcome;
 
         // Cached welcome image — loaded once from disk and reused for the
@@ -113,7 +115,6 @@ namespace MyPuckMod.UI
             { "TARGET EASY",       "/targeteasy"  },
             { "TARGET HARD",       "/targethard"  },
             { "OBSTACLE COURSE",   "/p1"          },
-            { "GRID REFERENCE",    "/gr"          },
             { "ZIGZAG DRILL",      "/spawnzigzag" },
             { "RANDOM GATES",      "/randomgates" },
         };
@@ -137,38 +138,40 @@ namespace MyPuckMod.UI
             { "/targeteasy",   "TARGET EASY"       },
             { "/targethard",   "TARGET HARD"       },
             { "/p1",           "OBSTACLE COURSE"   },
-            { "/gr",           "GRID REFERENCE"    },
             { "/spawnzigzag",  "ZIGZAG DRILL"      },
             { "/randomgates",  "RANDOM GATES"      },
         };
 
-        private static readonly List<string> ALL_COMMAND_LABELS = new List<string>
+        // BINDS tab — per-player puck/skating actions worth binding to a key.
+        // Admin-gated server-side commands (RETURN TO RINK / RETURN TO WORLD
+        // / CLEAR PROPS / OBSTACLE COURSE / ZIGZAG DRILL / RANDOM GATES) and
+        // "start an activity" commands (TARGET / TARGET EASY / TARGET HARD)
+        // both live in the new Activities tab instead.
+        private static readonly List<string> BIND_LABELS = new List<string>
         {
             "SPAWN PUCK", "GROUND PASS FWD", "GROUND PASS BACK",
             "HIGH PASS FWD", "HIGH PASS BACK",
             "LIFT PUCK", "RANDOM HIT",
             "SET SPAWN POINT", "TELEPORT TO SPAWN",
-            "GO TO SPAWN", "RETURN TO RINK", "RETURN TO WORLD",
-            "CLEAR PROPS",
-            "TARGET", "TARGET EASY", "TARGET HARD",
-            "OBSTACLE COURSE", "GRID REFERENCE",
-            "ZIGZAG DRILL", "RANDOM GATES",
+            "GO TO SPAWN",
         };
 
-        // Labels that map to commands gated by the server's IsHostOrAdmin
-        // check (Commands.cs).  Hidden from non-admin clients so random
-        // users don't see binds for commands the server will reject.
-        // Mirrors the gate set: /rinkreturn, /worldreturn, /clearobjects,
-        // /target, /targeteasy, /targethard, /p1, /gr, /spawnzigzag,
-        // /randomgates.
-        private static readonly HashSet<string> ADMIN_ONLY_LABELS =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        // ACTIVITIES tab — buttons that "do something" when clicked: target
+        // sessions, scene swaps, prop spawns, etc.  Click sends the command
+        // to the server (CMM-routed via ChatBypassPatch) and closes the UI
+        // so the player can immediately practice.  AdminOnly entries are
+        // hidden from non-admins (server would reject them anyway).
+        private static readonly (string Label, string Description, string Command, bool AdminOnly)[] ACTIVITY_BUTTONS =
         {
-            "RETURN TO RINK", "RETURN TO WORLD",
-            "CLEAR PROPS",
-            "TARGET", "TARGET EASY", "TARGET HARD",
-            "OBSTACLE COURSE", "GRID REFERENCE",
-            "ZIGZAG DRILL", "RANDOM GATES",
+            ("START TARGET",      "Medium target (~1.5 m) with a 5-minute session timer and performance report.", "/target",      false),
+            ("START TARGET EASY", "Larger target (~2 m) — easier to hit while warming up.",                       "/targeteasy",  false),
+            ("START TARGET HARD", "Small target (~1 m) for tighter accuracy work.",                               "/targethard",  false),
+            ("OBSTACLE COURSE",   "Spawns the preset-1 obstacle course around the world.",                        "/p1",          true),
+            ("ZIGZAG DRILL",      "Lays down a row of zigzag gates to weave through.",                            "/spawnzigzag", true),
+            ("RANDOM GATES",      "Scatters 100 gates across the play area.",                                     "/randomgates", true),
+            ("CLEAR PROPS",       "Removes every spawned prop in the world.",                                     "/clearobjects",true),
+            ("RETURN TO RINK",    "Tears down the open world and teleports everyone back to the rink.",           "/rinkreturn",  true),
+            ("RETURN TO WORLD",   "Re-applies open-world visuals and teleports everyone out into it.",            "/worldreturn", true),
         };
 
         // ── Styling ─────────────────────────────────────────────────────
@@ -344,7 +347,7 @@ namespace MyPuckMod.UI
             // constructed.  Also picks up any persisted-config changes.
             LoadRowsFromConfig();
             BuildSettingsSection();
-            BuildHelpSection();
+            BuildActivitiesSection();
         }
 
         private void HideUI()
@@ -564,7 +567,7 @@ namespace MyPuckMod.UI
                 titleRow.style.alignItems = UITK.Align.Center;
                 titleRow.style.marginBottom = 4;
 
-                var titlePrimary = new UITK.Label("OPEN WORLD");
+                var titlePrimary = new UITK.Label("r_607's PUCK");
                 titlePrimary.style.fontSize = 42;
                 titlePrimary.style.color = TextPrimary;
                 titlePrimary.style.unityFontStyleAndWeight = FontStyle.Bold;
@@ -572,7 +575,7 @@ namespace MyPuckMod.UI
                 ForceUIFont(titlePrimary);
                 titleRow.Add(titlePrimary);
 
-                var titleAccent = new UITK.Label(" PRACTICE");
+                var titleAccent = new UITK.Label(" TRAINING MOD");
                 titleAccent.style.fontSize = 42;
                 titleAccent.style.color = Accent;
                 titleAccent.style.unityFontStyleAndWeight = FontStyle.Bold;
@@ -604,18 +607,18 @@ namespace MyPuckMod.UI
                 _panel.Add(tabBar);
                 ForceUIFont(_panel);
 
-                _tabWelcome  = MakeTab("WELCOME",  () => ShowTab(UiTab.Welcome));
-                _tabCommands = MakeTab("COMMANDS", () => ShowTab(UiTab.Commands));
-                _tabSettings = MakeTab("SETTINGS", () => ShowTab(UiTab.Settings));
-                _tabHelp     = MakeTab("HELP",     () => ShowTab(UiTab.Help));
+                _tabWelcome    = MakeTab("WELCOME",    () => ShowTab(UiTab.Welcome));
+                _tabActivities = MakeTab("ACTIVITIES", () => ShowTab(UiTab.Activities));
+                _tabBinds      = MakeTab("BINDS",      () => ShowTab(UiTab.Binds));
+                _tabSettings   = MakeTab("SETTINGS",   () => ShowTab(UiTab.Settings));
                 tabBar.Add(_tabWelcome);
-                tabBar.Add(_tabCommands);
+                tabBar.Add(_tabActivities);
+                tabBar.Add(_tabBinds);
                 tabBar.Add(_tabSettings);
-                tabBar.Add(_tabHelp);
-                AddTabHover(_tabWelcome,  () => _activeTab == UiTab.Welcome);
-                AddTabHover(_tabCommands, () => _activeTab == UiTab.Commands);
-                AddTabHover(_tabSettings, () => _activeTab == UiTab.Settings);
-                AddTabHover(_tabHelp,     () => _activeTab == UiTab.Help);
+                AddTabHover(_tabWelcome,    () => _activeTab == UiTab.Welcome);
+                AddTabHover(_tabActivities, () => _activeTab == UiTab.Activities);
+                AddTabHover(_tabBinds,      () => _activeTab == UiTab.Binds);
+                AddTabHover(_tabSettings,   () => _activeTab == UiTab.Settings);
 
                 var scroll = new UITK.ScrollView
                 {
@@ -625,19 +628,19 @@ namespace MyPuckMod.UI
                 scroll.style.flexGrow = 1;
                 _panel.Add(scroll);
 
-                _welcomeSectionVE  = new UITK.VisualElement();
-                _commandsSectionVE = new UITK.VisualElement();
-                _settingsSectionVE = new UITK.VisualElement();
-                _helpSectionVE     = new UITK.VisualElement();
+                _welcomeSectionVE    = new UITK.VisualElement();
+                _activitiesSectionVE = new UITK.VisualElement();
+                _bindsSectionVE      = new UITK.VisualElement();
+                _settingsSectionVE   = new UITK.VisualElement();
                 scroll.Add(_welcomeSectionVE);
-                scroll.Add(_commandsSectionVE);
+                scroll.Add(_activitiesSectionVE);
+                scroll.Add(_bindsSectionVE);
                 scroll.Add(_settingsSectionVE);
-                scroll.Add(_helpSectionVE);
 
                 BuildWelcomeSection();
-                BuildCommandsSection();
+                BuildActivitiesSection();
+                BuildBindsSection();
                 BuildSettingsSection();
-                BuildHelpSection();
 
                 var footer = new UITK.VisualElement();
                 footer.style.flexDirection = UITK.FlexDirection.Row;
@@ -666,16 +669,20 @@ namespace MyPuckMod.UI
                     LoadRowsFromConfig();
                 });
 
-                var close = MakeFooterButton("CLOSE", () =>
+                // CONFIRM (was "CLOSE") — same action as before: write
+                // any pending binds back to disk and hide the panel.
+                // Renamed because it's the affirmative "I'm done editing"
+                // action, not just a dismissal.
+                var confirm = MakeFooterButton("CONFIRM", () =>
                 {
                     if (TryApplyFromPanel())
                         OWPKeybindManager.SaveConfig();
                     HideUI();
                 });
-                close.style.marginLeft = 8;
+                confirm.style.marginLeft = 8;
 
                 footer.Add(reset);
-                footer.Add(close);
+                footer.Add(confirm);
                 _panel.Add(footer);
 
                 ShowTab(UiTab.Welcome);
@@ -995,20 +1002,20 @@ namespace MyPuckMod.UI
             return null;
         }
 
-        // ── COMMANDS tab (rebindable) ──────────────────────────────────
-        private void BuildCommandsSection()
+        // ── BINDS tab (rebindable) ─────────────────────────────────────
+        private void BuildBindsSection()
         {
-            _commandsSectionVE.Clear();
-            _commandsSectionVE.Add(MakeSectionHeader("KEY BINDINGS",
+            _bindsSectionVE.Clear();
+            _bindsSectionVE.Add(MakeSectionHeader("KEY BINDINGS",
                 "Click BIND on a row, then press a key combo.  Click × on a chip to clear that binding."));
 
-            _commandsScroll = new UITK.ScrollView
+            _bindsScroll = new UITK.ScrollView
             {
                 verticalScrollerVisibility   = UITK.ScrollerVisibility.Auto,
                 horizontalScrollerVisibility = UITK.ScrollerVisibility.Hidden
             };
-            _commandsScroll.style.flexGrow = 1;
-            _commandsSectionVE.Add(_commandsScroll);
+            _bindsScroll.style.flexGrow = 1;
+            _bindsSectionVE.Add(_bindsScroll);
         }
 
         // ── SETTINGS tab ───────────────────────────────────────────────
@@ -1225,20 +1232,34 @@ namespace MyPuckMod.UI
             if (_customFieldsSectionVE == null) return;
             _customFieldsSectionVE.Clear();
 
-            // Banner explaining the current state (helps the user
-            // understand why rows are or aren't editable).
-            var banner = new UITK.Label(_presetUI == ConfigPreset.Custom
-                ? "EDITING CUSTOM PRESET — changes save and push to server live."
-                : "DISPLAYING " + _presetUI.ToString().ToUpperInvariant() + " — switch to CUSTOM to edit.");
+            // Per-field rows are heavy (dozens of stepper rows) and were
+            // visual noise on non-Custom presets where they were read-only
+            // anyway.  Now they're only built when the active preset is
+            // Custom; non-Custom presets just show a small hint banner.
+            // Rebuilds on every preset change via the dropdown setter, so
+            // selecting Custom from the dropdown reveals the rows.
+            if (_presetUI != ConfigPreset.Custom)
+            {
+                var hint = new UITK.Label("Select CUSTOM above to view & edit per-field values.");
+                hint.style.fontSize = 11;
+                hint.style.color = TextDim;
+                hint.style.unityFontStyleAndWeight = FontStyle.Bold;
+                hint.style.letterSpacing = 1;
+                hint.style.marginTop = 4; hint.style.marginBottom = 8;
+                ForceUIFont(hint);
+                _customFieldsSectionVE.Add(hint);
+                return;
+            }
+
+            var banner = new UITK.Label("EDITING CUSTOM PRESET — changes save and push to server live.");
             banner.style.fontSize = 11;
-            banner.style.color = _presetUI == ConfigPreset.Custom ? Accent : TextDim;
+            banner.style.color = Accent;
             banner.style.unityFontStyleAndWeight = FontStyle.Bold;
             banner.style.letterSpacing = 1;
             banner.style.marginTop = 4; banner.style.marginBottom = 8;
             ForceUIFont(banner);
             _customFieldsSectionVE.Add(banner);
 
-            bool editable = (_presetUI == ConfigPreset.Custom);
             string currentCategory = null;
             foreach (var def in _customFields)
             {
@@ -1247,7 +1268,7 @@ namespace MyPuckMod.UI
                     currentCategory = def.Category;
                     _customFieldsSectionVE.Add(MakeSectionHeader(currentCategory.ToUpperInvariant()));
                 }
-                _customFieldsSectionVE.Add(BuildCustomFieldRow(def, editable));
+                _customFieldsSectionVE.Add(BuildCustomFieldRow(def, editable: true));
             }
         }
 
@@ -1739,7 +1760,7 @@ namespace MyPuckMod.UI
         private void LoadRowsFromConfig()
         {
             _cmdRows.Clear();
-            _commandsScroll?.Clear();
+            _bindsScroll?.Clear();
 
             OWPKeybindManager.LoadConfig();
 
@@ -1759,15 +1780,11 @@ namespace MyPuckMod.UI
                 list.Add(chord);
             }
 
-            // One fixed row per known command, in the order ALL_COMMAND_LABELS declares.
-            // Admin-only rows are hidden from non-admin clients (they wouldn't
-            // be able to execute the underlying server command anyway).  The
-            // host always sees everything (ModPresence.Activate force-sets the
-            // local admin flag for IsServer).
-            bool admin = Net.OpenWorldNetworkSync.IsLocalAdmin;
-            foreach (var label in ALL_COMMAND_LABELS)
+            // Per-player puck/skating binds only — admin and "activity start"
+            // commands moved to the Activities tab (buttons) so the Binds
+            // list stays focused on hotkey-worthy actions.
+            foreach (var label in BIND_LABELS)
             {
-                if (!admin && ADMIN_ONLY_LABELS.Contains(label)) continue;
                 if (!LABEL_TO_COMMAND.TryGetValue(label, out var cmd)) continue;
                 existing.TryGetValue(cmd, out var chords);
                 AddCommandRow(cmd, label, chords ?? new List<string>());
@@ -1834,7 +1851,7 @@ namespace MyPuckMod.UI
 
             model.Row = row;
             _cmdRows.Add(model);
-            _commandsScroll.Add(row);
+            _bindsScroll.Add(row);
 
             RefreshChips(model);
         }
@@ -1897,107 +1914,120 @@ namespace MyPuckMod.UI
             return chip;
         }
 
-        // ── HELP tab ───────────────────────────────────────────────────
-        private void BuildHelpSection() => BuildHelpSection(Net.OpenWorldNetworkSync.IsLocalAdmin);
+        // ── ACTIVITIES tab ─────────────────────────────────────────────
+        // Click-to-start drill buttons.  Public buttons (target variants)
+        // are visible to everyone; admin-only buttons (props / scene
+        // swaps) are hidden from non-admins because the server-side
+        // dispatcher rejects them anyway.  Every click dispatches via
+        // SendCommandToServer (CMM-routed in ChatBypassPatch) and hides
+        // the UI so the player can immediately practice.
+        private void BuildActivitiesSection() => BuildActivitiesSection(Net.OpenWorldNetworkSync.IsLocalAdmin);
 
-        private void BuildHelpSection(bool admin)
+        private void BuildActivitiesSection(bool admin)
         {
-            _helpSectionVE.Clear();
-            _helpSectionVE.Add(MakeSectionHeader("CHAT COMMANDS",
-                "Type these directly in chat, or bind them on the Commands tab."));
+            _activitiesSectionVE.Clear();
+            _activitiesSectionVE.Add(MakeSectionHeader("ACTIVITIES",
+                "Click to start.  The menu will close so you can practice."));
 
-            // Group commands so the help reads as a logical reference.
-            AddHelpGroup("PUCK CONTROLS");
-            AddHelpRow("/owp_spawn",     "Spawn a puck in front of you.");
-            AddHelpRow("/owp_fpfwd",     "Ground pass — forward.");
-            AddHelpRow("/owp_fpback",    "Ground pass — backward.");
-            AddHelpRow("/owp_apfwd",     "High pass — forward.");
-            AddHelpRow("/owp_apback",    "High pass — backward.");
-            AddHelpRow("/owp_lift",      "Lift the puck.");
-            AddHelpRow("/owp_rhit",      "Random hit.");
-
-            AddHelpGroup("MOVEMENT");
-            AddHelpRow("/owp_setspawn",  "Save current spot as your spawn point.");
-            AddHelpRow("/owp_tpspawn",   "Teleport back to your saved spawn point.");
-            AddHelpRow("/spawnpoint",    "Teleport back to original spawn (keeps sun + lights).");
-            if (admin)
+            bool drewAdminHeader = false;
+            for (int i = 0; i < ACTIVITY_BUTTONS.Length; i++)
             {
-                AddHelpRow("/rinkreturn",    "Admin/host: return to rink, tear down open-world visuals.");
-                AddHelpRow("/worldreturn",   "Admin/host: re-apply open-world visuals after /rinkreturn.");
-            }
+                var entry = ACTIVITY_BUTTONS[i];
+                if (entry.AdminOnly && !admin) continue;
 
-            // PRACTICE PROPS — every entry in this group is admin-gated by
-            // IsHostOrAdmin server-side, so hide the whole group from
-            // non-admin clients to avoid listing commands they can't run.
-            if (admin)
-            {
-                AddHelpGroup("PRACTICE PROPS");
-                AddHelpRow("/p1",            "Spawn obstacle course preset.");
-                AddHelpRow("/gr",            "Spawn grid reference.");
-                AddHelpRow("/spawnzigzag /szz", "Spawn zigzag drill (warmup only).");
-                AddHelpRow("/target /targeteasy /targethard", "Spawn shooting targets.");
-                AddHelpRow("/randomgates /rg", "Spawn 100 random gates.");
-                AddHelpRow("/clearobjects /co", "Clear spawned practice props.");
-            }
+                // Insert a divider header before the first admin entry so
+                // host/admin players can see the dividing line between
+                // public drills and scene-management actions.
+                if (entry.AdminOnly && !drewAdminHeader)
+                {
+                    var divider = new UITK.Label("ADMIN / HOST");
+                    divider.style.fontSize = 11;
+                    divider.style.color = TextDim;
+                    divider.style.unityFontStyleAndWeight = FontStyle.Bold;
+                    divider.style.letterSpacing = 3;
+                    divider.style.marginTop = 14;
+                    divider.style.marginBottom = 6;
+                    ForceUIFont(divider);
+                    _activitiesSectionVE.Add(divider);
+                    drewAdminHeader = true;
+                }
 
-            AddHelpGroup("MISC");
-            AddHelpRow("/modhelp",       "Print this help text into chat.");
+                _activitiesSectionVE.Add(BuildActivityButtonRow(entry.Label, entry.Description, entry.Command));
+            }
         }
 
-        private void AddHelpGroup(string title)
+        private UITK.VisualElement BuildActivityButtonRow(string label, string description, string command)
         {
-            var lbl = new UITK.Label(title);
-            lbl.style.fontSize = 11;
-            lbl.style.color = Accent;
-            lbl.style.unityFontStyleAndWeight = FontStyle.Bold;
-            lbl.style.letterSpacing = 3;
-            lbl.style.marginTop = 14;
-            lbl.style.marginBottom = 6;
-            ForceUIFont(lbl);
-            _helpSectionVE.Add(lbl);
-        }
-
-        private void AddHelpRow(string command, string description)
-        {
-            // Outer row: row-direction so the accent left-bar sits flush
-            // with the content card on the right.
+            // Mirrors BuildToggleRow's visual language so the Activities tab
+            // looks like Settings: RowBg card with title + description on the
+            // left, and a right-aligned "START" pill button on the right.
             var row = new UITK.VisualElement();
             row.style.flexDirection = UITK.FlexDirection.Row;
-            row.style.alignItems = UITK.Align.Stretch;
-            row.style.marginBottom = 6;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 8;
             row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 14; row.style.paddingRight = 10;
+            row.style.paddingTop  = 10; row.style.paddingBottom = 10;
             row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
             row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
-            row.style.overflow = UITK.Overflow.Hidden;
 
-            var bar = new UITK.VisualElement();
-            bar.style.width = 3;
-            bar.style.backgroundColor = new UITK.StyleColor(AccentDim);
-            row.Add(bar);
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 12;
 
-            var content = new UITK.VisualElement();
-            content.style.flexDirection = UITK.FlexDirection.Column;
-            content.style.flexGrow = 1;
-            content.style.paddingLeft = 12; content.style.paddingRight = 12;
-            content.style.paddingTop  = 8;  content.style.paddingBottom = 8;
-
-            var cmd = new UITK.Label(command);
-            cmd.style.fontSize = 14;
-            cmd.style.color = Accent;
-            cmd.style.unityFontStyleAndWeight = FontStyle.Bold;
-            cmd.style.letterSpacing = 1;
-            ForceUIFont(cmd);
-            content.Add(cmd);
+            var title = new UITK.Label(label);
+            title.style.fontSize = 14;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            ForceUIFont(title);
+            textCol.Add(title);
 
             var desc = new UITK.Label(description);
-            desc.style.fontSize = 12;
+            desc.style.fontSize = 11;
             desc.style.color = TextMuted;
             desc.style.marginTop = 2;
+            desc.style.whiteSpace = UITK.WhiteSpace.Normal;
             ForceUIFont(desc);
-            content.Add(desc);
+            textCol.Add(desc);
 
-            row.Add(content);
-            _helpSectionVE.Add(row);
+            row.Add(textCol);
+
+            // START pill — same dimensions / colour treatment as the
+            // ON toggle pill in BuildToggleRow so the two tabs feel like
+            // one design system.
+            var pill = new UITK.Button();
+            pill.text = "START";
+            pill.style.height = 32; pill.style.minWidth = 80; pill.style.maxWidth = 80;
+            pill.style.paddingLeft = 0; pill.style.paddingRight = 0;
+            pill.style.paddingTop = 0; pill.style.paddingBottom = 0;
+            pill.style.marginLeft = 8;
+            pill.style.borderTopLeftRadius = 16; pill.style.borderTopRightRadius = 16;
+            pill.style.borderBottomLeftRadius = 16; pill.style.borderBottomRightRadius = 16;
+            SetBorderWidth(pill, 1f);
+            pill.style.unityFontStyleAndWeight = FontStyle.Bold;
+            pill.style.fontSize = 12;
+            pill.style.letterSpacing = 2;
+            pill.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            pill.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+            pill.style.backgroundColor = new UITK.StyleColor(AccentDim);
+            pill.style.color = TextPrimary;
+            SetBorderColor(pill, Accent);
+            ForceUIFont(pill);
+            AddButtonFlash(pill);
+            row.Add(pill);
+
+            pill.clicked += () =>
+            {
+                try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Activity send failed: " + ex.Message); }
+                // Close the panel so the activity countdown / spawn is
+                // visible on the now-uncovered HUD.
+                HideUI();
+            };
+
+            return row;
         }
 
         // ── Apply / reset ──────────────────────────────────────────────
@@ -2286,14 +2316,14 @@ namespace MyPuckMod.UI
         private void ShowTab(UiTab t)
         {
             _activeTab = t;
-            _welcomeSectionVE.style.display  = (t == UiTab.Welcome)  ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
-            _commandsSectionVE.style.display = (t == UiTab.Commands) ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
-            _settingsSectionVE.style.display = (t == UiTab.Settings) ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
-            _helpSectionVE.style.display     = (t == UiTab.Help)     ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
-            SetTabVisual(_tabWelcome,  _activeTab == UiTab.Welcome);
-            SetTabVisual(_tabCommands, _activeTab == UiTab.Commands);
-            SetTabVisual(_tabSettings, _activeTab == UiTab.Settings);
-            SetTabVisual(_tabHelp,     _activeTab == UiTab.Help);
+            _welcomeSectionVE.style.display    = (t == UiTab.Welcome)    ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            _activitiesSectionVE.style.display = (t == UiTab.Activities) ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            _bindsSectionVE.style.display      = (t == UiTab.Binds)      ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            _settingsSectionVE.style.display   = (t == UiTab.Settings)   ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            SetTabVisual(_tabWelcome,    _activeTab == UiTab.Welcome);
+            SetTabVisual(_tabActivities, _activeTab == UiTab.Activities);
+            SetTabVisual(_tabBinds,      _activeTab == UiTab.Binds);
+            SetTabVisual(_tabSettings,   _activeTab == UiTab.Settings);
         }
 
         private static void SetTabVisual(UITK.Button b, bool active)

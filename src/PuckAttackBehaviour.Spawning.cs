@@ -446,28 +446,44 @@ namespace MyPuckMod
                 col.enabled = true;
         }
 
-        void SpawnTarget(Player caller, float scale)
+        /// <summary>
+        /// Per-player target spawn.  Replaces the old global SpawnTarget —
+        /// each player owns exactly one live target at a time; spawning a
+        /// new one despawns the previous (chats a perf report on the
+        /// replacement, same as auto-expiry would).  Colliders are
+        /// converted to triggers so other players can pass through.
+        /// </summary>
+        internal void SpawnTargetForPlayer(Player caller, float scale, string variantLabel)
         {
             if (targetPrefab == null) return;
+            if (caller == null || caller.PlayerBody == null) return;
+
+            // Despawn previous target for this owner (if any).  Send the
+            // report so the player sees their stats for the session they
+            // just abandoned by re-spawning.
+            if (_targetsByPlayer.TryGetValue(caller.OwnerClientId, out var prev) && prev != null)
+            {
+                prev.Despawn(reportToOwner: true);
+            }
+            _targetsByPlayer.Remove(caller.OwnerClientId);
 
             var pb = GetCallerTransform(caller);
             if (pb == null) return;
             Rigidbody callerRb = caller.PlayerBody.GetComponent<Rigidbody>();
 
-            Vector3 forward = pb.forward; forward.y = 0f; forward.Normalize();
-
-            float randomAngle = Random.Range(-60f, 60f);
-            float baseDistance = Random.Range(10f, 25f);
-            float speedFactor = callerRb != null ? callerRb.linearVelocity.magnitude : 0f;
-            float randomDistance = baseDistance + speedFactor * 0.5f;
-
-            Vector3 direction = Quaternion.Euler(0f, randomAngle, 0f) * forward;
-            Vector3 spawnPos = pb.position + direction * randomDistance;
-
-            if (Physics.Raycast(spawnPos + Vector3.up * 5f, Vector3.down, out RaycastHit hit, 20f))
-                spawnPos.y = hit.point.y + 0.05f;
-            else
-                spawnPos.y = 0.05f;
+            // Pick an on-ground spawn position (Ice-layer filtered, retried
+            // across multiple random angles).  Falls back to "5 m in front
+            // at player Y" if all retries miss — keeps the target visible
+            // even when the player is on a tiny ledge with no good ground
+            // anywhere within arm's reach.  Centralised in MovingTarget
+            // so the initial spawn and Respawn pick the same way.
+            Vector3 spawnPos;
+            if (!MovingTarget.PickGroundedSpawnPos(pb.position, pb.forward, out spawnPos))
+            {
+                Vector3 fwd = pb.forward; fwd.y = 0f; fwd.Normalize();
+                spawnPos = pb.position + fwd * 5f;
+                spawnPos.y = pb.position.y + 0.05f;
+            }
             spawnPos = ClampToRink(spawnPos);
 
             GameObject obj = Instantiate(targetPrefab, spawnPos, Quaternion.identity);
@@ -475,6 +491,19 @@ namespace MyPuckMod
             spawnedObjects.Add(obj);
 
             AddMeshCollidersIfMissing(obj);
+
+            // Keep colliders physical — pucks bounce naturally off the
+            // target (and OnCollisionEnter on MovingTarget fires for the
+            // hit-detect / pass-back behaviour).  Triggers were attempted
+            // first but Unity silently refused isTrigger on the prefab's
+            // concave MeshColliders (mesh wasn't suitable for runtime
+            // convex hull generation), so OnTriggerEnter never fired.
+            //
+            // To stop players from colliding with the target physically
+            // (user requested), we ignore each player body's colliders
+            // against the target's colliders via Physics.IgnoreCollision.
+            // MovingTarget hooks Event_Everyone_OnPlayerBodySpawned and
+            // re-applies the ignore for players who join AFTER spawn.
 
             Rigidbody rb = obj.GetComponent<Rigidbody>();
             if (rb == null)
@@ -485,15 +514,54 @@ namespace MyPuckMod
             }
 
             MovingTarget target = obj.AddComponent<MovingTarget>();
-            target.playerBody = callerRb;
-            target.mod = this;
+            target.playerBody     = callerRb;
+            target.mod            = this;
+            target.ownerClientId  = caller.OwnerClientId;
+            target.ownerUsername  = caller.Username != null ? caller.Username.Value.ToString() : "?";
+            target.variantLabel   = variantLabel;
+            target.durationSeconds = 300f;  // 5 minutes
             ushort targetId = AllocPropId();
             target.propId = targetId;
 
-            currentTarget = obj;
+            _targetsByPlayer[caller.OwnerClientId] = target;
 
-            OpenWorldNetworkSync.BroadcastPropSpawn(targetId, PropType.Target, spawnPos, Quaternion.identity, scale);
-            Debug.Log("Target spawned + broadcast (scale=" + scale + ", id=" + targetId + ").");
+            // Tint the server-side instance for the host's own view (host's
+            // GameObject IS the visible one — pure clients get a separate
+            // visual via ApplyPropSpawnClientSide which tints there too).
+            // Dedicated server skips this branch since there's no UI.
+            TintTargetForLocalViewer(obj, caller.OwnerClientId);
+
+            // Owner flows in the wire payload so each remote client can
+            // colour the target based on whether they own it.
+            OpenWorldNetworkSync.BroadcastPropSpawn(
+                targetId, PropType.Target, spawnPos, Quaternion.identity, scale,
+                caller.OwnerClientId);
+            Debug.Log("[OWP] " + variantLabel + " spawned for client " + caller.OwnerClientId
+                      + " (scale=" + scale + ", id=" + targetId + ").");
+
+            // Drive the owner's HUD overlay: phase = variant label, time =
+            // 5-min countdown.  Host gets a direct local call; remote
+            // clients receive a CMM message handled by ActivityHud on
+            // their side.  Sent AFTER the prop broadcast so the visual
+            // and the activity appear together.
+            OpenWorldNetworkSync.SendActivityToClient(
+                caller.OwnerClientId, begin: true, variantLabel, target.durationSeconds);
+        }
+
+        /// <summary>
+        /// Called from MovingTarget.Despawn before it self-destructs so
+        /// the per-player dict doesn't end up holding a dead reference.
+        /// Match-by-reference: a stale entry for an old target should NOT
+        /// kick out the player's new one if they re-spawned in the same
+        /// frame the old one expired.
+        /// </summary>
+        internal void NotifyTargetExpired(ulong clientId, MovingTarget which)
+        {
+            if (_targetsByPlayer.TryGetValue(clientId, out var current)
+                && current == which)
+            {
+                _targetsByPlayer.Remove(clientId);
+            }
         }
 
         void SpawnRandomGates(Player caller)
@@ -575,7 +643,8 @@ namespace MyPuckMod
         // colliders + rigidbodies are stripped so the server's physics copy
         // stays authoritative (no client-side ghost collisions).
 
-        internal void ApplyPropSpawnClientSide(ushort id, Net.PropType type, Vector3 pos, Quaternion rot, float scale)
+        internal void ApplyPropSpawnClientSide(ushort id, Net.PropType type, Vector3 pos, Quaternion rot, float scale,
+                                                 ulong ownerClientId)
         {
             GameObject prefab = ResolvePropPrefab(type);
             if (prefab == null)
@@ -593,8 +662,62 @@ namespace MyPuckMod
             foreach (var rb in obj.GetComponentsInChildren<Rigidbody>(true))
                 if (rb != null) Destroy(rb);
 
+            // Per-player target colouring: own target stays green; other
+            // players' targets render red so there's no confusion about
+            // which target reacts to YOUR puck.
+            if (type == Net.PropType.Target)
+            {
+                TintTargetForLocalViewer(obj, ownerClientId);
+                // Hide renderers for the 3-2-1-GO countdown to match the
+                // server-side MovingTarget.Start renderer-disable.  Coroutine
+                // re-enables them after the countdown duration so client
+                // visual + server state stay in lock-step at "GO!".
+                SetRenderersEnabled(obj, false);
+                StartCoroutine(RevealTargetAfter(obj, MovingTarget.CountdownSeconds));
+            }
+
             clientPropObjects.Add(obj);
             if (id != 0) clientPropById[id] = obj;
+        }
+
+        // Disable / enable every renderer in the target's subtree.  Used
+        // to hide the visual during the 3-2-1-GO countdown.  Walks
+        // children so multi-mesh prefabs (the actual target prop has
+        // several meshes) are fully hidden.
+        private static void SetRenderersEnabled(GameObject targetObj, bool enabled)
+        {
+            if (targetObj == null) return;
+            foreach (var r in targetObj.GetComponentsInChildren<Renderer>(true))
+                if (r != null) r.enabled = enabled;
+        }
+
+        private System.Collections.IEnumerator RevealTargetAfter(GameObject targetObj, float delaySeconds)
+        {
+            yield return new WaitForSeconds(delaySeconds);
+            SetRenderersEnabled(targetObj, true);
+        }
+
+        /// <summary>
+        /// Sets every renderer's material colour on <paramref name="targetObj"/>
+        /// based on whether the local client owns it.  Owner sees green
+        /// (matches the prefab's default), other viewers see red.  Uses
+        /// `material` (per-renderer instance), NOT `sharedMaterial`, so
+        /// other GameObjects using the same source material aren't tinted.
+        /// </summary>
+        internal static void TintTargetForLocalViewer(GameObject targetObj, ulong ownerClientId)
+        {
+            if (targetObj == null) return;
+            var nm = Unity.Netcode.NetworkManager.Singleton;
+            ulong localId = nm != null ? nm.LocalClientId : ulong.MaxValue;
+            bool isOwner = ownerClientId == localId;
+            Color tint = isOwner ? Color.green : Color.red;
+
+            foreach (var r in targetObj.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                var mat = r.material;
+                if (mat != null) mat.color = tint;
+            }
         }
 
         internal void ApplyPropMoveClientSide(ushort id, Vector3 pos, Quaternion rot)
@@ -612,6 +735,24 @@ namespace MyPuckMod
             clientPropObjects.Clear();
             clientPropById.Clear();
             Debug.Log("[OWP] Visual props cleared (client side).");
+        }
+
+        /// <summary>
+        /// Client-side: destroy the single prop with id <paramref name="id"/>
+        /// and drop it from the tracking dict.  Counterpart to the server's
+        /// BroadcastPropDespawn — fired when a per-player target is expired
+        /// or replaced.  Idempotent (no-op if the id isn't tracked).
+        /// </summary>
+        internal void ApplyPropDespawnClientSide(ushort id)
+        {
+            if (id == 0) return;
+            if (!clientPropById.TryGetValue(id, out var obj)) return;
+            if (obj != null)
+            {
+                clientPropObjects.Remove(obj);
+                Destroy(obj);
+            }
+            clientPropById.Remove(id);
         }
 
         private GameObject ResolvePropPrefab(Net.PropType type)
