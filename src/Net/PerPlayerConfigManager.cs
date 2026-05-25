@@ -314,6 +314,39 @@ namespace MyPuckMod
         // ── Puck accessors ─────────────────────────────────────────────
 
         /// <summary>
+        /// Non-spawning lookup of the puck currently owned by this
+        /// player.  Returns null if no puck has been spawned yet OR
+        /// the previously-spawned puck has been destroyed (Unity-null).
+        /// Server-only.  Used by DartsDuel.SwitchTurn to release any
+        /// puck currently stuck to the dartboard without triggering a
+        /// fresh spawn from <see cref="EnsurePuckFor"/>.
+        /// </summary>
+        public static Puck TryGetPuck(Player player)
+        {
+            if (!NetworkRoles.IsServer || player == null) return null;
+            if (_pucks.TryGetValue(player.OwnerClientId, out var puck) && puck != null)
+                return puck;
+            return null;
+        }
+
+        /// <summary>
+        /// Reverse lookup: given a puck (e.g. the one that just fired
+        /// a trigger), find which player owns it.  Server-only.
+        /// Returns false if the puck isn't in the per-player registry
+        /// — common case for face-off / vanilla pucks.
+        /// </summary>
+        public static bool TryGetPuckOwner(Puck puck, out ulong clientId)
+        {
+            clientId = 0;
+            if (!NetworkRoles.IsServer || puck == null) return false;
+            foreach (var kv in _pucks)
+            {
+                if (kv.Value == puck) { clientId = kv.Key; return true; }
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Returns (and lazily spawns) the puck owned by this player on the
         /// server.  Returns null on clients or if spawning failed.
         /// </summary>
@@ -584,6 +617,30 @@ namespace MyPuckMod
             catch { }
         }
 
+        // ── Puck-spawn gate ─────────────────────────────────────────────
+        //
+        // When true, every player-facing puck-spawn/teleport entry
+        // point (SpawnInFront / TeleportPuck / GroundPass / AirPass /
+        // LiftPuck / RandomHitPuck) becomes a no-op for everyone.
+        // Used by TimeTrial to enforce "you can't spawn a new puck
+        // mid-trial — if you lose yours, that's a DNF".  Cleared when
+        // the trial ends.
+        public static bool SpawnBlocked;
+
+        private static bool BlockedFeedback(Player player, string verb)
+        {
+            if (!SpawnBlocked) return false;
+            if (player == null) return true;
+            try
+            {
+                var inst = PuckAttackBehaviour.Instance;
+                if (inst != null)
+                    inst.SendOwpFeedbackPublic("Can't " + verb + " — time trial in progress.", player.OwnerClientId);
+            }
+            catch { }
+            return true;
+        }
+
         // ── Action helpers (server-side; writes replicate via Rigidbody sync) ──
 
         /// <summary>
@@ -596,6 +653,12 @@ namespace MyPuckMod
             Puck puck = EnsurePuckFor(player);
             if (puck == null || puck.Rigidbody == null) return;
 
+            // Release a dartboard-stuck puck before writing the new pose.
+            // Without this, the puck stays kinematic + parented under the
+            // dartboard collider, AddForce/linearVelocity become no-ops,
+            // and the player's /owp_spawn appears to do nothing.
+            UnstickIfStuck(puck);
+
             puck.Rigidbody.position = pos;
             puck.Rigidbody.linearVelocity = linearVel;
             puck.Rigidbody.angularVelocity = angVel;
@@ -606,7 +669,18 @@ namespace MyPuckMod
             if (!NetworkRoles.IsServer || player == null) return;
             Puck puck = EnsurePuckFor(player);
             if (puck == null || puck.Rigidbody == null) return;
+            UnstickIfStuck(puck);
             puck.Rigidbody.AddForce(impulse, ForceMode.Impulse);
+        }
+
+        // Common release helper.  Looks up the StuckPuckMarker added by
+        // DartBoardSticker on contact and asks it to undo the freeze.
+        // Marker self-destroys; no-op if the puck wasn't stuck.
+        private static void UnstickIfStuck(Puck puck)
+        {
+            if (puck == null) return;
+            var marker = puck.GetComponent<StuckPuckMarker>();
+            if (marker != null) marker.Release();
         }
 
         // ── High-level actions (equivalents of the old local binds) ────
@@ -614,6 +688,7 @@ namespace MyPuckMod
         public static void SpawnInFront(Player player, bool overStick = false)
         {
             if (!NetworkRoles.IsServer || player == null || player.PlayerBody == null) return;
+            if (BlockedFeedback(player, "spawn a puck")) return;
 
             // MaxPractice-style: drop 0.5 m directly over the stick blade,
             // inheriting the player's velocity exactly.  No raycast, no

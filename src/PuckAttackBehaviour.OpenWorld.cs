@@ -125,6 +125,38 @@ namespace MyPuckMod
             // The client still spawns it for visuals.
             GameObject platformsObj  = SpawnServerSideObject(platformsPrefab,  spawnPos, spawnRot);
             GameObject platformTObj  = SpawnServerSideObject(platformTPrefab,  spawnPos, spawnRot);
+            // Dartboard minigame — used to live inside the platform prefab so
+            // it rode along automatically; now an independent prefab with the
+            // artist's authored transform.  Preserve that transform on
+            // spawn (don't pass spawnPos/spawnRot — those would land it flat
+            // at world origin).  Skip the blanket Ice-layer rewrite so
+            // collisions stay on whatever layers the prefab authors set
+            // (the sticker wants OnCollisionEnter to fire normally with
+            // the puck's default layer matrix, not from an Ice-vs-puck
+            // collision that produces a stick-tap sound but no contact).
+            GameObject dartBoardObj  = SpawnServerSideObjectPreserveTransform(dartBoardPrefab);
+            AttachDartBoardSticker(dartBoardObj);
+            // Publish for DartsDuel's accept-teleport target.  Cleared
+            // by TeardownOpenWorldInstance when openWorldServerObjects
+            // gets swept.
+            DartBoardServerObj = dartBoardObj;
+
+            // Time-trial gates — three trigger zones authored in the
+            // asset bundle.  Always present once the open world is up;
+            // OnTriggerEnter only mutates state while TimeTrial.IsActive.
+            // SpawnTimeTrialGate ensures every collider in the prefab
+            // hierarchy is isTrigger=true (the artist may have authored
+            // them as solid colliders by accident) so OnTriggerEnter
+            // fires reliably.
+            QueueAreaServerObj  = SpawnTimeTrialGate(queueAreaPrefab,  TimeTrialTrigger.GateType.QueueArea);
+            CheckPointServerObj = SpawnTimeTrialGate(checkPointPrefab, TimeTrialTrigger.GateType.CheckPoint);
+            FinishLineServerObj = SpawnTimeTrialGate(finishLinePrefab, TimeTrialTrigger.GateType.FinishLine);
+
+            // Diagnostic: server-side anchors vs. player teleport targets.
+            // If the prefab transforms don't land near TimeTrialsA/B_Body,
+            // players will teleport into empty world and the gates won't be
+            // crossable — quick sanity check on each open-world spawn.
+            LogTimeTrialAnchorDiag();
 
             // Fallback: if the "platforms" prefab somehow has no collider in its
             // hierarchy, drop a coarse box so the player can stand on it.
@@ -154,6 +186,298 @@ namespace MyPuckMod
 
             OpenWorldNetworkSync.BroadcastEnter();
             Debug.Log("[OWP] Open world colliders spawned + Enter broadcast (server side).");
+        }
+
+        /// <summary>
+        /// Server helper: instantiate a prefab at the prefab's authored
+        /// transform (no pos/rot override), strip renderers, and keep its
+        /// authored colliders + layers intact.  Used for the dartboard
+        /// minigame whose collision-layer setup is hand-tuned by the
+        /// artist and would be broken by ForceIceLayerOnEverything.
+        /// </summary>
+        private GameObject SpawnServerSideObjectPreserveTransform(GameObject prefab)
+        {
+            if (prefab == null) return null;
+            GameObject obj = Instantiate(prefab);
+            openWorldServerObjects.Add(obj);
+
+            Renderer[] renderers = obj.GetComponentsInChildren<Renderer>(true);
+            foreach (Renderer r in renderers)
+                if (r != null) r.enabled = false;
+
+            AddMeshCollidersIfMissing(obj);
+            return obj;
+        }
+
+        /// <summary>
+        /// Spawn a time-trial gate prefab (QueueArea / CheckPoint /
+        /// FinishLine) server-side: preserve the authored transform,
+        /// strip renderers, ensure every collider is isTrigger=true so
+        /// OnTriggerEnter fires (the artist may have authored them as
+        /// solid colliders), and attach <see cref="TimeTrialTrigger"/>
+        /// components routing events to the right state-machine hook.
+        /// Returns null if the prefab is null.
+        /// </summary>
+        private GameObject SpawnTimeTrialGate(GameObject prefab, TimeTrialTrigger.GateType gateType)
+        {
+            if (prefab == null)
+            {
+                Debug.LogWarning("[OWP] Time-trial gate '" + gateType + "' has no prefab — skipped.");
+                return null;
+            }
+
+            // CRITICAL: gates use a dedicated spawn path that does NOT call
+            // AddMeshCollidersIfMissing.  That helper wraps every MeshFilter
+            // in a new solid MeshCollider and then sets isTrigger=false on
+            // every collider in the hierarchy — fine for collidable props
+            // (rocks, ramps, targets) but catastrophic for a gate, where we
+            // want ONLY the artist's authored trigger volumes and nothing
+            // else.  Going through SpawnServerSideObjectPreserveTransform
+            // (which calls that helper) is what made the gate block the
+            // player even after our trigger flip — the new auto-MeshColliders
+            // shipped with isTrigger=false on whatever mesh the gate's
+            // visible geometry attached to.
+            GameObject obj = Instantiate(prefab);
+            openWorldServerObjects.Add(obj);
+
+            // Strip renderers — server doesn't draw.  Visual half is
+            // spawned client-side in ApplyOpenWorldClientSide.
+            foreach (var r in obj.GetComponentsInChildren<Renderer>(true))
+                if (r != null) r.enabled = false;
+
+            // Strip every Rigidbody — physics is purely the player rolling
+            // through the trigger volume; a kinematic gate rigidbody has
+            // no purpose and can interfere with trigger events.
+            foreach (var rb in obj.GetComponentsInChildren<Rigidbody>(true))
+                if (rb != null) Destroy(rb);
+
+            int convertedToTrigger = 0;
+            int triggersAttached   = 0;
+            int colliderCount      = 0;
+            Bounds? combined = null;
+            foreach (var col in obj.GetComponentsInChildren<Collider>(true))
+            {
+                if (col == null) continue;
+                colliderCount++;
+                if (!col.isTrigger) { col.isTrigger = true; convertedToTrigger++; }
+                col.enabled = true;
+                if (col.gameObject.GetComponent<TimeTrialTrigger>() == null)
+                {
+                    var trig = col.gameObject.AddComponent<TimeTrialTrigger>();
+                    trig.gate = gateType;
+                    triggersAttached++;
+                }
+                if (combined == null) combined = col.bounds;
+                else { var b = combined.Value; b.Encapsulate(col.bounds); combined = b; }
+            }
+
+            // FALLBACK: gate prefab ships without any collider (the artist
+            // may have authored only visual meshes).  Compute the AABB from
+            // every Renderer / MeshFilter and drop a single BoxCollider
+            // trigger covering it.  Without this, OnTriggerEnter never
+            // fires and the trial never advances.
+            if (colliderCount == 0)
+            {
+                Bounds? geomBounds = ComputeGeometryBounds(obj);
+                if (geomBounds != null)
+                {
+                    var b = geomBounds.Value;
+                    // Slight Y inflation so a skating player whose body
+                    // pivot is at ground level still crosses the volume.
+                    // The author may have made the gate a flat plane.
+                    if (b.size.y < 2f)
+                    {
+                        b.Expand(new Vector3(0f, 2f, 0f));
+                    }
+
+                    // Anchor the box on a fresh child GO so the local
+                    // size matches world size (parent transform may have
+                    // non-unit scale — applying world size to a scaled
+                    // child would over-shrink the trigger).
+                    var boxGo = new GameObject("AutoTriggerVolume");
+                    // Layer matters for OnTrigger events — Unity's
+                    // collision matrix decides whether two colliders
+                    // even fire trigger callbacks based on their
+                    // layers.  A fresh GameObject defaults to layer 0
+                    // (Default), which Puck's matrix might exclude
+                    // from the player's layer.  "Ice" is known to
+                    // interact with the player (they skate on it), so
+                    // putting the trigger there guarantees
+                    // OnTriggerEnter/Exit fire.
+                    int iceLayer = LayerMask.NameToLayer("Ice");
+                    if (iceLayer >= 0) boxGo.layer = iceLayer;
+                    boxGo.transform.SetParent(obj.transform, worldPositionStays: true);
+                    boxGo.transform.position   = b.center;
+                    boxGo.transform.rotation   = Quaternion.identity;
+                    boxGo.transform.localScale = Vector3.one;
+                    var box = boxGo.AddComponent<BoxCollider>();
+                    box.size      = b.size;
+                    box.isTrigger = true;
+                    box.enabled   = true;
+
+                    var trig = boxGo.AddComponent<TimeTrialTrigger>();
+                    trig.gate = gateType;
+
+                    colliderCount      = 1;
+                    triggersAttached   = 1;
+                    convertedToTrigger = 0;
+                    combined = new Bounds(b.center, b.size);
+
+                    Debug.LogWarning("[OWP] Time-trial gate '" + gateType
+                                     + "' had no colliders — auto-built BoxCollider trigger "
+                                     + "center=" + b.center + " size=" + b.size + ".");
+                }
+                else
+                {
+                    Debug.LogError("[OWP] Time-trial gate '" + gateType
+                                   + "' has no colliders AND no renderers/meshes — cannot build trigger volume!");
+                }
+            }
+
+            string boundsStr = combined != null
+                ? (" world bounds center=" + combined.Value.center + " size=" + combined.Value.size)
+                : " (no colliders in hierarchy — gate cannot fire!)";
+            Debug.Log("[OWP] Time-trial gate '" + gateType + "' SERVER spawn at "
+                      + obj.transform.position + boundsStr
+                      + " — colliders=" + colliderCount
+                      + ", triggers=" + triggersAttached
+                      + ", flipped=" + convertedToTrigger);
+            return obj;
+        }
+
+        /// <summary>
+        /// Compute the world-space AABB of every Renderer and MeshFilter
+        /// under <paramref name="root"/>.  Used by the time-trial gate
+        /// fallback when the prefab carries no collider but does carry
+        /// visual geometry — gives us a sane trigger volume to build.
+        /// Returns null when no geometry exists at all.
+        /// </summary>
+        private static Bounds? ComputeGeometryBounds(GameObject root)
+        {
+            if (root == null) return null;
+            Bounds? acc = null;
+
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                if (acc == null) acc = r.bounds;
+                else { var b = acc.Value; b.Encapsulate(r.bounds); acc = b; }
+            }
+            // Renderers usually carry the bounds we need; fall back to
+            // MeshFilter sharedMesh bounds (world-transformed) only if no
+            // renderers exist.
+            if (acc == null)
+            {
+                foreach (var mf in root.GetComponentsInChildren<MeshFilter>(true))
+                {
+                    if (mf == null || mf.sharedMesh == null) continue;
+                    Bounds local = mf.sharedMesh.bounds;
+                    Vector3 worldCenter = mf.transform.TransformPoint(local.center);
+                    Vector3 worldSize   = Vector3.Scale(local.size, mf.transform.lossyScale);
+                    Bounds w = new Bounds(worldCenter, worldSize);
+                    if (acc == null) acc = w;
+                    else { var b = acc.Value; b.Encapsulate(w); acc = b; }
+                }
+            }
+            return acc;
+        }
+
+        /// <summary>
+        /// Client-side time-trial gate spawn: instantiate with the prefab's
+        /// authored transform (so it lines up with the server's collider
+        /// volumes), strip colliders/rigidbodies (server is authoritative)
+        /// and strip every Renderer — the gates are invisible volumes,
+        /// the player should never see them.
+        /// </summary>
+        private GameObject SpawnTimeTrialGateClient(
+            GameObject prefab,
+            TimeTrialTrigger.GateType gateType)
+        {
+            if (prefab == null)
+            {
+                Debug.LogWarning("[OWP] Time-trial gate '" + gateType + "' has no prefab — client visual skipped.");
+                return null;
+            }
+
+            GameObject obj = Instantiate(prefab);
+            openWorldClientObjects.Add(obj);
+
+            // Strip colliders + rigidbodies — server owns physics.
+            foreach (var col in obj.GetComponentsInChildren<Collider>(true))
+                if (col != null) Destroy(col);
+            foreach (var rb in obj.GetComponentsInChildren<Rigidbody>(true))
+                if (rb != null) Destroy(rb);
+
+            // Strip renderers — gates are invisible volumes, the authored
+            // visual was only kept as a debug aid during course bring-up.
+            foreach (var r in obj.GetComponentsInChildren<Renderer>(true))
+                if (r != null) r.enabled = false;
+
+            Debug.Log("[OWP] Time-trial gate '" + gateType + "' CLIENT volume spawn at "
+                      + obj.transform.position);
+            return obj;
+        }
+
+        /// <summary>
+        /// Server-side diagnostic: walk every loaded time-trial gate and
+        /// compare its world transform / collider bounds against the
+        /// hardcoded TimeTrials A/B body coords players teleport to.  Helps
+        /// spot the "gate authored at origin but player lands 120m away"
+        /// case without needing to hop in-game and walk the layout.
+        /// </summary>
+        public static void LogTimeTrialAnchorDiag()
+        {
+            Vector3 a = ActivityTeleports.TimeTrialsA_Body;
+            Vector3 b = ActivityTeleports.TimeTrialsB_Body;
+            Debug.Log("[OWP] TimeTrial DIAG — teleport targets: A=" + a + ", B=" + b);
+
+            LogGateAnchor("QueueArea",  QueueAreaServerObj,  a, b);
+            LogGateAnchor("CheckPoint", CheckPointServerObj, a, b);
+            LogGateAnchor("FinishLine", FinishLineServerObj, a, b);
+        }
+
+        private static void LogGateAnchor(string label, GameObject obj, Vector3 a, Vector3 b)
+        {
+            if (obj == null)
+            {
+                Debug.LogWarning("[OWP] TimeTrial DIAG — gate '" + label + "' is null (prefab missing or world not spawned).");
+                return;
+            }
+            Bounds? combined = null;
+            foreach (var col in obj.GetComponentsInChildren<Collider>(true))
+            {
+                if (col == null) continue;
+                if (combined == null) combined = col.bounds;
+                else { var bb = combined.Value; bb.Encapsulate(col.bounds); combined = bb; }
+            }
+            string bs = combined != null
+                ? (" bounds center=" + combined.Value.center + " size=" + combined.Value.size)
+                : " (no colliders)";
+            Vector3 c = combined?.center ?? obj.transform.position;
+            float da = Vector3.Distance(c, a);
+            float db = Vector3.Distance(c, b);
+            Debug.Log("[OWP] TimeTrial DIAG — '" + label + "' transform=" + obj.transform.position
+                      + bs + " distTo_A=" + da.ToString("F2") + "m distTo_B=" + db.ToString("F2") + "m");
+        }
+
+        /// <summary>
+        /// Walks the dartboard hierarchy and attaches a <see cref="MyPuckMod.DartBoardSticker"/>
+        /// to every GameObject carrying a Collider, so a puck contacting any
+        /// of the authored sub-meshes (board, frame, segment colliders) gets
+        /// caught.  No-op if <paramref name="dartBoardObj"/> is null.
+        /// </summary>
+        private static void AttachDartBoardSticker(GameObject dartBoardObj)
+        {
+            if (dartBoardObj == null) return;
+            int attached = 0;
+            foreach (var col in dartBoardObj.GetComponentsInChildren<Collider>(true))
+            {
+                if (col == null) continue;
+                if (col.gameObject.GetComponent<DartBoardSticker>() != null) continue;
+                col.gameObject.AddComponent<DartBoardSticker>();
+                attached++;
+            }
+            Debug.Log("[OWP] DartBoardSticker attached to " + attached + " collider(s).");
         }
 
         /// <summary>
@@ -261,6 +585,11 @@ namespace MyPuckMod
                 Destroy(sunLightObject);
                 sunLightObject = null;
             }
+            if (lightsObject != null)
+            {
+                Destroy(lightsObject);
+                lightsObject = null;
+            }
 
             Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
             if (scoreboard != null)
@@ -280,6 +609,16 @@ namespace MyPuckMod
             GameObject platformNCObj = SpawnClientSideObject(platformNCPrefab, spawnPos, spawnRot);
             GameObject platformsObj  = SpawnClientSideObject(platformsPrefab,  spawnPos, spawnRot);
             GameObject platformTObj  = SpawnClientSideObject(platformTPrefab,  spawnPos, spawnRot);
+            // Dartboard visual half — preserve the prefab transform so it
+            // appears where the artist placed it, not at world origin.
+            SpawnClientSideObjectPreserveTransform(dartBoardPrefab);
+
+            // Time-trial gate visuals.  Only the prefab's authored
+            // renderers are spawned client-side — no debug tint box.
+            // Gates with no authored renderer are invisible by design.
+            SpawnTimeTrialGateClient(queueAreaPrefab,  TimeTrialTrigger.GateType.QueueArea);
+            SpawnTimeTrialGateClient(checkPointPrefab, TimeTrialTrigger.GateType.CheckPoint);
+            SpawnTimeTrialGateClient(finishLinePrefab, TimeTrialTrigger.GateType.FinishLine);
             // Standalone screen prefab — preserve the prefab's authored
             // transform (the creator positions it inside the theatre area, so
             // overriding pos/rot would land it flat on the ground at spawn).
@@ -288,15 +627,20 @@ namespace MyPuckMod
             // Drive the "TheatreVideoScreen" GameObject (now its own prefab).
             TheatreVideoScreen.TryAttach(theatreScreenObj, platformObj, platformNCObj, platformsObj, platformTObj);
 
-            // Disable existing directional lights and add our own warm sun
-            // for the open-world platform area.
+            // Disable existing directional lights so the open-world
+            // platform area is lit only by our setup (either the
+            // authored Lights.prefab or the hardcoded SpawnSunLight
+            // fallback).
             Light[] allLights = Object.FindObjectsByType<Light>(FindObjectsSortMode.None);
             foreach (Light l in allLights)
             {
                 if (l.type == LightType.Directional && l.gameObject != sunLightObject)
                     l.enabled = false;
             }
-            SpawnSunLight();
+            // Prefer the authored prefab when present — lets the user
+            // iterate on lighting in Unity without code changes.
+            if (lightsPrefab != null) SpawnLightsFromPrefab();
+            else                       SpawnSunLight();
 
             // Bump reflection probes + pixel light count for the open world
             // and remember the originals so /rinkreturn can restore them.
@@ -606,6 +950,16 @@ namespace MyPuckMod
                 openWorldServerObjects.Clear();
                 _openWorldSpawnedServer = false;
                 OpenWorldNetworkSync.ServerOpenWorldActive = false;
+                // Drop the dartboard reference too — its GameObject was
+                // in openWorldServerObjects and just got destroyed.
+                DartBoardServerObj = null;
+                // Same deal for the time-trial gate refs.
+                QueueAreaServerObj = null;
+                CheckPointServerObj = null;
+                FinishLineServerObj = null;
+                // Auto-cancel any in-flight time trial so it doesn't
+                // dangle with destroyed gates / disconnected runners.
+                try { TimeTrial.ForceCancel(); } catch { }
 
                 // Re-enable the rink colliders we disabled in
                 // SpawnOpenWorldServerSide (Boards/Ice/Goal layers via
@@ -664,6 +1018,11 @@ namespace MyPuckMod
             {
                 Destroy(sunLightObject);
                 sunLightObject = null;
+            }
+            if (lightsObject != null)
+            {
+                Destroy(lightsObject);
+                lightsObject = null;
             }
 
             // Re-enable the base-game directional lights + scoreboard that
@@ -725,6 +1084,11 @@ namespace MyPuckMod
                 Destroy(sunLightObject);
                 sunLightObject = null;
             }
+            if (lightsObject != null)
+            {
+                Destroy(lightsObject);
+                lightsObject = null;
+            }
 
             // Same reason as in ApplyReturnClientSide: detach the video
             // screen before the platform GOs go away.
@@ -771,6 +1135,25 @@ namespace MyPuckMod
                     rb.useGravity = false;
                 }
             }
+        }
+
+        /// <summary>
+        /// Instantiate the authored Lights.prefab from the bundle.  The
+        /// prefab is dropped at the world origin with its authored
+        /// rotation — the user positions any Directional / Point / Spot
+        /// lights, light probes, etc. inside the prefab in Unity.  No
+        /// renderer-stripping or layer rewriting: lights have no visible
+        /// geometry of their own.  Tracked in <c>lightsObject</c> so
+        /// ApplyReturnClientSide / CleanupLocalOpenWorldVisuals destroy
+        /// it on /rinkreturn / disconnect just like sunLightObject.
+        /// </summary>
+        void SpawnLightsFromPrefab()
+        {
+            if (lightsObject != null) return;
+            if (lightsPrefab == null) return;
+            lightsObject = Instantiate(lightsPrefab, Vector3.zero, Quaternion.identity);
+            lightsObject.name = "ModLights";
+            Debug.Log("[OWP] Lights prefab spawned at world origin.");
         }
 
         void SpawnSunLight()

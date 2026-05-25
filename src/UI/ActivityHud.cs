@@ -47,6 +47,15 @@ namespace MyPuckMod.UI
         private float  _activeEndsAt;   // absolute Time.unscaledTime
         private float  _countdownEndsAt; // absolute Time.unscaledTime; <= now means countdown finished
 
+        // Score-display mode (no countdown, no MM:SS).  Used by
+        // DartsDuel to push live scores into the phase + time labels
+        // without the 3-2-1-GO countdown and the auto-decrementing
+        // MM:SS clock.  When true, LateUpdate writes _activeLabel
+        // verbatim to PhaseLabel and _scoreTimeText verbatim to
+        // TimeLabel, then returns early.
+        private bool   _scoreMode;
+        private string _scoreTimeText;
+
         public bool IsActive => _activeLabel != null;
 
         /// <summary>
@@ -106,7 +115,30 @@ namespace MyPuckMod.UI
             _activeLabel    = label ?? "Activity";
             _activeEndsAt   = Time.unscaledTime + durationSeconds;
             _countdownEndsAt = Time.unscaledTime + 4f;  // 3,2,1,GO ~ 4 s
+            _scoreMode      = false;
+            _scoreTimeText  = null;
             FireStateChanged();
+        }
+
+        /// <summary>
+        /// Score-display mode — write the two strings verbatim into
+        /// PhaseLabel and TimeLabel, skip the 3-2-1-GO countdown, skip
+        /// the auto-decrementing MM:SS clock.  Used by DartsDuel to
+        /// push live scores per dart hit.  Idempotent: subsequent calls
+        /// just update the text without restarting any countdown.
+        /// </summary>
+        public void BeginScoreActivity(string phaseText, string timeText)
+        {
+            bool wasActive = _activeLabel != null && _scoreMode;
+            _activeLabel    = phaseText ?? "";
+            _scoreTimeText  = timeText ?? "";
+            _scoreMode      = true;
+            // Push the countdown into the past so the LateUpdate's
+            // "secsToCountdownEnd > 0" branch never fires for score
+            // mode.  Belt and braces — _scoreMode short-circuits anyway.
+            _countdownEndsAt = 0f;
+            _activeEndsAt    = 0f;
+            if (!wasActive) FireStateChanged();
         }
 
         public void EndActivity()
@@ -115,6 +147,8 @@ namespace MyPuckMod.UI
             _activeLabel     = null;
             _activeEndsAt    = 0f;
             _countdownEndsAt = 0f;
+            _scoreMode       = false;
+            _scoreTimeText   = null;
             if (wasActive) FireStateChanged();
         }
 
@@ -149,6 +183,15 @@ namespace MyPuckMod.UI
                 // Idle: "Spawn" / "--:--"
                 _phaseLabel.text = "Spawn";
                 _timeLabel.text  = "--:--";
+                return;
+            }
+
+            // Score-display mode: write the supplied strings verbatim,
+            // bypass the countdown + MM:SS logic entirely.
+            if (_scoreMode)
+            {
+                _phaseLabel.text = _activeLabel;
+                _timeLabel.text  = _scoreTimeText ?? "";
                 return;
             }
 

@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using MyPuckMod.Lobby;
 using MyPuckMod.Net;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -14,7 +15,7 @@ using UITK = UnityEngine.UIElements;
 
 namespace MyPuckMod.UI
 {
-    public class OWPUI : MonoBehaviour
+    public partial class OWPUI : MonoBehaviour
     {
         // F1 opens/closes the panel.  Skip UI entirely on a dedicated server.
         private static readonly Key ToggleKey = Key.F1;
@@ -31,6 +32,14 @@ namespace MyPuckMod.UI
         private UITK.Button _tabBinds;
         private UITK.VisualElement _captureOverlay;
         private UITK.Label _captureLabel;
+
+        // Top-right "challenged to darts" popup.  Lives directly under
+        // the UIDocument root (NOT inside _panel) so it shows even when
+        // F1 is closed.  Doesn't take cursor control — buttons clickable
+        // only when cursor is free; Y/N hotkeys work regardless.
+        private UITK.VisualElement _challengePopup;
+        private UITK.Label _challengePopupLabel;
+        private bool _challengePopupVisible;
 
         // Singleton accessor — PuckAttackBehaviour uses this to auto-open the
         // panel on the Welcome tab when a player joins an OWP server.
@@ -153,7 +162,6 @@ namespace MyPuckMod.UI
             "HIGH PASS FWD", "HIGH PASS BACK",
             "LIFT PUCK", "RANDOM HIT",
             "SET SPAWN POINT", "TELEPORT TO SPAWN",
-            "GO TO SPAWN",
         };
 
         // ACTIVITIES tab — buttons that "do something" when clicked: target
@@ -167,24 +175,65 @@ namespace MyPuckMod.UI
         // shot button (no toggle), used for one-time actions like CLEAR
         // PROPS / RETURN TO RINK / RETURN TO WORLD.
         //
-        // TargetVariant: when non-null, the row's active flag is also driven
+        // Click sentinel for the unified target-practice row.  Replaces
+        // the per-difficulty command in ACTIVITY_BUTTONS; intercepted in
+        // BuildActivityButtonRow to open the EASY/MEDIUM/HARD picker
+        // instead of dispatching anything to the server.
+        private const string TARGET_PICKER_SENTINEL = "__target_picker__";
+
+        // TargetVariants: when non-null, the row's active flag is also driven
         // by ActivityHud's state — the row flips back to START when the HUD
         // reports the activity has ended (timer expiry, server-side
-        // teardown, etc).  Match string is the variant label used by
-        // SpawnTargetForPlayer (matches what ActivityHud.BeginActivity
-        // receives over CMM_ACTIVITY).
+        // teardown, etc).  Membership test: row is "active" when the HUD
+        // label matches ANY of the listed variants.  Variant strings are
+        // what SpawnTargetForPlayer pushes through CMM_ACTIVITY.
         private static readonly (string Label, string Description, string Command,
-                                  string StopCommand, string TargetVariant, bool AdminOnly)[] ACTIVITY_BUTTONS =
+                                  string StopCommand, string[] TargetVariants, bool AdminOnly)[] ACTIVITY_BUTTONS =
         {
-            ("START TARGET",      "Medium target (~1.5 m) with a 5-minute session timer and performance report.", "/target",      "/targetstop", "Target",      false),
-            ("START TARGET EASY", "Larger target (~2 m) — easier to hit while warming up.",                       "/targeteasy",  "/targetstop", "Target Easy", false),
-            ("START TARGET HARD", "Small target (~1 m) for tighter accuracy work.",                               "/targethard",  "/targetstop", "Target Hard", false),
+            // Single target-practice row — clicking START opens a small
+            // EASY / MEDIUM / HARD modal (see ShowTargetDifficultyModal)
+            // instead of dispatching a command directly.  STOP works for
+            // whichever difficulty is currently running.
+            ("START TARGET",      "Spawn a target with a 5-minute session timer — pick Easy / Medium / Hard.",
+                                  TARGET_PICKER_SENTINEL, "/targetstop",
+                                  new[] { "Target", "Target Easy", "Target Hard" }, false),
+            // Lobby-flow rows.  START opens (or joins) the activity's
+            // lobby — the host can then invite players and launch from
+            // the side-panel QUEUE tab on the right edge of the F1
+            // menu.  STOP leaves the lobby (or cancels it if you're
+            // the host).  Active-flag state is driven by the lobby
+            // snapshot (SyncActivityRowsFromLobby), so the pill flips
+            // back to START when someone else cancels or the activity
+            // launches.
+            ("DARTS DUEL",        "Open a darts lobby.  Use the side panel to invite a player and launch when ready.", "__lobby_darts__",    "__lobby_darts_stop__",    null, false),
+            ("SKEEBALL DUEL",     "Open a skeeball lobby.  1-2 players via the side panel.",                            "__lobby_skeeball__", "__lobby_skeeball_stop__", null, false),
+            ("CURLING DUEL",      "Open a curling lobby.  2-4 players via the side panel.",                             "__lobby_curling__",  "__lobby_curling_stop__",  null, false),
+            ("TIME TRIAL",        "Open a time-trial lobby.  1-4 racers via the side panel.",                           "__lobby_timetrial__","__lobby_timetrial_stop__",null, false),
             ("OBSTACLE COURSE",   "Spawns the preset-1 obstacle course around the world.",                        "/p1",          "/clearobjects", null, true),
             ("ZIGZAG DRILL",      "Lays down a row of zigzag gates to weave through.",                            "/spawnzigzag", "/clearobjects", null, true),
             ("RANDOM GATES",      "Scatters 100 gates across the play area.",                                     "/randomgates", "/clearobjects", null, true),
             ("CLEAR PROPS",       "Removes every spawned prop in the world.",                                     "/clearobjects", null,           null, true),
             ("RETURN TO RINK",    "Tears down the open world and teleports everyone back to the rink.",           "/rinkreturn",   null,           null, true),
             ("RETURN TO WORLD",   "Re-applies open-world visuals and teleports everyone out into it.",            "/worldreturn",  null,           null, true),
+        };
+
+        // TELEPORT rows — single-click shortcuts that warp the player
+        // to a known open-world spot.  Each dispatches /owp_tp_<name>
+        // which the server resolves via ActivityTeleporter (avoids
+        // stacking onto other players).  SPAWN is first because it's
+        // the "go home" escape hatch.
+        private static readonly (string Label, string Description, string Command)[] TELEPORT_BUTTONS =
+        {
+            ("SPAWN",           "Return to your team / role spawn point.",            "/owp_tp_spawn"),
+            ("MINIGAMES",       "Teleport to the minigames hub (darts platform).",    "/owp_tp_minigames"),
+            ("SKEEBALL",        "Stand at the skeeball lane.",                        "/owp_tp_skeeball"),
+            ("CURLING",         "Take a spot on the curling sheet (2-player).",        "/owp_tp_curling"),
+            ("TIME TRIALS",     "Line up at the time trials course (2-player).",       "/owp_tp_timetrials"),
+            ("THEATRE",         "Sit in the theatre (2-player).",                      "/owp_tp_theatre"),
+            ("WATERFALL",       "Visit the waterfall viewpoint.",                     "/owp_tp_waterfall"),
+            ("TINY RIVER",      "Visit the tiny river.",                              "/owp_tp_tinyriver"),
+            ("RAPIDS",          "Visit the rapids.",                                  "/owp_tp_rapids"),
+            ("TARGET PRACTICE", "Stand at the target practice area.",                 "/owp_tp_targetpractice"),
         };
 
         // Per-row "is currently running" state for toggleable Activities
@@ -320,6 +369,145 @@ namespace MyPuckMod.UI
             _panel?.RemoveFromHierarchy();
             _backdrop?.RemoveFromHierarchy();
             _captureOverlay?.RemoveFromHierarchy();
+            _challengePopup?.RemoveFromHierarchy();
+            _targetPickerBackdrop?.RemoveFromHierarchy();
+        }
+
+        // ── Challenge popup (top-right, non-input-stealing) ────────────
+
+        /// <summary>
+        /// Show / refresh the top-right "X challenged you to darts!" popup.
+        /// Called from <c>OpenWorldNetworkSync.ApplyDartsChallengePopupLocally</c>
+        /// when the server announces a pending challenge for this client.
+        /// Idempotent: subsequent calls with a new challenger name update
+        /// the label without rebuilding the popup.
+        /// </summary>
+        public void ShowChallengePopup(string challengerName)
+        {
+            if (_challengePopup == null) return;
+            if (_challengePopupLabel != null)
+            {
+                _challengePopupLabel.text = (string.IsNullOrEmpty(challengerName)
+                    ? "Someone"
+                    : challengerName) + " challenged you to darts (501).";
+            }
+            _challengePopup.style.display = UITK.DisplayStyle.Flex;
+            _challengePopupVisible = true;
+        }
+
+        /// <summary>
+        /// Hide the challenge popup.  Called by the CMM drain when the
+        /// server announces accept / decline / cancel, and locally after
+        /// the user clicks the popup's own ACCEPT / DECLINE buttons (the
+        /// server will also re-confirm via the close CMM).
+        /// </summary>
+        public void HideChallengePopup()
+        {
+            if (_challengePopup == null) return;
+            _challengePopup.style.display = UITK.DisplayStyle.None;
+            _challengePopupVisible = false;
+        }
+
+        // Constructs the popup once, parented to the UIDocument root so
+        // it renders independent of the F1 panel's show/hide cycle.
+        // Pointer events on the popup are STOPPED from propagating so
+        // a click on a button doesn't leak through to whatever game UI
+        // is sitting underneath.  No backdrop, no input suppression.
+        private void BuildChallengePopup(UITK.VisualElement root)
+        {
+            _challengePopup = new UITK.VisualElement { name = "OWP_ChallengePopup" };
+            _challengePopup.style.position = UITK.Position.Absolute;
+            _challengePopup.style.top      = 16;
+            _challengePopup.style.right    = 16;
+            _challengePopup.style.width    = 320;
+            _challengePopup.style.paddingLeft  = 14; _challengePopup.style.paddingRight  = 14;
+            _challengePopup.style.paddingTop   = 12; _challengePopup.style.paddingBottom = 12;
+            _challengePopup.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _challengePopup.style.borderTopLeftRadius = 10; _challengePopup.style.borderTopRightRadius = 10;
+            _challengePopup.style.borderBottomLeftRadius = 10; _challengePopup.style.borderBottomRightRadius = 10;
+            SetBorderColor(_challengePopup, Accent);
+            SetBorderWidth(_challengePopup, 1f);
+            _challengePopup.style.display = UITK.DisplayStyle.None;
+            _challengePopup.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+            var title = new UITK.Label("DARTS CHALLENGE");
+            title.style.fontSize = 11;
+            title.style.color = TextDim;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 3;
+            title.style.marginBottom = 4;
+            ForceUIFont(title);
+            _challengePopup.Add(title);
+
+            _challengePopupLabel = new UITK.Label("Someone challenged you to darts (501).");
+            _challengePopupLabel.style.fontSize = 12;
+            _challengePopupLabel.style.color = TextPrimary;
+            _challengePopupLabel.style.whiteSpace = UITK.WhiteSpace.Normal;
+            _challengePopupLabel.style.marginBottom = 8;
+            ForceUIFont(_challengePopupLabel);
+            _challengePopup.Add(_challengePopupLabel);
+
+            var btnRow = new UITK.VisualElement();
+            btnRow.style.flexDirection = UITK.FlexDirection.Row;
+
+            var acceptBtn = MakePopupButton("ACCEPT (Y)", Accent, AccentDim);
+            acceptBtn.clicked += () => SendDartsResponse("/darts accept");
+            btnRow.Add(acceptBtn);
+
+            var declineBtn = MakePopupButton("DECLINE (N)", Danger,
+                new Color(Danger.r * 0.45f, Danger.g * 0.2f, Danger.b * 0.2f, 1f));
+            declineBtn.style.marginLeft = 6;
+            declineBtn.clicked += () => SendDartsResponse("/darts decline");
+            btnRow.Add(declineBtn);
+
+            _challengePopup.Add(btnRow);
+
+            // Hint: cursor-locked players can't click — tell them about
+            // the hotkeys.  Sized small so it doesn't dominate.
+            var hint = new UITK.Label("Hotkeys work even while skating.");
+            hint.style.fontSize = 10;
+            hint.style.color = TextDim;
+            hint.style.marginTop = 6;
+            hint.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(hint);
+            _challengePopup.Add(hint);
+
+            root.Add(_challengePopup);
+        }
+
+        private UITK.Button MakePopupButton(string label, Color borderColor, Color bg)
+        {
+            var b = new UITK.Button();
+            b.text = label;
+            b.style.flexGrow = 1; b.style.flexShrink = 1;
+            b.style.height = 30;
+            b.style.paddingLeft = 0; b.style.paddingRight = 0;
+            b.style.paddingTop = 0; b.style.paddingBottom = 0;
+            b.style.borderTopLeftRadius = 15; b.style.borderTopRightRadius = 15;
+            b.style.borderBottomLeftRadius = 15; b.style.borderBottomRightRadius = 15;
+            SetBorderWidth(b, 1f);
+            SetBorderColor(b, borderColor);
+            b.style.backgroundColor = new UITK.StyleColor(bg);
+            b.style.color = TextPrimary;
+            b.style.unityFontStyleAndWeight = FontStyle.Bold;
+            b.style.fontSize = 11;
+            b.style.letterSpacing = 2;
+            b.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            b.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+            ForceUIFont(b);
+            AddButtonFlash(b);
+            return b;
+        }
+
+        // Helper used by both popup-button clicks and the Y/N hotkey
+        // handler.  Always hides the popup optimistically; the server
+        // will re-confirm via the close-popup CMM shortly after, which
+        // becomes a no-op because the popup's already hidden.
+        private void SendDartsResponse(string command)
+        {
+            try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] Darts response send failed: " + ex.Message); }
+            HideChallengePopup();
         }
 
         private void OnActivityHudStateChanged() => SyncActivityRowsFromHud();
@@ -373,6 +561,8 @@ namespace MyPuckMod.UI
             _backdrop.style.display = DisplayStyle.Flex;
             _panel.style.display    = DisplayStyle.Flex;
             _isVisible = true;
+            SetLobbySideUIVisible(true);
+            RepositionLobbyOnPanelGeometry();
 
             // Rebuild on every open so the admin-flag state at the moment of
             // viewing controls what's visible — covers the case where the
@@ -391,6 +581,7 @@ namespace MyPuckMod.UI
             _backdrop.style.display = DisplayStyle.None;
             _panel.style.display    = DisplayStyle.None;
             _isVisible = false;
+            SetLobbySideUIVisible(false);
             // Restore IsMouseRequired BEFORE the cursor — the game pipes
             // IsMouseRequired changes through ApplicationManager.SetMouseVisibility,
             // which also writes cursor state.  Doing it first lets our explicit
@@ -470,6 +661,25 @@ namespace MyPuckMod.UI
             {
                 ToggleUI();
                 return;
+            }
+
+            // Challenge popup hotkeys — Y accepts, N declines.  Active
+            // ONLY when the popup is currently shown and the chat input
+            // isn't capturing keystrokes.  Works while the cursor is
+            // locked (player keeps control) — the buttons themselves
+            // only respond to clicks when the cursor is unlocked.
+            if (_challengePopupVisible && kb != null && !IsChatOpen() && !_isCapturing)
+            {
+                if (kb.yKey.wasPressedThisFrame)
+                {
+                    SendDartsResponse("/darts accept");
+                    return;
+                }
+                if (kb.nKey.wasPressedThisFrame)
+                {
+                    SendDartsResponse("/darts decline");
+                    return;
+                }
             }
 
             if (!_isVisible && !_isCapturing)
@@ -559,6 +769,15 @@ namespace MyPuckMod.UI
                 var root = _doc != null ? _doc.rootVisualElement : null;
                 if (root == null) return;
 
+                // Challenge popup lives directly under the UIDocument
+                // root (NOT inside _panel) so it can render even when
+                // the F1 panel is closed and the player is mid-play.
+                // It also doesn't suppress input — clicks pass through
+                // when the cursor is locked; popup buttons only react
+                // when the cursor is unlocked (e.g. F1 is open).
+                BuildChallengePopup(root);
+                BuildLobbySideUI(root);
+
                 _backdrop = new UITK.VisualElement { name = "OWP_Backdrop" };
                 _backdrop.style.position = Position.Absolute;
                 _backdrop.style.left = 0; _backdrop.style.top = 0;
@@ -591,6 +810,11 @@ namespace MyPuckMod.UI
                 SetBorderWidth(_panel, 1f);
                 _panel.style.display = UITK.DisplayStyle.None;
                 _panel.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+                // Keep the lobby tab + side panel pinned to the F1
+                // panel's right edge as the panel resizes (initial
+                // layout, screen resize, etc).
+                _panel.RegisterCallback<UITK.GeometryChangedEvent>(_ => RepositionLobbyOnPanelGeometry());
 
                 // Title row — two-tone for visual hierarchy: primary text in
                 // white, accent word in the accent color, plus a thin accent
@@ -1971,31 +2195,559 @@ namespace MyPuckMod.UI
                 _activityActive = new bool[ACTIVITY_BUTTONS.Length];
             _activityPills = new UITK.Button[ACTIVITY_BUTTONS.Length];
 
-            bool drewAdminHeader = false;
+            // Two-pass: non-admin entries first, then TELEPORT section,
+            // then (if admin) the ADMIN / HOST divider + admin entries.
+            // Keeps SPAWN and the friendly teleports above the
+            // potentially-destructive admin tools.
             for (int i = 0; i < ACTIVITY_BUTTONS.Length; i++)
             {
                 var entry = ACTIVITY_BUTTONS[i];
-                if (entry.AdminOnly && !admin) continue;
-
-                // Insert a divider header before the first admin entry so
-                // host/admin players can see the dividing line between
-                // public drills and scene-management actions.
-                if (entry.AdminOnly && !drewAdminHeader)
-                {
-                    var divider = new UITK.Label("ADMIN / HOST");
-                    divider.style.fontSize = 11;
-                    divider.style.color = TextDim;
-                    divider.style.unityFontStyleAndWeight = FontStyle.Bold;
-                    divider.style.letterSpacing = 3;
-                    divider.style.marginTop = 14;
-                    divider.style.marginBottom = 6;
-                    ForceUIFont(divider);
-                    _activitiesSectionVE.Add(divider);
-                    drewAdminHeader = true;
-                }
-
+                if (entry.AdminOnly) continue;
                 _activitiesSectionVE.Add(BuildActivityButtonRow(i));
             }
+
+            // TELEPORT section sits BETWEEN the public activities and
+            // the admin section — everyone-friendly, no admin gate.
+            BuildTeleportSection();
+
+            if (admin)
+            {
+                bool drewAdminHeader = false;
+                for (int i = 0; i < ACTIVITY_BUTTONS.Length; i++)
+                {
+                    var entry = ACTIVITY_BUTTONS[i];
+                    if (!entry.AdminOnly) continue;
+
+                    if (!drewAdminHeader)
+                    {
+                        var divider = new UITK.Label("ADMIN / HOST");
+                        divider.style.fontSize = 11;
+                        divider.style.color = TextDim;
+                        divider.style.unityFontStyleAndWeight = FontStyle.Bold;
+                        divider.style.letterSpacing = 3;
+                        divider.style.marginTop = 14;
+                        divider.style.marginBottom = 6;
+                        ForceUIFont(divider);
+                        _activitiesSectionVE.Add(divider);
+                        drewAdminHeader = true;
+                    }
+
+                    _activitiesSectionVE.Add(BuildActivityButtonRow(i));
+                }
+            }
+        }
+
+        private void BuildTeleportSection()
+        {
+            var divider = new UITK.Label("TELEPORT");
+            divider.style.fontSize = 11;
+            divider.style.color = TextDim;
+            divider.style.unityFontStyleAndWeight = FontStyle.Bold;
+            divider.style.letterSpacing = 3;
+            divider.style.marginTop = 14;
+            divider.style.marginBottom = 6;
+            ForceUIFont(divider);
+            _activitiesSectionVE.Add(divider);
+
+            var blurb = new UITK.Label("Warp to a known spot.  Picks an empty slot at two-player activities; offsets if everywhere's full so you don't spawn inside someone.");
+            blurb.style.fontSize = 11;
+            blurb.style.color = TextMuted;
+            blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
+            blurb.style.marginBottom = 6;
+            ForceUIFont(blurb);
+            _activitiesSectionVE.Add(blurb);
+
+            for (int i = 0; i < TELEPORT_BUTTONS.Length; i++)
+            {
+                var entry = TELEPORT_BUTTONS[i];
+                _activitiesSectionVE.Add(BuildTeleportRow(entry.Label, entry.Description, entry.Command));
+            }
+        }
+
+        // Activity-row chrome with a "TP" pill instead of START/STOP.
+        // No toggle state — every click is a fresh dispatch.
+        private UITK.VisualElement BuildTeleportRow(string label, string description, string command)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 8;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 14; row.style.paddingRight = 10;
+            row.style.paddingTop  = 10; row.style.paddingBottom = 10;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 12;
+
+            var title = new UITK.Label(label);
+            title.style.fontSize = 14;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            ForceUIFont(title);
+            textCol.Add(title);
+
+            var desc = new UITK.Label(description);
+            desc.style.fontSize = 11;
+            desc.style.color = TextMuted;
+            desc.style.marginTop = 2;
+            desc.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(desc);
+            textCol.Add(desc);
+
+            row.Add(textCol);
+
+            var pill = new UITK.Button();
+            pill.text = "TP";
+            pill.style.height = 32; pill.style.minWidth = 80; pill.style.maxWidth = 80;
+            pill.style.paddingLeft = 0; pill.style.paddingRight = 0;
+            pill.style.paddingTop = 0; pill.style.paddingBottom = 0;
+            pill.style.marginLeft = 8;
+            pill.style.borderTopLeftRadius = 16; pill.style.borderTopRightRadius = 16;
+            pill.style.borderBottomLeftRadius = 16; pill.style.borderBottomRightRadius = 16;
+            SetBorderWidth(pill, 1f);
+            SetBorderColor(pill, Accent);
+            pill.style.backgroundColor = new UITK.StyleColor(AccentDim);
+            pill.style.color = TextPrimary;
+            pill.style.unityFontStyleAndWeight = FontStyle.Bold;
+            pill.style.fontSize = 12;
+            pill.style.letterSpacing = 2;
+            pill.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            pill.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+            ForceUIFont(pill);
+            AddButtonFlash(pill);
+            row.Add(pill);
+
+            pill.clicked += () =>
+            {
+                try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Teleport send failed: " + ex.Message); }
+                HideUI();
+            };
+
+            return row;
+        }
+
+        // ── Darts duel section ─────────────────────────────────────────
+        // Per-activity picker sentinels.  When a row's Command equals
+        // one of these, the row's click handler opens the picker
+        // modal in INVITE mode for that activity instead of
+        // dispatching a chat command directly.  The picker resolves
+        // the chosen opponent and fires the activity's invite command
+        // (e.g. /darts <name>).
+        private const string DartsPickerSentinel    = "__darts_picker__";
+        private const string SkeeballPickerSentinel = "__skeeball_picker__";
+        private const string CurlingPickerSentinel  = "__curling_picker__";
+
+        // Lobby sentinels — START opens the activity's lobby; STOP
+        // leaves it (server-side Leave auto-cancels when the leaver is
+        // the host).
+        private const string LobbyDartsOpen        = "__lobby_darts__";
+        private const string LobbySkeeballOpen     = "__lobby_skeeball__";
+        private const string LobbyCurlingOpen      = "__lobby_curling__";
+        private const string LobbyTimeTrialOpen    = "__lobby_timetrial__";
+        private const string LobbyDartsStop        = "__lobby_darts_stop__";
+        private const string LobbySkeeballStop     = "__lobby_skeeball_stop__";
+        private const string LobbyCurlingStop      = "__lobby_curling_stop__";
+        private const string LobbyTimeTrialStop    = "__lobby_timetrial_stop__";
+
+        // Set when a sentinel-driven row click opens the picker so the
+        // picker's INVITE button knows which chat command to dispatch.
+        private string _pickerInviteCommandPrefix = "/darts";
+        private string _pickerTitle               = "INVITE A PLAYER";
+        // Per-row click handler.  Defaults to the legacy chat-command
+        // path; the lobby flow overrides this to dispatch a lobby
+        // action instead.  Set by OpenInvitePicker / OpenLobbyInvitePicker.
+        private Action<ulong, string> _pickerOnInviteClick;
+        // True when the picker was opened for a lobby Invite — controls
+        // whether clicking INVITE closes the F1 menu (legacy behaviour)
+        // or keeps it open so the host can keep watching the side panel.
+        private bool _pickerIsLobbyMode;
+
+        // ── Darts opponent-picker modal (invite-only) ─────────────────
+        // Floating panel (with backdrop) that lists every connected
+        // OPPONENT (skips self).  Each row has a single INVITE button
+        // that dispatches /darts <name> to the server — which starts
+        // the challenge flow (the invitee gets the top-right
+        // accept-popup).  Lives directly under the UIDocument root
+        // (parallel to _challengePopup) so the F1 panel can stay open
+        // behind it.
+        private UITK.VisualElement _duelPickerBackdrop;
+        private UITK.VisualElement _duelPickerPanel;
+        private UITK.VisualElement _duelPickerListVE;
+        private UITK.Label         _duelPickerTitleLabel;
+
+        private void ShowDuelPickerModal()
+        {
+            if (_duelPickerBackdrop == null) BuildDuelPickerModal();
+            if (_duelPickerBackdrop == null) return;
+            if (_duelPickerTitleLabel != null) _duelPickerTitleLabel.text = _pickerTitle;
+            RefreshDuelPickerList();
+            _duelPickerBackdrop.style.display = UITK.DisplayStyle.Flex;
+        }
+
+        // Open the invite picker in a specific activity mode.  Updates
+        // the title + the command prefix the INVITE button dispatches.
+        private void OpenInvitePicker(string title, string commandPrefix)
+        {
+            _pickerTitle = title;
+            _pickerInviteCommandPrefix = commandPrefix;
+            _pickerIsLobbyMode = false;
+            _pickerOnInviteClick = (clientId, username) =>
+            {
+                try { Net.OpenWorldNetworkSync.SendCommandToServer(commandPrefix + " " + username); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] " + commandPrefix + " invite send failed: " + ex.Message); }
+            };
+            ShowDuelPickerModal();
+        }
+
+        // Lobby-mode opener: invite-click sends a Lobby action targeting
+        // the picked player's clientId.  Title reflects the activity.
+        internal void ShowLobbyInvitePickerModal(MyPuckMod.Lobby.LobbyKind kind)
+        {
+            _pickerTitle = "INVITE TO " + kind.DisplayName().ToUpper();
+            _pickerIsLobbyMode = true;
+            _pickerOnInviteClick = (clientId, username) =>
+            {
+                try { Net.OpenWorldNetworkSync.SendLobbyActionToServer(5, (byte)kind, clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Lobby invite send failed: " + ex.Message); }
+            };
+            ShowDuelPickerModal();
+        }
+
+        private void HideDuelPickerModal()
+        {
+            if (_duelPickerBackdrop != null)
+                _duelPickerBackdrop.style.display = UITK.DisplayStyle.None;
+        }
+
+        private void BuildDuelPickerModal()
+        {
+            var root = _doc != null ? _doc.rootVisualElement : null;
+            if (root == null) return;
+
+            _duelPickerBackdrop = new UITK.VisualElement { name = "OWP_DuelPickerBackdrop" };
+            _duelPickerBackdrop.style.position = UITK.Position.Absolute;
+            _duelPickerBackdrop.style.left = 0; _duelPickerBackdrop.style.top = 0;
+            _duelPickerBackdrop.style.right = 0; _duelPickerBackdrop.style.bottom = 0;
+            _duelPickerBackdrop.style.backgroundColor = new UITK.StyleColor(Backdrop);
+            _duelPickerBackdrop.style.display = UITK.DisplayStyle.None;
+            _duelPickerBackdrop.pickingMode = UITK.PickingMode.Position;
+            _duelPickerBackdrop.RegisterCallback<UITK.PointerUpEvent>(_ => HideDuelPickerModal());
+
+            _duelPickerPanel = new UITK.VisualElement { name = "OWP_DuelPickerPanel" };
+            _duelPickerPanel.style.position = UITK.Position.Absolute;
+            _duelPickerPanel.style.left = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _duelPickerPanel.style.top  = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _duelPickerPanel.style.translate = new UITK.Translate(
+                new UITK.Length(-50, UITK.LengthUnit.Percent),
+                new UITK.Length(-50, UITK.LengthUnit.Percent), 0f);
+            _duelPickerPanel.style.width = 420;
+            _duelPickerPanel.style.maxHeight = new UITK.Length(70, UITK.LengthUnit.Percent);
+            _duelPickerPanel.style.paddingLeft = 18; _duelPickerPanel.style.paddingRight = 18;
+            _duelPickerPanel.style.paddingTop  = 16; _duelPickerPanel.style.paddingBottom = 14;
+            _duelPickerPanel.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _duelPickerPanel.style.borderTopLeftRadius = 10; _duelPickerPanel.style.borderTopRightRadius = 10;
+            _duelPickerPanel.style.borderBottomLeftRadius = 10; _duelPickerPanel.style.borderBottomRightRadius = 10;
+            SetBorderColor(_duelPickerPanel, Accent);
+            SetBorderWidth(_duelPickerPanel, 1f);
+            _duelPickerPanel.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+            _duelPickerTitleLabel = new UITK.Label(_pickerTitle);
+            _duelPickerTitleLabel.style.fontSize = 13;
+            _duelPickerTitleLabel.style.color = TextPrimary;
+            _duelPickerTitleLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
+            _duelPickerTitleLabel.style.letterSpacing = 3;
+            _duelPickerTitleLabel.style.marginBottom = 4;
+            ForceUIFont(_duelPickerTitleLabel);
+            _duelPickerPanel.Add(_duelPickerTitleLabel);
+
+            var blurb = new UITK.Label("Click INVITE next to an opponent — they'll see an accept-popup. Once they accept, both players teleport to the activity area.");
+            blurb.style.fontSize = 11;
+            blurb.style.color = TextMuted;
+            blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
+            blurb.style.marginBottom = 10;
+            ForceUIFont(blurb);
+            _duelPickerPanel.Add(blurb);
+
+            _duelPickerListVE = new UITK.VisualElement();
+            _duelPickerListVE.style.flexDirection = UITK.FlexDirection.Column;
+            _duelPickerListVE.style.maxHeight = 320;
+            _duelPickerPanel.Add(_duelPickerListVE);
+
+            var btnRow = new UITK.VisualElement();
+            btnRow.style.flexDirection = UITK.FlexDirection.Row;
+            btnRow.style.marginTop = 10;
+            btnRow.style.justifyContent = UITK.Justify.Center;
+
+            var cancelBtn = MakePopupButton("CLOSE", new Color(0.7f, 0.7f, 0.75f, 1f), ButtonBg);
+            cancelBtn.style.minWidth = 120; cancelBtn.style.maxWidth = 120;
+            cancelBtn.clicked += () => HideDuelPickerModal();
+            btnRow.Add(cancelBtn);
+
+            _duelPickerPanel.Add(btnRow);
+            _duelPickerBackdrop.Add(_duelPickerPanel);
+            root.Add(_duelPickerBackdrop);
+        }
+
+        // ── Target difficulty modal ──────────────────────────────────────
+        // Lightweight EASY/MEDIUM/HARD picker opened from the single
+        // unified "START TARGET" row.  Same backdrop / centered-panel
+        // shape as the duel picker, just three buttons instead of a
+        // player list.  Selection dispatches the matching /target*
+        // command and hides both the modal and the F1 menu (matches
+        // the normal Activity-row START flow, where the panel hides
+        // so the player can see the spawned target).
+        private UITK.VisualElement _targetPickerBackdrop;
+        private UITK.VisualElement _targetPickerPanel;
+
+        private void ShowTargetDifficultyModal()
+        {
+            if (_targetPickerBackdrop == null) BuildTargetDifficultyModal();
+            if (_targetPickerBackdrop == null) return;
+            _targetPickerBackdrop.style.display = UITK.DisplayStyle.Flex;
+        }
+
+        private void HideTargetDifficultyModal()
+        {
+            if (_targetPickerBackdrop != null)
+                _targetPickerBackdrop.style.display = UITK.DisplayStyle.None;
+        }
+
+        private void BuildTargetDifficultyModal()
+        {
+            var root = _doc != null ? _doc.rootVisualElement : null;
+            if (root == null) return;
+
+            _targetPickerBackdrop = new UITK.VisualElement { name = "OWP_TargetPickerBackdrop" };
+            _targetPickerBackdrop.style.position = UITK.Position.Absolute;
+            _targetPickerBackdrop.style.left = 0; _targetPickerBackdrop.style.top = 0;
+            _targetPickerBackdrop.style.right = 0; _targetPickerBackdrop.style.bottom = 0;
+            _targetPickerBackdrop.style.backgroundColor = new UITK.StyleColor(Backdrop);
+            _targetPickerBackdrop.style.display = UITK.DisplayStyle.None;
+            _targetPickerBackdrop.pickingMode = UITK.PickingMode.Position;
+            _targetPickerBackdrop.RegisterCallback<UITK.PointerUpEvent>(_ => HideTargetDifficultyModal());
+
+            _targetPickerPanel = new UITK.VisualElement { name = "OWP_TargetPickerPanel" };
+            _targetPickerPanel.style.position = UITK.Position.Absolute;
+            _targetPickerPanel.style.left = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _targetPickerPanel.style.top  = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _targetPickerPanel.style.translate = new UITK.Translate(
+                new UITK.Length(-50, UITK.LengthUnit.Percent),
+                new UITK.Length(-50, UITK.LengthUnit.Percent), 0f);
+            _targetPickerPanel.style.width = 360;
+            _targetPickerPanel.style.paddingLeft = 18; _targetPickerPanel.style.paddingRight = 18;
+            _targetPickerPanel.style.paddingTop  = 16; _targetPickerPanel.style.paddingBottom = 14;
+            _targetPickerPanel.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _targetPickerPanel.style.borderTopLeftRadius = 10; _targetPickerPanel.style.borderTopRightRadius = 10;
+            _targetPickerPanel.style.borderBottomLeftRadius = 10; _targetPickerPanel.style.borderBottomRightRadius = 10;
+            SetBorderColor(_targetPickerPanel, Accent);
+            SetBorderWidth(_targetPickerPanel, 1f);
+            _targetPickerPanel.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+            var title = new UITK.Label("TARGET DIFFICULTY");
+            title.style.fontSize = 13;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 3;
+            title.style.marginBottom = 4;
+            ForceUIFont(title);
+            _targetPickerPanel.Add(title);
+
+            var blurb = new UITK.Label("Pick a difficulty — 5-minute session timer either way.");
+            blurb.style.fontSize = 11;
+            blurb.style.color = TextMuted;
+            blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
+            blurb.style.marginBottom = 12;
+            ForceUIFont(blurb);
+            _targetPickerPanel.Add(blurb);
+
+            // Buttons stacked vertically — each gets its own description
+            // line, since target size is the only thing distinguishing
+            // the three and saying it out loud beats a colour cue.
+            _targetPickerPanel.Add(BuildTargetDifficultyButton(
+                "EASY", "Large target (~2 m)",
+                "/targeteasy", Accent, AccentDim));
+            _targetPickerPanel.Add(BuildTargetDifficultyButton(
+                "MEDIUM", "Standard target (~1.5 m)",
+                "/target",
+                new Color32(255, 170, 60, 255),
+                new Color32(120, 80, 30, 255)));
+            _targetPickerPanel.Add(BuildTargetDifficultyButton(
+                "HARD", "Small target (~1 m)",
+                "/targethard", Danger,
+                new Color(Danger.r * 0.45f, Danger.g * 0.2f, Danger.b * 0.2f, 1f)));
+
+            var cancelRow = new UITK.VisualElement();
+            cancelRow.style.flexDirection = UITK.FlexDirection.Row;
+            cancelRow.style.justifyContent = UITK.Justify.Center;
+            cancelRow.style.marginTop = 8;
+            var cancelBtn = MakePopupButton("CANCEL", new Color(0.7f, 0.7f, 0.75f, 1f), ButtonBg);
+            cancelBtn.style.minWidth = 120; cancelBtn.style.maxWidth = 120;
+            cancelBtn.clicked += () => HideTargetDifficultyModal();
+            cancelRow.Add(cancelBtn);
+            _targetPickerPanel.Add(cancelRow);
+
+            _targetPickerBackdrop.Add(_targetPickerPanel);
+            root.Add(_targetPickerBackdrop);
+        }
+
+        private UITK.VisualElement BuildTargetDifficultyButton(
+            string label, string sublabel, string command, Color borderColor, Color bg)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 6;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 12; row.style.paddingRight = 8;
+            row.style.paddingTop = 8; row.style.paddingBottom = 8;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 10;
+
+            var sub = new UITK.Label(sublabel);
+            sub.style.fontSize = 11; sub.style.color = TextMuted;
+            sub.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(sub);
+            textCol.Add(sub);
+            row.Add(textCol);
+
+            var btn = MakePopupButton(label, borderColor, bg);
+            btn.style.flexGrow = 0; btn.style.flexShrink = 0;
+            btn.style.minWidth = 110; btn.style.maxWidth = 110;
+            btn.clicked += () =>
+            {
+                try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Target difficulty send failed: " + ex.Message); }
+                HideTargetDifficultyModal();
+                // Match the normal Activity-row START flow — close the
+                // F1 panel so the spawning target is visible immediately.
+                HideUI();
+            };
+            row.Add(btn);
+            return row;
+        }
+
+        private void RefreshDuelPickerList()
+        {
+            if (_duelPickerListVE == null) return;
+            _duelPickerListVE.Clear();
+
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var nm = Unity.Netcode.NetworkManager.Singleton;
+            ulong localId = nm != null ? nm.LocalClientId : ulong.MaxValue;
+
+            if (pm == null)
+            {
+                var err = new UITK.Label("PlayerManager unavailable.");
+                err.style.fontSize = 11; err.style.color = TextDim;
+                ForceUIFont(err);
+                _duelPickerListVE.Add(err);
+                return;
+            }
+
+            int added = 0;
+            foreach (var p in pm.GetPlayers())
+            {
+                if (p == null || p.Username == null) continue;
+                if (p.OwnerClientId == localId) continue;   // skip self — can't duel yourself
+                string name = p.Username.Value.ToString();
+                if (string.IsNullOrEmpty(name)) continue;
+                _duelPickerListVE.Add(BuildDuelPickerRow(name, p.Team, p.OwnerClientId));
+                added++;
+            }
+
+            if (added == 0)
+            {
+                var empty = new UITK.Label("No other players connected.");
+                empty.style.fontSize = 11; empty.style.color = TextDim;
+                empty.style.marginTop = 4;
+                ForceUIFont(empty);
+                _duelPickerListVE.Add(empty);
+            }
+        }
+
+        private UITK.VisualElement BuildDuelPickerRow(string username, PlayerTeam team, ulong clientId)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 4;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 12; row.style.paddingRight = 8;
+            row.style.paddingTop = 6;   row.style.paddingBottom = 6;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            // Team chip — visual cue about who can actually duel (the
+            // server enforces one Blue + one Red).
+            var chip = new UITK.Label(team == PlayerTeam.Blue ? "B" : team == PlayerTeam.Red ? "R" : "·");
+            chip.style.fontSize = 10;
+            chip.style.unityFontStyleAndWeight = FontStyle.Bold;
+            chip.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            chip.style.width = 18; chip.style.height = 18;
+            chip.style.borderTopLeftRadius = 9; chip.style.borderTopRightRadius = 9;
+            chip.style.borderBottomLeftRadius = 9; chip.style.borderBottomRightRadius = 9;
+            chip.style.marginRight = 8;
+            chip.style.color = TextPrimary;
+            chip.style.backgroundColor = new UITK.StyleColor(
+                team == PlayerTeam.Blue ? new Color(0.30f, 0.45f, 0.85f, 1f)
+              : team == PlayerTeam.Red  ? new Color(0.80f, 0.30f, 0.30f, 1f)
+                                         : (Color)ChipBg);
+            ForceUIFont(chip);
+            row.Add(chip);
+
+            var nameLabel = new UITK.Label(username);
+            nameLabel.style.fontSize = 13;
+            nameLabel.style.color = TextPrimary;
+            nameLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
+            nameLabel.style.flexGrow = 1; nameLabel.style.flexShrink = 1; nameLabel.style.minWidth = 0;
+            ForceUIFont(nameLabel);
+            row.Add(nameLabel);
+
+            var invite = new UITK.Button();
+            invite.text = "INVITE";
+            invite.style.height = 26;
+            invite.style.minWidth = 90; invite.style.maxWidth = 90;
+            invite.style.paddingLeft = 0; invite.style.paddingRight = 0;
+            invite.style.paddingTop = 0; invite.style.paddingBottom = 0;
+            invite.style.borderTopLeftRadius = 13; invite.style.borderTopRightRadius = 13;
+            invite.style.borderBottomLeftRadius = 13; invite.style.borderBottomRightRadius = 13;
+            SetBorderWidth(invite, 1f);
+            SetBorderColor(invite, Accent);
+            invite.style.backgroundColor = new UITK.StyleColor(AccentDim);
+            invite.style.color = TextPrimary;
+            invite.style.unityFontStyleAndWeight = FontStyle.Bold;
+            invite.style.fontSize = 11;
+            invite.style.letterSpacing = 2;
+            invite.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            invite.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+            ForceUIFont(invite);
+            AddButtonFlash(invite);
+            ulong clientIdSnapshot = clientId;
+            var clickHandler = _pickerOnInviteClick;
+            bool isLobbyMode = _pickerIsLobbyMode;
+            invite.clicked += () =>
+            {
+                try { clickHandler?.Invoke(clientIdSnapshot, username); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Picker invite handler threw: " + ex.Message); }
+                HideDuelPickerModal();
+                // Lobby mode keeps the F1 menu open so the host watches
+                // the queue refresh in the side panel.  Legacy mode hides
+                // the F1 menu (the player teleports immediately on accept).
+                if (!isLobbyMode) HideUI();
+            };
+            row.Add(invite);
+            return row;
         }
 
         // Restyle the pill on a single row to its current START/STOP state.
@@ -2106,6 +2858,15 @@ namespace MyPuckMod.UI
                 // matches what the server just did.
                 if (wasActive && hasStop)
                 {
+                    // Lobby stop = leave (server cancels if host).
+                    if (TryGetLobbyKindForStopSentinel(stopCommand, out var stopKind))
+                    {
+                        SendLobbyAction(2, stopKind, 0);
+                        _activityActive[rowIndex] = false;
+                        StyleActivityPill(pill, rowIndex);
+                        return;
+                    }
+
                     try { Net.OpenWorldNetworkSync.SendCommandToServer(stopCommand); }
                     catch (Exception ex) { Debug.LogWarning("[OWP] Activity stop send failed: " + ex.Message); }
 
@@ -2114,6 +2875,29 @@ namespace MyPuckMod.UI
 
                     if (stopCommand == "/clearobjects")
                         ResetPropRowsOnClearObjects();
+                    return;
+                }
+
+                // Lobby START sentinels — open the activity's lobby
+                // and auto-expand the side panel so the host can
+                // immediately invite players.  Server-side
+                // ActivityLobby.Open rejects (with a chat feedback) if
+                // a lobby of that kind is already open.
+                if (TryGetLobbyKindForOpenSentinel(command, out var openKind))
+                {
+                    SendLobbyAction(0, openKind, 0);
+                    ExpandLobbyPanel();
+                    return;
+                }
+
+                // Target-picker sentinel — open the EASY/MEDIUM/HARD
+                // modal instead of dispatching anything to the server.
+                // The modal sends the actual /targetX command on
+                // selection; ActivityHud's state-change then flips this
+                // row's pill to STOP via SyncActivityRowsFromHud.
+                if (command == TARGET_PICKER_SENTINEL)
+                {
+                    ShowTargetDifficultyModal();
                     return;
                 }
 
@@ -2150,20 +2934,27 @@ namespace MyPuckMod.UI
         }
 
         // Called from ActivityHud.OnStateChanged.  Walks the target rows
-        // (those with a TargetVariant tag) and aligns their active flag
-        // with whether the HUD is currently showing that variant — so a
-        // target session that auto-expires (5-min timer) or is ended by a
-        // server-side teardown flips the button back to START without the
-        // user having to click STOP.
+        // (those with a TargetVariants tag) and aligns their active flag
+        // with whether the HUD is currently showing any of the listed
+        // variants — so a target session that auto-expires (5-min timer)
+        // or is ended by a server-side teardown flips the button back to
+        // START without the user having to click STOP.
         internal void SyncActivityRowsFromHud()
         {
             if (_activityActive == null || _activityPills == null) return;
             string hudLabel = UI.ActivityHud.Instance != null ? UI.ActivityHud.Instance.ActiveLabel : null;
             for (int i = 0; i < ACTIVITY_BUTTONS.Length; i++)
             {
-                string variant = ACTIVITY_BUTTONS[i].TargetVariant;
-                if (string.IsNullOrEmpty(variant)) continue;
-                bool shouldBeActive = hudLabel != null && hudLabel == variant;
+                string[] variants = ACTIVITY_BUTTONS[i].TargetVariants;
+                if (variants == null || variants.Length == 0) continue;
+                bool shouldBeActive = false;
+                if (!string.IsNullOrEmpty(hudLabel))
+                {
+                    for (int v = 0; v < variants.Length; v++)
+                    {
+                        if (variants[v] == hudLabel) { shouldBeActive = true; break; }
+                    }
+                }
                 if (_activityActive[i] == shouldBeActive) continue;
                 _activityActive[i] = shouldBeActive;
                 if (_activityPills[i] != null) StyleActivityPill(_activityPills[i], i);

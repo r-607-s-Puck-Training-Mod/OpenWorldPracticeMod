@@ -31,9 +31,51 @@ namespace MyPuckMod
         GameObject platformsPrefab;
         GameObject platformTPrefab;
         GameObject theatreVideoScreenPrefab;
+        // Dartboard minigame.  Used to live inside the platform prefab so it
+        // spawned automatically with the rest of the world geometry; asset
+        // dev split it out (May 2026) so we load and instantiate it
+        // separately on top of the platform spawn.  Server side carries the
+        // colliders + DartBoardSticker (sticks pucks on contact); client
+        // side is render-only.
+        GameObject dartBoardPrefab;
+
+        // Tracked server-side dartboard instance.  Set when
+        // SpawnOpenWorldServerSide instantiates the prefab; cleared in
+        // TeardownOpenWorldInstance.  Used by DartsDuel to compute a
+        // throwing spot for the auto-teleport on accept.  Static
+        // because DartsDuel is a static manager and needs to find the
+        // dartboard without going through the singleton (avoids a
+        // tighter coupling than necessary).
+        public static GameObject DartBoardServerObj;
+
+        // Time-trial course pieces — three trigger prefabs the artist
+        // ships in the bundle.  QueueArea = start line, CheckPoint =
+        // mandatory mid-course gate, FinishLine = end gate.  Spawned
+        // server-side as triggers with TimeTrialTrigger components
+        // routing OnTriggerEnter to TimeTrial.* state-machine hooks.
+        // Always present once the open world is up; only "active"
+        // (i.e. mutate state) while TimeTrial.IsActive.
+        GameObject queueAreaPrefab;
+        GameObject checkPointPrefab;
+        GameObject finishLinePrefab;
+        public static GameObject QueueAreaServerObj;
+        public static GameObject CheckPointServerObj;
+        public static GameObject FinishLineServerObj;
+
+        // Optional "Lights.prefab" from the bundle — when present,
+        // ApplyOpenWorldClientSide instantiates it instead of running
+        // SpawnSunLight, so the user can author lighting in Unity
+        // (Directional / Point / Spot / lightmaps / probes) and iterate
+        // without touching code.  Absent ⇒ fall back to the hardcoded
+        // warm directional sun.
+        GameObject lightsPrefab;
 
         // ── Open world tracking ────────────────────────────────────────
         private GameObject sunLightObject;
+        // Spawned client-side instance of lightsPrefab (when present).
+        // Mirrors sunLightObject's lifecycle — cleaned up in
+        // ApplyReturnClientSide / CleanupLocalOpenWorldVisuals.
+        private GameObject lightsObject;
         // Spawned game objects we own and clean up.  We split these so that
         // /co (clear) doesn't accidentally tear down the open world for
         // remote players still standing in it.
@@ -338,6 +380,12 @@ namespace MyPuckMod
             // re-trying registration each frame until it succeeds.
             OpenWorldNetworkSync.EnsureRegistered();
 
+            // Time trial state machine tick — checks the 5-min DNF
+            // timer, lost-puck per-participant, and broadcasts the HUD
+            // at HudBroadcastInterval cadence.  Server-only; no-op when
+            // no trial is running.
+            if (Net.NetworkRoles.IsServer) TimeTrial.Update_Server();
+
             // Drive the post-spawn retry window for the theatre video screen,
             // in case another mod / base-game subsystem creates the screen
             // GameObject a few frames after our open-world spawn.  Cheap and
@@ -393,13 +441,50 @@ namespace MyPuckMod
                 ApplyPropDespawnClientSide(id);
             }
 
-            // Per-player HUD activity updates (target sessions etc).  CMM
-            // delivered on the network thread; apply on the main thread so
-            // the ActivityHud's UI writes are safe.
+            // Per-player HUD activity updates (target sessions, darts
+            // duel scores).  CMM delivered on the network thread; apply
+            // on the main thread so the ActivityHud's UI writes are safe.
             while (OpenWorldNetworkSync.PendingActivities.Count > 0)
             {
                 var a = OpenWorldNetworkSync.PendingActivities.Dequeue();
-                OpenWorldNetworkSync.ApplyActivityLocally(a.Begin, a.Label, a.DurationSeconds);
+                switch (a.Kind)
+                {
+                    case OpenWorldNetworkSync.ActivityKind.Begin:
+                        OpenWorldNetworkSync.ApplyActivityLocally(true,  a.Label, a.DurationSeconds);
+                        break;
+                    case OpenWorldNetworkSync.ActivityKind.End:
+                        OpenWorldNetworkSync.ApplyActivityLocally(false, null,    0f);
+                        break;
+                    case OpenWorldNetworkSync.ActivityKind.ScoreDisplay:
+                        OpenWorldNetworkSync.ApplyScoreActivityLocally(a.Label, a.TimeLine);
+                        break;
+                }
+            }
+
+            // Darts challenge popup show/hide events.  Same main-thread
+            // deferral as the Activity drain — the OWPUI VisualElement
+            // writes aren't safe off-thread.
+            while (OpenWorldNetworkSync.PendingDartsPopups.Count > 0)
+            {
+                var p = OpenWorldNetworkSync.PendingDartsPopups.Dequeue();
+                OpenWorldNetworkSync.ApplyDartsChallengePopupLocally(p.Open, p.ChallengerName);
+            }
+
+            // Lobby invite popup show/hide.  Same main-thread deferral.
+            while (OpenWorldNetworkSync.PendingLobbyInvites.Count > 0)
+            {
+                var inv = OpenWorldNetworkSync.PendingLobbyInvites.Dequeue();
+                var ui = UI.OWPUI.Instance;
+                if (ui == null) continue;
+                if (inv.Open) ui.ShowLobbyInvitePopup((MyPuckMod.Lobby.LobbyKind)inv.Kind, inv.HostName);
+                else          ui.HideLobbyInvitePopup();
+            }
+
+            // Lobby snapshot updates — decode + UI refresh on main thread.
+            while (OpenWorldNetworkSync.PendingLobbySnapshots.Count > 0)
+            {
+                var buf = OpenWorldNetworkSync.PendingLobbySnapshots.Dequeue();
+                OpenWorldNetworkSync.ApplyLobbySnapshotMainThread(buf);
             }
 
             // Drain config-preset broadcasts on the main thread — Transform

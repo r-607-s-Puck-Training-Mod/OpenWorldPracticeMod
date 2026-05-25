@@ -136,6 +136,33 @@ namespace MyPuckMod
                 // assets/openworld/theatre/theatrevideoscreen.prefab in the bundle).
                 if (assetName.Contains("theatrevideoscreen") && asset.EndsWith(".prefab"))
                     theatreVideoScreenPrefab = bundle.LoadAsset<GameObject>(asset);
+
+                // Standalone DartBoardMinigame prefab.  Extracted from the
+                // platform prefab in May 2026.  Matched on the substring so
+                // it survives "DartBoard.prefab", "DartBoardMinigame.prefab",
+                // or any future variant the artist authors.
+                if (assetName.Contains("dartboard") && asset.EndsWith(".prefab"))
+                    dartBoardPrefab = bundle.LoadAsset<GameObject>(asset);
+
+                // Time-trial gates.  Substring match + .prefab guard so
+                // the three trigger pieces ("QueueArea", "CheckPoint",
+                // "FinishLine") are picked up regardless of how the
+                // artist namespaced them.
+                if (assetName.Contains("queuearea") && asset.EndsWith(".prefab"))
+                    queueAreaPrefab = bundle.LoadAsset<GameObject>(asset);
+                if (assetName.Contains("checkpoint") && asset.EndsWith(".prefab"))
+                    checkPointPrefab = bundle.LoadAsset<GameObject>(asset);
+                if (assetName.Contains("finishline") && asset.EndsWith(".prefab"))
+                    finishLinePrefab = bundle.LoadAsset<GameObject>(asset);
+
+                // Optional Lights.prefab.  Exact filename match (not
+                // Contains) so it can't accidentally bind to something
+                // like "platformlights" — the lighting hierarchy is
+                // authoritative for the client-side scene lights so we
+                // want a deliberate opt-in.  Absent ⇒ the hardcoded
+                // SpawnSunLight runs instead (see ApplyOpenWorldClientSide).
+                if (assetName == "lights" && asset.EndsWith(".prefab"))
+                    lightsPrefab = bundle.LoadAsset<GameObject>(asset);
             }
         }
     }

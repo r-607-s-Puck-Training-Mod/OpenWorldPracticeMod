@@ -26,6 +26,11 @@ namespace MyPuckMod.Net
         Target        = 5,
         CGate         = 6,
         NCGate        = 7,
+        // DartMarker is a CMM-only synthetic prop — no bundle prefab.
+        // The client builds the visual procedurally (small owner-tinted
+        // sphere) inside ApplyPropSpawnClientSide.  Used by
+        // DartBoardSticker to leave a per-hit marker on the dartboard.
+        DartMarker    = 8,
     }
 
     public static class OpenWorldNetworkSync
@@ -90,6 +95,30 @@ namespace MyPuckMod.Net
         // OWPMOD/Cmd's chat-style /owp_config because the payload is too
         // big for a chat command argument (~50 floats).
         private const string CMM_CUSTOM_CONFIG     = "OWPMOD/CustomConfig";
+        // Server → single client: open / close the "you've been challenged
+        // to darts" popup in the top-right of the screen.  Doesn't take
+        // input control away — the recipient keeps playing, can press Y
+        // to accept or N to decline, or click the buttons if their cursor
+        // is unlocked (e.g. while F1 is open).  Payload:
+        //   byte kind (0 = close, 1 = open),
+        //   ushort labelLen + utf8 challenger name (open only).
+        private const string CMM_DARTS_CHALLENGE   = "OWPMOD/DartsChallengePopup";
+        // Server → all clients: full snapshot of every open activity
+        // lobby (host, members).  Sent on every state change; UI listens
+        // and re-renders.  Compact format, but always full-snapshot
+        // (deltas aren't worth the complexity for ≤4 lobbies × ≤4 members).
+        private const string CMM_LOBBY_SNAP        = "OWPMOD/LobbySnap";
+        // Client → server: lobby action.  Payload: byte op, byte kind,
+        // ulong targetId (only used for op=Invite, otherwise 0).
+        // Ops: 0=Open, 1=Join, 2=Leave, 3=Cancel, 4=Launch, 5=Invite,
+        //      6=AcceptInvite, 7=DeclineInvite.
+        private const string CMM_LOBBY_ACTION      = "OWPMOD/LobbyAction";
+        // Server → single client: open/close the "you've been invited
+        // to <activity>" popup.  Same shape as DartsChallenge popup but
+        // carries the LobbyKind so the popup can route Accept/Decline
+        // back to the right lobby.  Payload: byte open, byte kind,
+        // ulong hostId, ushort hostNameLen + utf8.
+        private const string CMM_LOBBY_INVITE      = "OWPMOD/LobbyInvite";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -230,8 +259,12 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_ADMIN_STATUS,     OnAdminStatusMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CONFIG_PRESET,    OnConfigPresetMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CUSTOM_CONFIG,    OnCustomConfigMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_DARTS_CHALLENGE,  OnDartsChallengePopupMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_LOBBY_SNAP,       OnLobbySnapMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_LOBBY_ACTION,     OnLobbyActionMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_LOBBY_INVITE,     OnLobbyInviteMessage);
                     _registered = true;
-                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks/AdminStatus/ConfigPreset/CustomConfig).");
+                    Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks/AdminStatus/ConfigPreset/CustomConfig/DartsChallenge/Lobby).");
                 }
                 catch (Exception ex)
                 {
@@ -289,7 +322,16 @@ namespace MyPuckMod.Net
             // singleton swap (main menu → new server → another server) re-binds
             // to the fresh NM instead of leaving the callback dangling on a
             // recycled one.
-            if (nm.IsClient && (_nmForDisconnectCallback != nm || !_disconnectCallbackHooked))
+            // Hook the disconnect callback on EITHER server or client.
+            // The original gate (nm.IsClient only) covered the local-
+            // client ModPresence teardown path; dedicated servers were
+            // missed.  Adding nm.IsServer too means DartsDuel's
+            // auto-cancel on duellist disconnect fires on dedicated
+            // servers as well — the OnClientDisconnect_Local handler
+            // routes server-side disconnects to DartsDuel and local-
+            // client disconnects to ModPresence.Deactivate.
+            if ((nm.IsClient || nm.IsServer)
+                && (_nmForDisconnectCallback != nm || !_disconnectCallbackHooked))
             {
                 UnhookDisconnectCallback();
                 try
@@ -385,6 +427,10 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_ADMIN_STATUS);
                 _cmm.UnregisterNamedMessageHandler(CMM_CONFIG_PRESET);
                 _cmm.UnregisterNamedMessageHandler(CMM_CUSTOM_CONFIG);
+                _cmm.UnregisterNamedMessageHandler(CMM_DARTS_CHALLENGE);
+                _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_SNAP);
+                _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_ACTION);
+                _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_INVITE);
             }
             catch { }
             _registered = false;
@@ -417,6 +463,21 @@ namespace MyPuckMod.Net
         {
             var nm = NetworkManager.Singleton;
             if (nm == null) return;
+
+            // Server-side: NGO fires this callback on the server for any
+            // remote client that disconnects.  Notify DartsDuel so an
+            // in-flight duel auto-cancels rather than stranding the
+            // surviving player waiting for a vanished opponent's turn.
+            if (nm.IsServer)
+            {
+                try { DartsDuel.OnClientDisconnect(clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] DartsDuel.OnClientDisconnect threw: " + ex.Message); }
+                try { TimeTrial.OnClientDisconnect(clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] TimeTrial.OnClientDisconnect threw: " + ex.Message); }
+                try { MyPuckMod.Lobby.ActivityLobby.OnClientDisconnect(clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] ActivityLobby.OnClientDisconnect threw: " + ex.Message); }
+            }
+
             // Only deactivate when the LOCAL client is the one disconnecting.
             // On a server, this callback also fires for remote clients leaving —
             // we don't care about those for ModPresence.
@@ -898,14 +959,67 @@ namespace MyPuckMod.Net
             }
         }
 
+        /// <summary>
+        /// Score-display variant of <see cref="SendActivityToClient"/>.
+        /// Two strings (phase text + time text) written verbatim into
+        /// the HUD labels — no 3-2-1-GO countdown, no auto-decrementing
+        /// MM:SS clock.  Used by DartsDuel.BroadcastStateHud so per-dart
+        /// score updates don't keep restarting the target-session
+        /// countdown.
+        /// </summary>
+        public static void SendScoreActivityToClient(ulong clientId, string phaseText, string timeText)
+        {
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
+            {
+                ApplyScoreActivityLocally(phaseText, timeText);
+                return;
+            }
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                byte[] phaseBytes = string.IsNullOrEmpty(phaseText)
+                    ? System.Array.Empty<byte>()
+                    : System.Text.Encoding.UTF8.GetBytes(phaseText);
+                byte[] timeBytes  = string.IsNullOrEmpty(timeText)
+                    ? System.Array.Empty<byte>()
+                    : System.Text.Encoding.UTF8.GetBytes(timeText);
+
+                // 1 (kind=2) + 2 (phaseLen) + N + 2 (timeLen) + M bytes.
+                int size = 1 + 2 + phaseBytes.Length + 2 + timeBytes.Length;
+                var writer = new FastBufferWriter(size, Allocator.Temp, 512);
+                try
+                {
+                    writer.WriteValueSafe((byte)2);  // score-display kind
+                    writer.WriteValueSafe((ushort)phaseBytes.Length);
+                    for (int i = 0; i < phaseBytes.Length; i++)
+                        writer.WriteValueSafe(phaseBytes[i]);
+                    writer.WriteValueSafe((ushort)timeBytes.Length);
+                    for (int i = 0; i < timeBytes.Length; i++)
+                        writer.WriteValueSafe(timeBytes[i]);
+                    cmm.SendNamedMessage(CMM_ACTIVITY, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendScoreActivityToClient failed: " + ex.Message);
+            }
+        }
+
         // Drained on the client side from PuckAttackBehaviour.Update so
         // ActivityHud writes happen on the main thread (CMM callbacks
-        // arrive on a network thread).
+        // arrive on a network thread).  Kind distinguishes the three
+        // wire formats: end, begin (countdown), score-display.
+        public enum ActivityKind : byte { End = 0, Begin = 1, ScoreDisplay = 2 }
         public struct PendingActivity
         {
-            public bool   Begin;
+            public ActivityKind Kind;
             public string Label;
             public float  DurationSeconds;
+            public string TimeLine;          // score-display only
         }
         public static readonly System.Collections.Generic.Queue<PendingActivity> PendingActivities
             = new System.Collections.Generic.Queue<PendingActivity>();
@@ -915,7 +1029,23 @@ namespace MyPuckMod.Net
             if (NetworkRoles.IsServer) return; // host path uses ApplyActivityLocally
             try
             {
-                reader.ReadValueSafe(out byte kind);
+                reader.ReadValueSafe(out byte kindByte);
+                if (kindByte == 2)
+                {
+                    // Score-display: phase string + time string, no duration.
+                    string phase = ReadStringFrom(reader);
+                    string time  = ReadStringFrom(reader);
+                    PendingActivities.Enqueue(new PendingActivity
+                    {
+                        Kind      = ActivityKind.ScoreDisplay,
+                        Label     = phase,
+                        TimeLine  = time,
+                    });
+                    return;
+                }
+
+                // Legacy begin/end wire format: byte kind, float duration,
+                // ushort labelLen + bytes.
                 reader.ReadValueSafe(out float duration);
                 reader.ReadValueSafe(out ushort labelLen);
                 string label = "";
@@ -928,7 +1058,7 @@ namespace MyPuckMod.Net
                 }
                 PendingActivities.Enqueue(new PendingActivity
                 {
-                    Begin           = kind == 1,
+                    Kind            = kindByte == 1 ? ActivityKind.Begin : ActivityKind.End,
                     Label           = label,
                     DurationSeconds = duration,
                 });
@@ -939,6 +1069,18 @@ namespace MyPuckMod.Net
             }
         }
 
+        // Helper: read a ushort length-prefixed UTF8 string from a
+        // FastBufferReader.  Returns "" for zero-length payloads.
+        private static string ReadStringFrom(FastBufferReader reader)
+        {
+            reader.ReadValueSafe(out ushort len);
+            if (len == 0) return "";
+            var bytes = new byte[len];
+            for (int i = 0; i < len; i++)
+                reader.ReadValueSafe(out bytes[i]);
+            return System.Text.Encoding.UTF8.GetString(bytes);
+        }
+
         // Local-apply helper used by both the host short-circuit (above)
         // and the client drain path (PuckAttackBehaviour.Update).
         internal static void ApplyActivityLocally(bool begin, string label, float durationSeconds)
@@ -946,6 +1088,12 @@ namespace MyPuckMod.Net
             UI.ActivityHud.EnsureCreated();
             if (begin) UI.ActivityHud.Instance?.BeginActivity(label, durationSeconds);
             else        UI.ActivityHud.Instance?.EndActivity();
+        }
+
+        internal static void ApplyScoreActivityLocally(string phaseText, string timeText)
+        {
+            UI.ActivityHud.EnsureCreated();
+            UI.ActivityHud.Instance?.BeginScoreActivity(phaseText, timeText);
         }
 
         /// <summary>Server: tell every client to destroy their visual props.</summary>
@@ -1298,6 +1446,102 @@ namespace MyPuckMod.Net
             Debug.Log("[OWP] Sent local Custom preset values on join.");
         }
 
+        // ────────────────────────────────────────────────────────────────
+        // Darts challenge popup — server → single client.
+        // ────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Server → <paramref name="clientId"/>: open or close the
+        /// top-right "challenged to darts" popup on that client.
+        /// Doesn't take input control away — recipient keeps playing,
+        /// can press Y to accept / N to decline, or click the popup
+        /// buttons if their cursor is unlocked.  Host short-circuits
+        /// to the local OWPUI directly (CMM doesn't loop back to self).
+        /// </summary>
+        public static void SendDartsChallengePopupToClient(ulong clientId, bool open, string challengerName)
+        {
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
+            {
+                ApplyDartsChallengePopupLocally(open, challengerName);
+                return;
+            }
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                byte[] labelBytes = string.IsNullOrEmpty(challengerName)
+                    ? System.Array.Empty<byte>()
+                    : System.Text.Encoding.UTF8.GetBytes(challengerName);
+
+                int size = 1 + 2 + labelBytes.Length;
+                var writer = new FastBufferWriter(size, Allocator.Temp, 256);
+                try
+                {
+                    writer.WriteValueSafe(open ? (byte)1 : (byte)0);
+                    ushort len = (ushort)labelBytes.Length;
+                    writer.WriteValueSafe(len);
+                    for (int i = 0; i < labelBytes.Length; i++)
+                        writer.WriteValueSafe(labelBytes[i]);
+                    cmm.SendNamedMessage(CMM_DARTS_CHALLENGE, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendDartsChallengePopupToClient failed: " + ex.Message);
+            }
+        }
+
+        // Pending popup state drained on the main thread by
+        // PuckAttackBehaviour.Update.  Two structs would be overkill;
+        // the open-flag + name pair captures both open and close cases.
+        public struct PendingDartsChallengePopup
+        {
+            public bool   Open;
+            public string ChallengerName;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingDartsChallengePopup> PendingDartsPopups
+            = new System.Collections.Generic.Queue<PendingDartsChallengePopup>();
+
+        private static void OnDartsChallengePopupMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return; // host short-circuits via ApplyDartsChallengePopupLocally
+            try
+            {
+                reader.ReadValueSafe(out byte kind);
+                reader.ReadValueSafe(out ushort labelLen);
+                string name = "";
+                if (labelLen > 0)
+                {
+                    var bytes = new byte[labelLen];
+                    for (int i = 0; i < labelLen; i++)
+                        reader.ReadValueSafe(out bytes[i]);
+                    name = System.Text.Encoding.UTF8.GetString(bytes);
+                }
+                PendingDartsPopups.Enqueue(new PendingDartsChallengePopup
+                {
+                    Open           = kind == 1,
+                    ChallengerName = name,
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnDartsChallengePopupMessage decode failed: " + ex.Message);
+            }
+        }
+
+        // Local-apply for the host case (no CMM loop-back).  Also used
+        // by the client-side drain in PuckAttackBehaviour.Update.
+        internal static void ApplyDartsChallengePopupLocally(bool open, string challengerName)
+        {
+            var ui = UI.OWPUI.Instance;
+            if (ui == null) return;
+            if (open) ui.ShowChallengePopup(challengerName);
+            else      ui.HideChallengePopup();
+        }
+
         private static bool TryGetServerCmm(out CustomMessagingManager cmm, out NetworkManager nm)
         {
             cmm = null;
@@ -1307,6 +1551,368 @@ namespace MyPuckMod.Net
 
             cmm = nm.CustomMessagingManager;
             return cmm != null;
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // Lobby messages (server ↔ clients)
+        // ─────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Lobby snapshot mirror, populated client-side from
+        /// <see cref="OnLobbySnapMessage"/>.  UI reads this to render
+        /// the side panel.  Server keeps the authoritative state in
+        /// <see cref="MyPuckMod.Lobby.ActivityLobby"/>; this is just a
+        /// readonly mirror — clients never mutate it directly.
+        /// </summary>
+        public struct LobbyMember
+        {
+            public ulong  ClientId;
+            public string Name;
+        }
+        public struct LobbySnapshot
+        {
+            public byte         Kind;       // LobbyKind enum value
+            public ulong        HostId;
+            public string       HostName;
+            public LobbyMember[] Members;
+        }
+        public static LobbySnapshot[] LobbySnapshots = System.Array.Empty<LobbySnapshot>();
+        public static event System.Action OnLobbySnapshotChanged;
+
+        // Pending invite popup queued for the next main-thread tick (CMM
+        // callbacks may not be on the main thread).  Drained in
+        // PuckAttackBehaviour.Update.
+        public struct PendingLobbyInvite
+        {
+            public bool   Open;
+            public byte   Kind;
+            public ulong  HostId;
+            public string HostName;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingLobbyInvite> PendingLobbyInvites
+            = new System.Collections.Generic.Queue<PendingLobbyInvite>();
+
+        // CMM handlers may run off the main thread; UI Toolkit mutations
+        // aren't safe there.  OnLobbySnapMessage enqueues the raw bytes
+        // and PuckAttackBehaviour.Update drains them on the main thread.
+        public static readonly System.Collections.Generic.Queue<byte[]> PendingLobbySnapshots
+            = new System.Collections.Generic.Queue<byte[]>();
+
+        /// <summary>
+        /// Server: build the current snapshot from
+        /// <see cref="MyPuckMod.Lobby.ActivityLobby"/> and broadcast to
+        /// every connected client.  Also applies locally on a host
+        /// (CMM does not loop back to the sender).
+        /// </summary>
+        public static void BroadcastLobbySnapshot()
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer) return;
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+
+            byte[] payload = EncodeLobbySnapshot();
+            if (payload == null) return;
+
+            // Apply locally FIRST so the server-side / host UI cache
+            // updates regardless of what's in ConnectedClientsList.
+            // CMM doesn't loop back to self; if we relied on the loop
+            // below to hit the host's own clientId, a transient
+            // singleton swap or empty client list would drop the
+            // host's own snapshot silently.  That was the "I queued
+            // but the side panel still says No lobbies open" bug.
+            try { DecodeAndApplyLobbySnapshot(payload); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] Lobby local apply failed: " + ex.Message); }
+
+            // Then send to every remote client.
+            try
+            {
+                foreach (var client in nm.ConnectedClientsList)
+                {
+                    if (client == null) continue;
+                    ulong cid = client.ClientId;
+                    if (nm.IsHost && cid == nm.LocalClientId) continue; // already applied
+                    var writer = new FastBufferWriter(payload.Length, Allocator.Temp, payload.Length);
+                    try
+                    {
+                        for (int i = 0; i < payload.Length; i++) writer.WriteValueSafe(payload[i]);
+                        cmm.SendNamedMessage(CMM_LOBBY_SNAP, cid, writer);
+                    }
+                    finally { writer.Dispose(); }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastLobbySnapshot failed: " + ex.Message);
+            }
+        }
+
+        private static byte[] EncodeLobbySnapshot()
+        {
+            var open = new System.Collections.Generic.List<MyPuckMod.Lobby.ActivityLobby.State>();
+            foreach (var s in MyPuckMod.Lobby.ActivityLobby.AllOpen()) open.Add(s);
+
+            using (var ms = new System.IO.MemoryStream())
+            {
+                ms.WriteByte((byte)open.Count);
+                foreach (var s in open)
+                {
+                    ms.WriteByte((byte)s.Kind);
+                    WriteUlong(ms, s.HostId);
+                    WriteShortString(ms, s.HostName);
+                    ms.WriteByte((byte)s.Members.Count);
+                    for (int i = 0; i < s.Members.Count; i++)
+                    {
+                        WriteUlong(ms, s.Members[i]);
+                        string nm = i < s.MemberNames.Count ? s.MemberNames[i] : "";
+                        WriteShortString(ms, nm);
+                    }
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private static void WriteUlong(System.IO.MemoryStream ms, ulong v)
+        {
+            for (int i = 0; i < 8; i++) ms.WriteByte((byte)((v >> (i * 8)) & 0xFF));
+        }
+
+        private static ulong ReadUlong(System.IO.MemoryStream ms)
+        {
+            ulong v = 0;
+            for (int i = 0; i < 8; i++) v |= (ulong)ms.ReadByte() << (i * 8);
+            return v;
+        }
+
+        private static void WriteShortString(System.IO.MemoryStream ms, string s)
+        {
+            byte[] bytes = string.IsNullOrEmpty(s) ? Array.Empty<byte>()
+                                                    : System.Text.Encoding.UTF8.GetBytes(s);
+            ushort len = (ushort)Math.Min(bytes.Length, ushort.MaxValue);
+            ms.WriteByte((byte)(len & 0xFF));
+            ms.WriteByte((byte)((len >> 8) & 0xFF));
+            ms.Write(bytes, 0, len);
+        }
+
+        private static string ReadShortString(System.IO.MemoryStream ms)
+        {
+            int lo = ms.ReadByte(); int hi = ms.ReadByte();
+            int len = lo | (hi << 8);
+            if (len <= 0) return "";
+            byte[] buf = new byte[len];
+            int read = ms.Read(buf, 0, len);
+            return System.Text.Encoding.UTF8.GetString(buf, 0, read);
+        }
+
+        private static void OnLobbySnapMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return; // host applies locally
+            try
+            {
+                int sz = reader.Length;
+                byte[] buf = new byte[sz];
+                for (int i = 0; i < sz; i++) reader.ReadValueSafe(out buf[i]);
+                // Defer to main thread — UI Toolkit mutations from the
+                // network thread silently corrupt the visual tree.
+                PendingLobbySnapshots.Enqueue(buf);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnLobbySnapMessage decode failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Public wrapper for <see cref="DecodeAndApplyLobbySnapshot"/>
+        /// drained from the main-thread queue in
+        /// <c>PuckAttackBehaviour.Update</c>.
+        /// </summary>
+        public static void ApplyLobbySnapshotMainThread(byte[] payload)
+            => DecodeAndApplyLobbySnapshot(payload);
+
+        private static void DecodeAndApplyLobbySnapshot(byte[] payload)
+        {
+            try
+            {
+                using (var ms = new System.IO.MemoryStream(payload))
+                {
+                    int count = ms.ReadByte();
+                    if (count < 0) count = 0;
+                    var arr = new LobbySnapshot[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        var snap = new LobbySnapshot();
+                        snap.Kind     = (byte)ms.ReadByte();
+                        snap.HostId   = ReadUlong(ms);
+                        snap.HostName = ReadShortString(ms);
+                        int mc = ms.ReadByte();
+                        if (mc < 0) mc = 0;
+                        snap.Members = new LobbyMember[mc];
+                        for (int j = 0; j < mc; j++)
+                        {
+                            snap.Members[j] = new LobbyMember
+                            {
+                                ClientId = ReadUlong(ms),
+                                Name     = ReadShortString(ms),
+                            };
+                        }
+                        arr[i] = snap;
+                    }
+                    LobbySnapshots = arr;
+                }
+                try { OnLobbySnapshotChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OnLobbySnapshotChanged threw: " + ex.Message); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] DecodeAndApplyLobbySnapshot failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Client: send a lobby action (open / join / leave / etc.) to
+        /// the server.  On a host this short-circuits directly into
+        /// ActivityLobby so the UI doesn't need a separate server-side
+        /// code path.
+        /// </summary>
+        public static void SendLobbyActionToServer(byte op, byte kind, ulong targetId)
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null) return;
+
+            if (nm.IsServer)
+            {
+                // Host case: dispatch directly with the local client id.
+                ApplyLobbyActionServerSide(nm.LocalClientId, op, kind, targetId);
+                return;
+            }
+
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+            try
+            {
+                int size = 1 + 1 + 8;
+                var writer = new FastBufferWriter(size, Allocator.Temp, size);
+                try
+                {
+                    writer.WriteValueSafe(op);
+                    writer.WriteValueSafe(kind);
+                    writer.WriteValueSafe(targetId);
+                    cmm.SendNamedMessage(CMM_LOBBY_ACTION, NetworkManager.ServerClientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendLobbyActionToServer failed: " + ex.Message);
+            }
+        }
+
+        private static void OnLobbyActionMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (!NetworkRoles.IsServer) return;
+            try
+            {
+                reader.ReadValueSafe(out byte op);
+                reader.ReadValueSafe(out byte kind);
+                reader.ReadValueSafe(out ulong targetId);
+                ApplyLobbyActionServerSide(senderId, op, kind, targetId);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnLobbyActionMessage decode failed: " + ex.Message);
+            }
+        }
+
+        private static void ApplyLobbyActionServerSide(ulong senderId, byte op, byte kind, ulong targetId)
+        {
+            var k = (MyPuckMod.Lobby.LobbyKind)kind;
+            switch (op)
+            {
+                case 0: MyPuckMod.Lobby.ActivityLobby.Open(k, senderId);           break;
+                case 1: MyPuckMod.Lobby.ActivityLobby.Join(k, senderId);           break;
+                case 2: MyPuckMod.Lobby.ActivityLobby.Leave(k, senderId);          break;
+                case 3: MyPuckMod.Lobby.ActivityLobby.Cancel(k, senderId);         break;
+                case 4: MyPuckMod.Lobby.ActivityLobby.Launch(k, senderId);         break;
+                case 5: MyPuckMod.Lobby.ActivityLobby.Invite(k, senderId, targetId); break;
+                case 6: MyPuckMod.Lobby.ActivityLobby.AcceptInvite(k, senderId);   break;
+                case 7: MyPuckMod.Lobby.ActivityLobby.DeclineInvite(k, senderId);  break;
+                default:
+                    Debug.LogWarning("[OWP] Unknown lobby action op: " + op);
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// Server → single client: open/close the lobby invite popup.
+        /// Host short-circuits to the local UI.  When <paramref name="open"/>
+        /// is true the popup shows "&lt;HostName&gt; invited you to
+        /// &lt;Kind.DisplayName()&gt;" with Accept/Decline buttons.
+        /// </summary>
+        public static void SendLobbyInviteToClient(ulong clientId, bool open,
+            MyPuckMod.Lobby.LobbyKind kind, ulong hostId, string hostName)
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm != null && nm.IsHost && clientId == nm.LocalClientId)
+            {
+                PendingLobbyInvites.Enqueue(new PendingLobbyInvite
+                {
+                    Open = open, Kind = (byte)kind, HostId = hostId, HostName = hostName ?? ""
+                });
+                return;
+            }
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                byte[] nameBytes = string.IsNullOrEmpty(hostName)
+                    ? Array.Empty<byte>()
+                    : System.Text.Encoding.UTF8.GetBytes(hostName);
+                int size = 1 + 1 + 8 + 2 + nameBytes.Length;
+                var writer = new FastBufferWriter(size, Allocator.Temp, size);
+                try
+                {
+                    writer.WriteValueSafe(open ? (byte)1 : (byte)0);
+                    writer.WriteValueSafe((byte)kind);
+                    writer.WriteValueSafe(hostId);
+                    writer.WriteValueSafe((ushort)nameBytes.Length);
+                    for (int i = 0; i < nameBytes.Length; i++)
+                        writer.WriteValueSafe(nameBytes[i]);
+                    cmm.SendNamedMessage(CMM_LOBBY_INVITE, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendLobbyInviteToClient failed: " + ex.Message);
+            }
+        }
+
+        private static void OnLobbyInviteMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return; // host short-circuits via PendingLobbyInvites
+            try
+            {
+                reader.ReadValueSafe(out byte openByte);
+                reader.ReadValueSafe(out byte kind);
+                reader.ReadValueSafe(out ulong hostId);
+                reader.ReadValueSafe(out ushort nameLen);
+                string name = "";
+                if (nameLen > 0)
+                {
+                    var bytes = new byte[nameLen];
+                    for (int i = 0; i < nameLen; i++) reader.ReadValueSafe(out bytes[i]);
+                    name = System.Text.Encoding.UTF8.GetString(bytes);
+                }
+                PendingLobbyInvites.Enqueue(new PendingLobbyInvite
+                {
+                    Open = openByte == 1, Kind = kind, HostId = hostId, HostName = name,
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnLobbyInviteMessage decode failed: " + ex.Message);
+            }
         }
     }
 }

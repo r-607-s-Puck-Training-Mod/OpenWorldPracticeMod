@@ -323,6 +323,13 @@ namespace MyPuckMod
             }
             spawnedObjects.Clear();
 
+            // Dart-marker tracking dict in DartBoardSticker is independent
+            // of spawnedObjects (markers go through the CMM PropSpawn path
+            // and are tracked in clientPropById on every client, including
+            // the host's own client side).  Wipe the per-owner index here
+            // so a future hit starts a fresh round count.
+            DartBoardSticker.ClearAllMarkerTracking();
+
             // Tell every remote client to drop their visual copies.
             OpenWorldNetworkSync.BroadcastPropClear();
             Debug.Log("All spawned objects cleared (+ PropClear broadcast).");
@@ -646,6 +653,17 @@ namespace MyPuckMod
         internal void ApplyPropSpawnClientSide(ushort id, Net.PropType type, Vector3 pos, Quaternion rot, float scale,
                                                  ulong ownerClientId)
         {
+            // DartMarker is synthetic — no bundle prefab.  Build the visual
+            // procedurally as a small owner-tinted sphere primitive so
+            // every player can read the board: green for their own hits,
+            // red for everyone else's.  `scale` carries the diameter in
+            // metres (set by DartBoardSticker.MarkerDiameterMeters).
+            if (type == Net.PropType.DartMarker)
+            {
+                BuildDartMarkerClientSide(id, pos, rot, scale, ownerClientId);
+                return;
+            }
+
             GameObject prefab = ResolvePropPrefab(type);
             if (prefab == null)
             {
@@ -678,6 +696,122 @@ namespace MyPuckMod
 
             clientPropObjects.Add(obj);
             if (id != 0) clientPropById[id] = obj;
+        }
+
+        // Procedural DartMarker spawn.  Tiny team-tinted sphere stamped
+        // onto the dartboard where a puck landed.  No bundle prefab, no
+        // physics — and no actual Light component either: the marker
+        // just needs to LOOK like a glow.  We do that with a URP/Unlit
+        // shader at the team-color value, which always renders at full
+        // brightness regardless of scene lighting (so the sphere reads
+        // as a self-lit ball whether it's in direct sun or shaded by
+        // the dartboard's overhang).  Tracked alongside other client
+        // props so /clearobjects + scene teardown sweep it.
+        //
+        // Materials + shader are cached statically (one Material per
+        // team color) so spawning N markers no longer allocates N
+        // Material instances that would leak after Destroy(GameObject)
+        // — Unity doesn't auto-destroy materials assigned via r.material.
+        private void BuildDartMarkerClientSide(ushort id, Vector3 pos, Quaternion rot, float diameter, ulong ownerClientId)
+        {
+            // GameObject.CreatePrimitive ships a SphereCollider we don't
+            // want (server is authoritative, and we don't want the
+            // marker to bump the puck on subsequent throws).  Destroy
+            // it immediately after creation.
+            GameObject obj = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            obj.name = "OWP_DartMarker_" + id;
+            obj.transform.position = pos;
+            obj.transform.rotation = rot;
+            float d = diameter > 0f ? diameter : 0.08f;
+            obj.transform.localScale = new Vector3(d, d, d);
+
+            var col = obj.GetComponent<Collider>();
+            if (col != null) Destroy(col);
+
+            var r = obj.GetComponent<Renderer>();
+            if (r != null)
+            {
+                PlayerTeam team = ResolveTeamForClient(ownerClientId);
+                Material shared = GetOrCreateMarkerMaterial(team);
+                if (shared != null) r.sharedMaterial = shared;
+                r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                r.receiveShadows    = false;
+            }
+
+            clientPropObjects.Add(obj);
+            if (id != 0) clientPropById[id] = obj;
+        }
+
+        // Cached URP/Unlit (or legacy Unlit/Color fallback) shader.
+        // Resolved on first marker spawn; null until then.  Cached
+        // per-process because Shader.Find is O(shader_count) and the
+        // result never changes for a given build.
+        private static Shader _markerShader;
+        // Cached marker materials per team.  Assigned via sharedMaterial
+        // so every marker of the same team points at one Material
+        // instance — Destroy(GameObject) on individual markers won't
+        // leak materials, and the dict outlives the GameObjects.
+        // Cleared by DartBoardSticker.ClearAllMarkerTracking? No —
+        // these are render-side state, not tracking state, and re-using
+        // them across rounds is the whole point.
+        private static readonly Dictionary<PlayerTeam, Material> _markerMaterials
+            = new Dictionary<PlayerTeam, Material>();
+
+        private static Material GetOrCreateMarkerMaterial(PlayerTeam team)
+        {
+            if (_markerMaterials.TryGetValue(team, out var existing) && existing != null)
+                return existing;
+
+            if (_markerShader == null)
+            {
+                _markerShader = Shader.Find("Universal Render Pipeline/Unlit");
+                if (_markerShader == null)
+                    _markerShader = Shader.Find("Unlit/Color");
+                if (_markerShader == null)
+                {
+                    Debug.LogWarning("[OWP] DartMarker: no Unlit shader found — markers will use default material (likely magenta).");
+                    return null;
+                }
+            }
+
+            Color tint = TeamColor(team);
+            // HDR-multiply to give a slight bloom-hot quality if the
+            // post-process bloom is active.
+            Color hot = new Color(tint.r * 1.4f, tint.g * 1.4f, tint.b * 1.4f, 1f);
+            var mat = new Material(_markerShader);
+            mat.name = "OWP_DartMarker_Mat_" + team;
+            // URP/Unlit uses _BaseColor; legacy unlit uses _Color.
+            // Set BOTH (HasProperty-guarded) so whichever the active
+            // shader actually reads is correctly tinted.
+            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", hot);
+            if (mat.HasProperty("_Color"))     mat.SetColor("_Color",     hot);
+            _markerMaterials[team] = mat;
+            return mat;
+        }
+
+        // Look up the marker owner's team via PlayerManager → Player.Team.
+        // Falls back to PlayerTeam.None when the player isn't resolvable
+        // (disconnected mid-clear, spectator) so a marker still gets a
+        // visible neutral colour rather than rendering pure white default.
+        private static PlayerTeam ResolveTeamForClient(ulong clientId)
+        {
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            Player p = pm != null ? pm.GetPlayerByClientId(clientId) : null;
+            return p != null ? p.Team : PlayerTeam.None;
+        }
+
+        // Colour ramp matching vanilla scoreboard tinting:
+        //   Blue → bright sky-blue
+        //   Red  → bright crimson
+        //   None → neutral grey (spectator / pre-team-select / unresolved)
+        private static Color TeamColor(PlayerTeam team)
+        {
+            switch (team)
+            {
+                case PlayerTeam.Blue: return new Color(0.45f, 0.60f, 1.00f);
+                case PlayerTeam.Red:  return new Color(1.00f, 0.45f, 0.45f);
+                default:              return new Color(0.85f, 0.85f, 0.85f);
+            }
         }
 
         // Disable / enable every renderer in the target's subtree.  Used

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using MyPuckMod.Net;
 using UnityEngine;
@@ -75,6 +76,80 @@ namespace MyPuckMod
                 {
                     t.Despawn(reportToOwner: true);
                 }
+                return;
+            }
+
+            // /darts_dump — admin diagnostic: walks the spawned
+            // dartboard's hierarchy and prints every collider's
+            // GameObject name (with duplicate counts) to the server
+            // console + chat.  Use this to build the segment → points
+            // map for named-collider scoring.  Admin gated.
+            if (command == "/darts_dump")
+            {
+                if (!IsHostOrAdmin(clientId))
+                {
+                    SendOwpFeedback("Admin or host only", clientId);
+                    return;
+                }
+                var board = DartBoardServerObj;
+                if (board == null)
+                {
+                    SendOwpFeedback("No dartboard spawned — /worldreturn first.", clientId);
+                    return;
+                }
+
+                var counts = new Dictionary<string, int>();
+                int totalColliders = 0;
+                foreach (var col in board.GetComponentsInChildren<Collider>(true))
+                {
+                    if (col == null) continue;
+                    string nm = col.gameObject.name;
+                    counts.TryGetValue(nm, out int c);
+                    counts[nm] = c + 1;
+                    totalColliders++;
+                }
+
+                Debug.Log("[OWP] /darts_dump — dartboard collider names ("
+                          + counts.Count + " unique, " + totalColliders + " total):");
+                foreach (var kvp in counts)
+                    Debug.Log("[OWP]   " + kvp.Key + " ×" + kvp.Value);
+
+                SendOwpFeedback(counts.Count + " unique collider names (" + totalColliders
+                               + " total).  Full list in server console; first 12 below:", clientId);
+                int sent = 0;
+                foreach (var kvp in counts)
+                {
+                    if (sent >= 12) { SendOwpFeedback("... + " + (counts.Count - sent) + " more (server log).", clientId); break; }
+                    SendOwpFeedback("  " + kvp.Key + (kvp.Value > 1 ? " ×" + kvp.Value : ""), clientId);
+                    sent++;
+                }
+                return;
+            }
+
+            // /darts — 1v1 dartboard duel control.
+            //   /darts <player>          challenge that player (501 countdown)
+            //   /darts accept            accept a pending challenge
+            //   /darts decline           decline a pending challenge
+            //   /darts cancel            cancel an active / pending duel
+            if (command.StartsWith("/darts", StringComparison.OrdinalIgnoreCase))
+            {
+                HandleDartsCommand(command, clientId);
+                return;
+            }
+
+            // /owp_skeeball <player>  — teleport caller + opponent to
+            // Skeeball spot (no scoring, casual co-play).  Routed
+            // through ChatBypassPatch so vanilla doesn't emit
+            // "Unknown command" / "Chat timeout".
+            if (command.StartsWith("/owp_skeeball", StringComparison.OrdinalIgnoreCase))
+            {
+                HandleActivityInviteCommand(command, clientId, ActivityKind.Skeeball, "skeeball");
+                return;
+            }
+            // /owp_curling <player>  — same, for the curling sheet.
+            if (command.StartsWith("/owp_curling", StringComparison.OrdinalIgnoreCase))
+            {
+                HandleActivityInviteCommand(command, clientId, ActivityKind.Curling, "curling");
                 return;
             }
 
@@ -273,12 +348,100 @@ CTRL+CapsLock - Teleport to Spawn Point
                     }
                     break;
                 }
+                case "/owp_coords":
+                {
+                    // Admin/host: print the caller's stick-blade and
+                    // player-body positions so a dev can record them
+                    // and use them as teleport anchors later.
+                    if (!IsHostOrAdmin(clientId))
+                    {
+                        feedback = "Admin or host only";
+                        break;
+                    }
+                    string body  = player.PlayerBody != null
+                        ? player.PlayerBody.transform.position.ToString("F3")
+                        : "(no body)";
+                    string blade = player.Stick != null
+                        ? player.Stick.BladeHandlePosition.ToString("F3")
+                        : "(no stick)";
+                    feedback = "Body " + body + " | Blade " + blade;
+                    break;
+                }
                 case "/owp_fpfwd":    PerPlayerConfigManager.GroundPass(player, true);                 feedback = "Ground pass forward";   break;
                 case "/owp_fpback":   PerPlayerConfigManager.GroundPass(player, false);                feedback = "Ground pass back";      break;
                 case "/owp_apfwd":    PerPlayerConfigManager.AirPass(player, true,  180f, 0.65f);      feedback = "High pass forward";     break;
                 case "/owp_apback":   PerPlayerConfigManager.AirPass(player, false, 100f, 1f);         feedback = "High pass back";        break;
                 case "/owp_lift":     PerPlayerConfigManager.LiftPuck(player);                         feedback = "Lift puck";             break;
                 case "/owp_rhit":     PerPlayerConfigManager.RandomHitPuck(player);                    feedback = "Random hit";            break;
+
+                // ── Activity teleport shortcuts ─────────────────────
+                // All routed through ActivityTeleporter which picks
+                // the first un-occupied slot and offsets if every slot
+                // is taken — players never spawn inside each other.
+                case "/owp_tp_spawn":
+                    PerPlayerConfigManager.TeleportToPlayerPosition(player);
+                    feedback = "Teleported to your spawn";
+                    break;
+                case "/owp_tp_skeeball":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.Skeeball);
+                    feedback = "Teleported to Skeeball";
+                    break;
+                case "/owp_tp_curling":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.Curling);
+                    feedback = "Teleported to Curling";
+                    break;
+                case "/owp_tp_timetrials":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.TimeTrials);
+                    feedback = "Teleported to Time Trials";
+                    break;
+                case "/owp_tp_theatre":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.Theatre);
+                    feedback = "Teleported to Theatre";
+                    break;
+                case "/owp_tp_waterfall":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.Waterfall);
+                    feedback = "Teleported to Waterfall";
+                    break;
+                case "/owp_tp_tinyriver":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.TinyRiver);
+                    feedback = "Teleported to Tiny River";
+                    break;
+                case "/owp_tp_rapids":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.Rapids);
+                    feedback = "Teleported to Rapids";
+                    break;
+                case "/owp_tp_targetpractice":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.TargetPractice);
+                    feedback = "Teleported to Target Practice";
+                    break;
+                case "/owp_tp_minigames":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.Minigames);
+                    feedback = "Teleported to Minigames";
+                    break;
+
+                // ── Time Trial control ────────────────────────────
+                // Start: solo trial for the caller.  Cancel: anyone in
+                // the trial (or an admin) can stop early.  Multi-
+                // player can be added by extending the participant
+                // list in TimeTrial.Start.
+                case "/owp_timetrial":
+                {
+                    var list = new System.Collections.Generic.List<ulong> { clientId };
+                    TimeTrial.Start(list);
+                    break;
+                }
+                case "/owp_timetrial_cancel":
+                    TimeTrial.Cancel(clientId);
+                    break;
+                case "/owp_timetrial_diag":
+                    // Dumps current gate world positions, collider bounds,
+                    // and distance from each gate to the A/B teleport
+                    // anchors into the server log.  Use when "the gate
+                    // isn't crossable" — confirms whether the prefab is
+                    // landing where players actually teleport.
+                    PuckAttackBehaviour.LogTimeTrialAnchorDiag();
+                    feedback = "Time-trial gate diagnostics dumped to server log";
+                    break;
                 // Target commands also arrive here when CMM-rerouted (see
                 // ChatBypassPatch.IsModRoutedNonOwpCommand).  They DON'T
                 // start with /owp_ but the chat-bypass route delivers them
@@ -452,6 +615,114 @@ CTRL+CapsLock - Teleport to Spawn Point
         /// internal helper itself.
         /// </summary>
         internal void SendOwpFeedbackPublic(string msg, ulong clientId) => SendOwpFeedback(msg, clientId);
+
+        // Generic "invite a player to an activity" dispatcher.
+        // Resolves the named opponent, teleports BOTH players to the
+        // activity area via ActivityTeleporter (which handles slot
+        // selection + stacking avoidance).  No challenge / accept
+        // popup — the caller just yanks the opponent over.  Used by
+        // the F1 SKEEBALL / CURLING DUEL pickers.
+        private void HandleActivityInviteCommand(string command, ulong clientId, ActivityKind kind, string label)
+        {
+            string trimmed = command.Trim();
+            int sp = trimmed.IndexOf(' ');
+            string args = sp > 0 ? trimmed.Substring(sp + 1).Trim() : "";
+            if (string.IsNullOrEmpty(args))
+            {
+                SendOwpFeedback("Usage: /owp_" + label + " <player>", clientId);
+                return;
+            }
+
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) { SendOwpFeedback("PlayerManager unavailable.", clientId); return; }
+
+            if (!ResolvePlayerByFragment(pm, args, excludeId: clientId, out var opp, out string err))
+            {
+                SendOwpFeedback(err, clientId);
+                return;
+            }
+
+            Player caller = pm.GetPlayerByClientId(clientId);
+            if (caller == null) return;
+
+            ActivityTeleporter.TeleportTo(caller, kind);
+            ActivityTeleporter.TeleportTo(opp,    kind);
+
+            string oppName = opp.Username != null ? opp.Username.Value.ToString() : "Opponent";
+            SendOwpFeedback("Teleported you + " + oppName + " to " + label + ".", clientId);
+            SendOwpFeedback((caller.Username != null ? caller.Username.Value.ToString() : "A player")
+                            + " brought you to " + label + ".", opp.OwnerClientId);
+        }
+
+        // /darts dispatcher.  Forms supported:
+        //   /darts cancel             cancel an active / pending duel
+        //   /darts accept             accept a pending challenge
+        //   /darts decline            decline a pending challenge
+        //   /darts <player>           invite that player to a duel (challenge → accept flow)
+        private void HandleDartsCommand(string command, ulong clientId)
+        {
+            string trimmed = command.Trim();
+            int sp = trimmed.IndexOf(' ');
+            string args = sp > 0 ? trimmed.Substring(sp + 1).Trim() : "";
+
+            if (string.IsNullOrEmpty(args))
+            {
+                SendOwpFeedback(
+                    "Usage: /darts <player> | /darts accept | /darts decline | /darts cancel",
+                    clientId);
+                return;
+            }
+
+            if (args.Equals("cancel",  StringComparison.OrdinalIgnoreCase)) { DartsDuel.Cancel(clientId);  return; }
+            if (args.Equals("accept",  StringComparison.OrdinalIgnoreCase)) { DartsDuel.Accept(clientId);  return; }
+            if (args.Equals("decline", StringComparison.OrdinalIgnoreCase)) { DartsDuel.Decline(clientId); return; }
+
+            // Invite form: /darts <player> challenges that player.
+            // They get an accept-popup top-right; on accept both
+            // teleport to the hardcoded throw spots.
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) { SendOwpFeedback("PlayerManager unavailable.", clientId); return; }
+
+            Player challenger = pm.GetPlayerByClientId(clientId);
+            string challengerName = challenger != null && challenger.Username != null
+                                    ? challenger.Username.Value.ToString()
+                                    : "Player";
+
+            if (!ResolvePlayerByFragment(pm, args, excludeId: clientId, out var opp, out string err))
+            {
+                SendOwpFeedback(err, clientId);
+                return;
+            }
+            string opponentName = opp.Username.Value.ToString();
+            DartsDuel.Challenge(clientId, challengerName, opp.OwnerClientId, opponentName);
+        }
+
+        // Case-insensitive substring match against connected players,
+        // skipping the excludeId (typically the caller or already-matched
+        // player).  Returns false + a human-readable reason on ambiguity
+        // or no match.
+        private static bool ResolvePlayerByFragment(PlayerManager pm, string fragment, ulong excludeId,
+                                                     out Player matched, out string errReason)
+        {
+            matched   = null;
+            errReason = null;
+            string lower = fragment.ToLowerInvariant();
+            int count = 0;
+            foreach (var p in pm.GetPlayers())
+            {
+                if (p == null) continue;
+                if (p.OwnerClientId == excludeId) continue;
+                if (p.Username == null) continue;
+                string name = p.Username.Value.ToString();
+                if (string.IsNullOrEmpty(name)) continue;
+                if (name.ToLowerInvariant().IndexOf(lower, StringComparison.Ordinal) < 0) continue;
+                matched = p;
+                count++;
+            }
+            if (count == 0) { errReason = "no connected player matches '" + fragment + "'."; return false; }
+            if (count > 1)  { errReason = "'" + fragment + "' is ambiguous — be more specific."; return false; }
+            return true;
+        }
 
         private static void SendOwpFeedback(string msg, ulong clientId)
         {
