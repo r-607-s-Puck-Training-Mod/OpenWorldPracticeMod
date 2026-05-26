@@ -7,16 +7,14 @@ namespace MyPuckMod
 {
     /// <summary>
     /// Single-instance server-side time-trial controller.  Drives the
-    /// open-world time-trial course (QueueArea start, CheckPoint mid,
-    /// FinishLine end):
+    /// open-world time-trial course (CheckPoint mid, FinishLine end):
     ///
-    ///   1. <see cref="Start"/> teleports the participant(s) into the
-    ///      QueueArea, spawns each a fresh puck, blocks further puck
-    ///      spawn, and enters the Countdown state with a 3-2-1-GO HUD
+    ///   1. <see cref="Start"/> teleports the participant(s) to their
+    ///      start slots, spawns each a fresh puck, blocks further puck
+    ///      spawn, and enters the Countdown state with a 10..1-GO HUD
     ///      push.
-    ///   2. After countdown elapses, switches to Running.  Each
-    ///      participant must:
-    ///        - skate OUT of QueueArea to begin their personal timer.
+    ///   2. At GO! the freeze releases and every participant's personal
+    ///      timer starts.  Each must:
     ///        - cross CheckPoint with BOTH their body AND puck.
     ///        - cross FinishLine with BOTH their body AND puck.
     ///      Losing the puck mid-course is NOT a DNF — the run just
@@ -27,22 +25,42 @@ namespace MyPuckMod
     ///      puck-spawn is unblocked.
     ///
     /// HUD: per-participant, pushed via the Activity score-display CMM
-    /// throttled to ~4 Hz.  Countdown shows "3 / 2 / 1 / GO!" in the
-    /// phase slot and "GET READY" in the time slot; running shows the
-    /// per-player objective in the phase slot and MM:SS.mmm in the
+    /// throttled to ~4 Hz.  Countdown shows "10 / 9 / ... / 1 / GO!" in
+    /// the phase slot and "GET READY" in the time slot; running shows
+    /// the per-player objective in the phase slot and MM:SS.mmm in the
     /// time slot.
     /// </summary>
+    /// <summary>
+    /// Time-trial rule sets.  Picked at launch via the lobby's mode
+    /// modal.
+    /// </summary>
+    public enum TimeTrialMode
+    {
+        /// Default rules — puck spawning allowed (with a 5s penalty
+        /// per spawn).  Losing the puck is recoverable.
+        Normal = 0,
+        /// Hard rules — puck spawning BLOCKED for the duration of
+        /// the trial.  If you lose your puck off the course, you have
+        /// to skate over and physically retrieve it.  No reset.
+        Hard   = 1,
+    }
+
     public static class TimeTrial
     {
         public const float DNFTimeoutSeconds  = 300f;   // 5-minute total cap
-        public const float CountdownSeconds   = 4f;     // 3-2-1-GO window
+        public const float CountdownSeconds   = 11f;    // 10..1-GO window
         public const int   MaxPlayers         = 4;
         // Puck-too-far penalty: if a participant's body and puck drift
         // further than this apart during a run, add PenaltySeconds and
         // teleport the puck back to the player.  Cooldown stops the
         // penalty from re-firing every server tick.
-        public const float MaxPuckDistance     = 20f;
+        public const float MaxPuckDistance     = 40f;
         public const float PenaltySeconds      = 10f;
+        // Penalty added every time a participant spawns a fresh puck
+        // mid-run (via the puck-spawn key → SpawnInFront).  Players can
+        // re-spawn freely now that SpawnBlocked is no longer set; the
+        // penalty exists so it's a deliberate cost, not a free reset.
+        public const float SpawnPenaltySeconds = 5f;
         private const float PenaltyCooldownSec = 3f;
         // How long the red "Wrong way!" HUD warning sticks before
         // auto-clearing — so a player who turns around and skates away
@@ -58,10 +76,31 @@ namespace MyPuckMod
         // before the trial actually tears down.  Cancel / ForceCancel skip
         // the linger and tear down immediately.
         private const float ResultsLingerSec     = 10f;
+        // Auto-cancel: when every still-racing participant has been
+        // outside the AreaRegistry "TIME TRIAL" area for this many
+        // consecutive seconds, force-cancel the trial.  The boundary
+        // matches the idle-state location label the HUD already shows
+        // — a player who can see "CAVE" / "SPAWN" / etc. on their HUD
+        // has definitionally left the course area.  Reset the moment
+        // anyone returns; finished / DNF / not-started entries are
+        // skipped so a finisher wandering off doesn't strand the
+        // still-racing players.
+        public const float OutOfAreaGracePeriod  = 15f;
+        // The start slots sit outside the "TIME TRIAL" area, so racers
+        // are technically out-of-area the moment GO! fires.  Skip the
+        // out-of-area cancel check entirely for this long after the
+        // Running state begins, giving everyone time to skate into the
+        // zone before the cancel timer can even arm.
+        private const float StartupGracePeriod   = 15f;
+        // AreaRegistry display name for the TimeTrial area — output of
+        // AreaRegistry.FormatAreaName("TimeTrialAI").  Used by the
+        // out-of-area auto-cancel check.  Keep in sync with the
+        // AreaIndicators prefab's child name.
+        private const string TimeTrialAreaName   = "TIME TRIAL";
         // Spawn facing for time-trial slots, derived from a body→blade
         // sample taken at slot B (Body (-126.201, 0.054, -76.223) →
-        // Blade (-128.879, 1.480, -77.445)).  All three slots line up
-        // with the same first checkpoint, so the one rotation works for
+        // Blade (-128.879, 1.480, -77.445)).  All slots line up with
+        // the same first checkpoint, so the one rotation works for
         // everyone.
         private static readonly Quaternion TimeTrialFacingRot =
             Quaternion.LookRotation(new Vector3(-2.678f, 0f, -1.222f));
@@ -72,6 +111,10 @@ namespace MyPuckMod
 
         private enum GlobalState { Idle, Countdown, Running, Ending }
         private static GlobalState _state = GlobalState.Idle;
+        // Rule set for the CURRENT trial.  Hard mode blocks puck
+        // spawning via PerPlayerConfigManager.SpawnBlocked for the
+        // duration; cleared in FinalizeTrial.
+        private static TimeTrialMode _mode = TimeTrialMode.Normal;
 
         private enum PlayerState
         {
@@ -114,12 +157,19 @@ namespace MyPuckMod
             // out of range.  Zero = never penalised.
             public float LastPenaltyAbs;
             // While this is in the future, the HUD phase shows the
-            // orange "+10s penalty!" flash instead of the normal
-            // objective.  Set by ApplyPuckPenalties.
+            // orange "+Ns penalty!" flash instead of the normal
+            // objective.  Set by ApplyPuckPenalties / OnParticipantPuckSpawn.
             public float PenaltyFlashUntilAbs;
+            // Seconds the last penalty added — drives the HUD flash text
+            // so puck-too-far (+10) and spawn (+5) read accurately.
+            public float LastPenaltyAmount;
 
             public bool CheckpointPassed => BodyCrossedCheckpoint && PuckCrossedCheckpoint;
-            public bool FinishPassed     => BodyCrossedFinish     && PuckCrossedFinish;
+            // Finish requires only the body — the puck no longer has to
+            // cross the finish line (it might be 40 m away and still
+            // legal).  Checkpoint still needs both, so players can't
+            // skip the puck-handling segment by sending the body alone.
+            public bool FinishPassed     => BodyCrossedFinish;
 
             public float Elapsed(float now)
             {
@@ -139,8 +189,16 @@ namespace MyPuckMod
         private static readonly Dictionary<ulong, Entry> _players = new Dictionary<ulong, Entry>();
         private static float _countdownEndAbs;   // Time.time when countdown ends
         private static float _trialEndAbs;       // Time.time when 5-min DNF timeout fires
+        private static float _runningStartedAtAbs; // Time.time at the GO! → Running transition
         private static float _resultsEndAbs;     // Time.time when the post-finish results linger ends
         private static float _nextHudBroadcastAbs;
+        // Wall-clock at which the trial auto-cancels because every
+        // still-racing participant has been outside the AreaRegistry
+        // "TIME TRIAL" area continuously.  0 when at least one racer
+        // is in-area (or we're not in Running) — checking >0 is the
+        // "warning visible" flag the HUD reads.  Cleared in
+        // FinalizeTrial so a fresh trial starts clean.
+        private static float _outOfAreaCancelAtAbs;
 
         public static bool IsActive       => _state != GlobalState.Idle;
         public static bool IsParticipant(ulong clientId) => _players.ContainsKey(clientId);
@@ -152,9 +210,10 @@ namespace MyPuckMod
         /// (1–4 players).  Refuses if a trial is already in flight, no
         /// participants, or the QueueArea isn't spawned.
         /// </summary>
-        public static void Start(IList<ulong> participantIds)
+        public static void Start(IList<ulong> participantIds, TimeTrialMode mode = TimeTrialMode.Normal)
         {
             if (!NetworkRoles.IsServer) return;
+            _mode = mode;
             Debug.Log("[OWP] TimeTrial.Start — participants=" + (participantIds?.Count ?? 0)
                       + " state=" + _state
                       + " queueGate=" + (PuckAttackBehaviour.QueueAreaServerObj != null)
@@ -181,7 +240,7 @@ namespace MyPuckMod
             if (missing != null)
             {
                 foreach (var id in participantIds)
-                    Feedback(id, "Time trial gate '" + missing + "' isn't spawned — /worldreturn first.");
+                    Feedback(id, "Time trial gate '" + missing + "' isn't spawned. /worldreturn first.");
                 Debug.LogWarning("[OWP] TimeTrial.Start aborted — missing gate '" + missing + "'.");
                 return;
             }
@@ -210,19 +269,18 @@ namespace MyPuckMod
             if (_players.Count == 0)
             {
                 foreach (var id in participantIds)
-                    Feedback(id, "Couldn't resolve any participants — try again.");
+                    Feedback(id, "Couldn't resolve any participants. Try again.");
                 Debug.LogWarning("[OWP] TimeTrial.Start aborted — no resolvable players from "
                                  + participantIds.Count + " ids.");
                 return;
             }
 
-            // Teleport each participant to their start slot, spawn
-            // them a fresh puck, then block any further puck spawn for
-            // the duration of the trial.  Spawn block has to happen
-            // AFTER the initial fresh-puck spawn or the participants
-            // would start with no puck.
+            // Teleport each participant to their start slot and spawn
+            // them a fresh puck.  Puck spawning stays UNBLOCKED for the
+            // rest of the trial — losing a puck isn't a DNF, the player
+            // can spawn a new one at a 5s penalty (applied via
+            // OnParticipantPuckSpawn when SpawnInFront fires).
             TeleportParticipantsToStart();
-            PerPlayerConfigManager.SpawnBlocked = true;
 
             // Apply the faceoff-style freeze ONCE — the game handles
             // the rest until we unfreeze at "GO!".  Constraints leave
@@ -236,7 +294,23 @@ namespace MyPuckMod
             _trialEndAbs           = 0f;        // set when Running starts
             _nextHudBroadcastAbs   = 0f;        // force first-frame broadcast
 
-            Announce("Time Trial — get ready!");
+            // HARD mode: block puck spawning for the duration of the
+            // trial.  If a player loses their puck off the course they
+            // have to skate over and retrieve it — no /owp_spawn reset.
+            // Cleared in FinalizeTrial regardless of mode (safe — Normal
+            // mode never sets it, so clearing it is a no-op there).
+            if (_mode == TimeTrialMode.Hard)
+                PerPlayerConfigManager.SpawnBlocked = true;
+
+            // Tell every client the trial is now active — drives the
+            // "RUNNING — Time Trial — CANCEL" row in the lobby UI and
+            // suppresses the queue-area host/join prompt for everyone.
+            try { OpenWorldNetworkSync.BroadcastActiveActivity((byte)MyPuckMod.Lobby.LobbyKind.TimeTrial); } catch { }
+
+            string opener = _mode == TimeTrialMode.Hard
+                ? "Time Trial. HARD mode, no puck respawn. Get ready!"
+                : "Time Trial. Get ready!";
+            Announce(opener);
             BroadcastHud(Time.time);            // push initial "3" frame
         }
 
@@ -292,26 +366,45 @@ namespace MyPuckMod
         // ── Trigger hooks (server-side, from TimeTrialTrigger) ──────
 
         /// <summary>
-        /// Fired when a participant LEAVES the queue area.  By design
-        /// players are teleported INTO the queue area at launch and
-        /// the countdown runs while they're inside; their personal
-        /// timer starts the moment they cross the queue-area boundary
-        /// going outward.  Gated on <see cref="GlobalState.Running"/>
-        /// so leaving during the countdown is a no-op.
+        /// Fired when a participant LEAVES the queue area.  Kept for
+        /// backwards compatibility with the QueueArea gate prefab —
+        /// timers now start at GO! (see <see cref="Update_Server"/>),
+        /// so this is a no-op unless an entry is still NotStarted
+        /// (shouldn't happen once countdown ends, but treated as a
+        /// late safety net).
         /// </summary>
         public static void OnTrigger_QueueAreaExit(ulong clientId)
         {
-            Debug.Log("[OWP] TimeTrial QueueAreaExit clientId=" + clientId
-                      + " state=" + _state
-                      + " participant=" + _players.ContainsKey(clientId)
-                      + (_players.TryGetValue(clientId, out var dbg) ? " pstate=" + dbg.State : ""));
-
             if (_state != GlobalState.Running) return;
             if (!_players.TryGetValue(clientId, out var entry)) return;
             if (entry.State != PlayerState.NotStarted) return;
             entry.State = PlayerState.InProgress;
             entry.StartTimeAbs = Time.time;
-            Feedback(clientId, "Timer started — find the checkpoint!");
+        }
+
+        /// <summary>
+        /// Hook fired by <see cref="PerPlayerConfigManager.SpawnInFront"/>
+        /// after a successful puck spawn.  If the player is a Running
+        /// trial participant, charge <see cref="SpawnPenaltySeconds"/>
+        /// to their elapsed time and flash the HUD.  No-op outside an
+        /// active trial or for non-participants — safe to call
+        /// unconditionally from the spawn path.
+        /// </summary>
+        public static void OnParticipantPuckSpawn(Player player)
+        {
+            if (!NetworkRoles.IsServer) return;
+            if (_state != GlobalState.Running) return;
+            if (player == null) return;
+            if (!_players.TryGetValue(player.OwnerClientId, out var entry)) return;
+            if (entry.IsDone) return;
+            // Pre-timer entries (NotStarted) shouldn't be possible once
+            // _state == Running, but guard anyway — no point penalising
+            // a clock that hasn't started.
+            if (entry.State == PlayerState.NotStarted) return;
+
+            entry.StartTimeAbs        -= SpawnPenaltySeconds;
+            entry.PenaltyFlashUntilAbs = Time.time + PenaltyFlashSec;
+            entry.LastPenaltyAmount    = SpawnPenaltySeconds;
         }
 
         public static void OnTrigger_CheckPoint(ulong clientId, TriggerBodyKind kind)
@@ -345,19 +438,24 @@ namespace MyPuckMod
             if (kind == TriggerBodyKind.Player) entry.BodyCrossedFinish = true;
             else                                 entry.PuckCrossedFinish = true;
 
-            // Finish requires: checkpoint passed (both body+puck) AND
-            // finish passed (both body+puck).  Losing the puck just
-            // delays the finish — no DNF.
+            // Finish requires: checkpoint passed (still body+puck) AND
+            // BODY crossing the finish line (puck no longer required).
+            // Puck-only crossings of the finish are ignored entirely —
+            // they don't finish, and they don't trigger wrong-way.
+            if (kind != TriggerBodyKind.Player) return;
+
             if (entry.FinishPassed && entry.CheckpointPassed && entry.State != PlayerState.Finished)
             {
                 entry.State = PlayerState.Finished;
                 entry.FinishTimeAbs = Time.time;
-                Announce(entry.Name + " — finished in " + FormatTime(entry.Elapsed(Time.time)) + ".");
+                Announce(entry.Name + " finished in " + FormatTime(entry.Elapsed(Time.time)) + ".");
+                try { Net.PlayerRecords.UpdateTimeTrial(entry.ClientId, _mode, entry.Elapsed(Time.time)); }
+                catch (System.Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.UpdateTimeTrial failed: " + ex.Message); }
                 CheckAllDone();
             }
             else if (!entry.CheckpointPassed)
             {
-                // Player crossed the finish without hitting the checkpoint
+                // Body crossed the finish without hitting the checkpoint
                 // — flip the HUD into the red "Wrong way!" state.  Cleared
                 // once they hit the checkpoint OR after WrongWayAutoClearSec
                 // (in case they just turn around and skate off without
@@ -384,14 +482,22 @@ namespace MyPuckMod
             {
                 if (now >= _countdownEndAbs)
                 {
-                    // Release the faceoff freeze the same tick we flip
-                    // to Running, so the QueueArea exit timer starts
-                    // the instant a player skates out.
+                    // Release the faceoff freeze and start every
+                    // participant's personal timer the same tick we
+                    // flip to Running — timer begins at GO!, no
+                    // intermediate skate-out phase.
                     UnfreezeParticipants();
+                    foreach (var entry in _players.Values)
+                    {
+                        if (entry.State != PlayerState.NotStarted) continue;
+                        entry.State        = PlayerState.InProgress;
+                        entry.StartTimeAbs = now;
+                    }
                     _state = GlobalState.Running;
-                    _trialEndAbs = now + DNFTimeoutSeconds;
+                    _trialEndAbs        = now + DNFTimeoutSeconds;
+                    _runningStartedAtAbs = now;
                     Debug.Log("[OWP] TimeTrial state → Running (countdown finished). "
-                              + "Skate out of the queue area to start your timer.");
+                              + "Timers started; head for the checkpoint.");
                 }
                 BroadcastHudThrottled(now);
                 return;
@@ -406,6 +512,42 @@ namespace MyPuckMod
                 {
                     if (entry.WrongWay && now - entry.WrongWaySetAtAbs > WrongWayAutoClearSec)
                         entry.WrongWay = false;
+                }
+
+                // Out-of-area auto-cancel.  If every still-racing
+                // participant has wandered outside the AreaRegistry
+                // "TIME TRIAL" area, start the grace timer; reset the
+                // moment any racer returns.  Force an immediate HUD
+                // push on both edges so the RETURN! warning appears /
+                // clears without the ~250ms broadcast throttle.
+                //
+                // Suppress entirely during the startup grace window —
+                // the start slots are outside the TIME TRIAL area, so
+                // without this every trial would arm the cancel timer
+                // the instant GO! fires.
+                bool inStartupGrace = now - _runningStartedAtAbs < StartupGracePeriod;
+                if (!inStartupGrace && AllRacersOutOfArea())
+                {
+                    if (_outOfAreaCancelAtAbs <= 0f)
+                    {
+                        _outOfAreaCancelAtAbs = now + OutOfAreaGracePeriod;
+                        _nextHudBroadcastAbs  = 0f;
+                    }
+                    else if (now >= _outOfAreaCancelAtAbs)
+                    {
+                        Announce("Time trial cancelled. Everyone left the course area.");
+                        FinalizeTrial();
+                        return;
+                    }
+                }
+                else if (_outOfAreaCancelAtAbs > 0f)
+                {
+                    // Either someone re-entered the area, or we're still
+                    // inside the startup grace window — either way the
+                    // cancel timer needs to clear and the HUD needs a
+                    // forced push to drop the RETURN! warning.
+                    _outOfAreaCancelAtAbs = 0f;
+                    _nextHudBroadcastAbs  = 0f;
                 }
 
                 // Puck-too-far penalty: +10s and a puck warp-back for
@@ -428,7 +570,7 @@ namespace MyPuckMod
                         entry.DNFReason = "5-minute timeout";
                         any = true;
                     }
-                    if (any) Announce("Time trial — 5-minute timeout.");
+                    if (any) Announce("Time trial: 5-minute timeout.");
                 }
 
                 CheckAllDone();
@@ -450,15 +592,13 @@ namespace MyPuckMod
 
         private static void TeleportParticipantsToStart()
         {
-            // Three authored start spots; the 4th player (cap is 4)
-            // lands beside slot 0 with a lateral offset so they don't
-            // spawn fully inside the slot-0 participant.
+            // Four authored start spots — cap is 4 players, one per slot.
             var slotBases = new[]
             {
                 ActivityTeleports.TimeTrialsA_Body,
                 ActivityTeleports.TimeTrialsB_Body,
                 ActivityTeleports.TimeTrialsC_Body,
-                ActivityTeleports.TimeTrialsA_Body + Vector3.right * 1.5f,
+                ActivityTeleports.TimeTrialsD_Body,
             };
 
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
@@ -467,13 +607,16 @@ namespace MyPuckMod
             {
                 Player p = pm?.GetPlayerByClientId(entry.ClientId);
                 if (p == null) { idx++; continue; }
-                Vector3 spot = slotBases[Mathf.Min(idx, slotBases.Length - 1)];
-                // Spawn facing the first checkpoint — see
-                // TimeTrialFacingRot for how the direction was derived.
+                int slotIdx = Mathf.Min(idx, slotBases.Length - 1);
+                Vector3 spot = slotBases[slotIdx];
+                // All slots share the same facing — derived from the
+                // body→blade sample at slot B.
                 TeleportPlayer(p, spot, TimeTrialFacingRot);
-                // Fresh puck — before SpawnBlocked is set, so this
-                // initial spawn works even though further spawns are
-                // about to be blocked.
+                // Fresh puck — initial spawn happens while _state is
+                // still Idle (we're between TeleportParticipantsToStart
+                // and the assignment to Countdown).  OnParticipantPuckSpawn
+                // only penalises during Running, so this initial spawn
+                // is free.
                 PerPlayerConfigManager.SpawnInFront(p);
                 idx++;
             }
@@ -579,6 +722,7 @@ namespace MyPuckMod
                 entry.StartTimeAbs        -= PenaltySeconds;
                 entry.LastPenaltyAbs       = now;
                 entry.PenaltyFlashUntilAbs = now + PenaltyFlashSec;
+                entry.LastPenaltyAmount    = PenaltySeconds;
 
                 // Drop the puck just in front of the player so it lands
                 // within stick range, not on top of them.
@@ -591,6 +735,37 @@ namespace MyPuckMod
                 puck.Rigidbody.linearVelocity  = Vector3.zero;
                 puck.Rigidbody.angularVelocity = Vector3.zero;
             }
+        }
+
+        // True when every still-racing participant is closer to some
+        // OTHER AreaRegistry entry than to the TimeTrial one — i.e.,
+        // they've physically left the course area as the HUD location
+        // label would show it.  Finished / DNF / NotStarted entries
+        // are skipped so a finisher wandering off doesn't strand the
+        // still-racing players.  Players whose Player / PlayerBody
+        // can't be resolved this frame are skipped too; returns false
+        // when nobody resolves so a transient PlayerManager hiccup or
+        // an unpopulated AreaRegistry (prefab missing) doesn't trip
+        // the cancel timer.
+        private static bool AllRacersOutOfArea()
+        {
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) return false;
+            int resolvable = 0;
+            foreach (var entry in _players.Values)
+            {
+                if (entry.IsDone) continue;
+                if (entry.State == PlayerState.NotStarted) continue;
+                Player p = pm.GetPlayerByClientId(entry.ClientId);
+                if (p == null || p.PlayerBody == null) continue;
+                resolvable++;
+                Vector3 pos = p.PlayerBody.transform.position;
+                if (!AreaRegistry.TryFindClosest(pos, out var areaName)) return false;
+                if (string.Equals(areaName, TimeTrialAreaName,
+                                  System.StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return resolvable > 0;
         }
 
         private static void TeleportPlayer(Player player, Vector3 pos, Quaternion rot)
@@ -647,11 +822,11 @@ namespace MyPuckMod
             Announce("─── Time Trial Results ───");
             for (int i = 0; i < finished.Count; i++)
             {
-                Announce((i + 1) + ". " + finished[i].Name + " — " + FormatTime(finished[i].Elapsed(now)));
+                Announce((i + 1) + ". " + finished[i].Name + ": " + FormatTime(finished[i].Elapsed(now)));
             }
             foreach (var e in dnfs)
             {
-                Announce("DNF: " + e.Name + " — " + (e.DNFReason ?? "incomplete"));
+                Announce("DNF: " + e.Name + ", " + (e.DNFReason ?? "incomplete"));
             }
 
             // Unfreeze immediately so the player can move around during
@@ -683,10 +858,23 @@ namespace MyPuckMod
                 try { OpenWorldNetworkSync.SendActivityToClient(entry.ClientId, false, null, 0f); } catch { }
             }
 
+            // Trial fully torn down — clear the active-activity flag so
+            // the queue prompt re-enables and the side panel's RUNNING
+            // row disappears for everyone.
+            try { OpenWorldNetworkSync.BroadcastActiveActivity(OpenWorldNetworkSync.ActiveActivityNone); } catch { }
+
+            // Release the puck-spawn block (set by Hard mode in Start).
+            // Always clear regardless of mode — a stuck SpawnBlocked
+            // would lock spawning for every future activity, and
+            // clearing it when it was never set is a free no-op.
             PerPlayerConfigManager.SpawnBlocked = false;
+
             _players.Clear();
-            _state         = GlobalState.Idle;
-            _resultsEndAbs = 0f;
+            _state                = GlobalState.Idle;
+            _mode                 = TimeTrialMode.Normal;
+            _resultsEndAbs        = 0f;
+            _outOfAreaCancelAtAbs = 0f;
+            _runningStartedAtAbs  = 0f;
         }
 
         // ── HUD broadcast ───────────────────────────────────────────
@@ -719,10 +907,8 @@ namespace MyPuckMod
                 if (_state == GlobalState.Countdown)
                 {
                     float left = _countdownEndAbs - now;
-                    if      (left > 3f) phase = "3";
-                    else if (left > 2f) phase = "2";
-                    else if (left > 1f) phase = "1";
-                    else                 phase = "GO!";
+                    if (left > 1f) phase = Mathf.CeilToInt(left - 1f).ToString();
+                    else            phase = "GO!";
                     time = "GET READY";
                 }
                 else
@@ -785,12 +971,29 @@ namespace MyPuckMod
         {
             float now = Time.time;
 
+            // Out-of-area warning takes priority over every other phase
+            // text — the trial is seconds from forfeiting, racers need
+            // to see the countdown even mid penalty-flash or wrong-way.
+            // Skip for done players so a late wander-off doesn't
+            // overwrite the "FINISHED 00:48" headline during the
+            // results linger.
+            if (!self.IsDone && _outOfAreaCancelAtAbs > 0f && _state == GlobalState.Running)
+            {
+                int secs = Mathf.CeilToInt(_outOfAreaCancelAtAbs - now);
+                if (secs < 0) secs = 0;
+                return "<color=#FF5252>RETURN TO COURSE · " + secs + "s</color>";
+            }
+
             // Penalty flash takes priority — it just happened, and the
             // MM:SS field jumping back 10s by itself isn't obvious.  Skip
             // for already-done players so a late penalty doesn't overwrite
             // the "FINISHED 00:48" headline during the results linger.
             if (!self.IsDone && now < self.PenaltyFlashUntilAbs)
-                return "<color=#FF9933>+" + Mathf.RoundToInt(PenaltySeconds) + "s penalty!</color>";
+            {
+                int amt = Mathf.RoundToInt(self.LastPenaltyAmount > 0f
+                    ? self.LastPenaltyAmount : PenaltySeconds);
+                return "<color=#FF9933>+" + amt + "s penalty!</color>";
+            }
 
             // Wrong-way warning is the next-most actionable thing — show
             // it regardless of phase until cleared.
@@ -806,7 +1009,7 @@ namespace MyPuckMod
             string objective;
             switch (self.State)
             {
-                case PlayerState.NotStarted:    objective = "SKATE OUT";          break;
+                case PlayerState.NotStarted:    objective = "Get to Checkpoint!"; break;
                 case PlayerState.InProgress:    objective = "Get to Checkpoint!"; break;
                 case PlayerState.HitCheckpoint: objective = "Get to Finish!";     break;
                 case PlayerState.DNF:           objective = "DNF · " + (self.DNFReason ?? ""); break;

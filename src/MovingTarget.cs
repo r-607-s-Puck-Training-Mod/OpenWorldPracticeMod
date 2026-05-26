@@ -509,13 +509,18 @@ namespace MyPuckMod
         private void SendReport(float elapsedSeconds)
         {
             int seconds = Mathf.RoundToInt(elapsedSeconds);
-            string msg = "[" + (variantLabel ?? "Target") + "] Done — "
+            string msg = "[" + (variantLabel ?? "Target") + "] Done. "
                          + hits + " hit" + (hits == 1 ? "" : "s") + ", "
                          + puckSpawns + " puck spawn" + (puckSpawns == 1 ? "" : "s") + ", "
                          + distanceTraveled.ToString("0") + " m skated in "
                          + (seconds / 60) + "m " + (seconds % 60) + "s.";
             try { mod.SendOwpFeedbackPublic(msg, ownerClientId); }
             catch { /* feedback is cosmetic — don't crash on send failure */ }
+
+            // Persist hits against the owner's server-side record so the
+            // HUD's idle area suffix can show their best target session.
+            try { Net.PlayerRecords.UpdateMovingTarget(ownerClientId, variantLabel, hits); }
+            catch (System.Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.UpdateMovingTarget failed: " + ex.Message); }
         }
     }
 }

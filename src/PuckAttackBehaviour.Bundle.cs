@@ -137,6 +137,12 @@ namespace MyPuckMod
                 if (assetName.Contains("theatrevideoscreen") && asset.EndsWith(".prefab"))
                     theatreVideoScreenPrefab = bundle.LoadAsset<GameObject>(asset);
 
+                // Standalone WorkingSpeakers prefab — speakers placed around
+                // the minigames area; each instance becomes a quiet spatial
+                // re-emitter of the theatre's video audio (see WorkingSpeakers).
+                if (assetName.Contains("workingspeakers") && asset.EndsWith(".prefab"))
+                    workingSpeakersPrefab = bundle.LoadAsset<GameObject>(asset);
+
                 // Standalone DartBoardMinigame prefab.  Extracted from the
                 // platform prefab in May 2026.  Matched on the substring so
                 // it survives "DartBoard.prefab", "DartBoardMinigame.prefab",
@@ -144,12 +150,20 @@ namespace MyPuckMod
                 if (assetName.Contains("dartboard") && asset.EndsWith(".prefab"))
                     dartBoardPrefab = bundle.LoadAsset<GameObject>(asset);
 
-                // Time-trial gates.  Substring match + .prefab guard so
-                // the three trigger pieces ("QueueArea", "CheckPoint",
-                // "FinishLine") are picked up regardless of how the
-                // artist namespaced them.
-                if (assetName.Contains("queuearea") && asset.EndsWith(".prefab"))
-                    queueAreaPrefab = bundle.LoadAsset<GameObject>(asset);
+                // Time-trial gates + per-activity queue volumes.  Order
+                // matters — the activity-specific queue areas
+                // ("DartsQueueArea", "SkeeballQueueArea",
+                // "CurlingQueueArea") all contain "queuearea" as a
+                // substring, so they have to bind FIRST or the generic
+                // queueArea fallback would overwrite them with the last
+                // file in iteration order.
+                if (asset.EndsWith(".prefab"))
+                {
+                    if      (assetName.Contains("dartsqueuearea"))    dartsQueueAreaPrefab    = bundle.LoadAsset<GameObject>(asset);
+                    else if (assetName.Contains("skeeballqueuearea")) skeeballQueueAreaPrefab = bundle.LoadAsset<GameObject>(asset);
+                    else if (assetName.Contains("curlingqueuearea"))  curlingQueueAreaPrefab  = bundle.LoadAsset<GameObject>(asset);
+                    else if (assetName.Contains("queuearea"))         queueAreaPrefab         = bundle.LoadAsset<GameObject>(asset);
+                }
                 if (assetName.Contains("checkpoint") && asset.EndsWith(".prefab"))
                     checkPointPrefab = bundle.LoadAsset<GameObject>(asset);
                 if (assetName.Contains("finishline") && asset.EndsWith(".prefab"))
@@ -163,6 +177,17 @@ namespace MyPuckMod
                 // SpawnSunLight runs instead (see ApplyOpenWorldClientSide).
                 if (assetName == "lights" && asset.EndsWith(".prefab"))
                     lightsPrefab = bundle.LoadAsset<GameObject>(asset);
+
+                // AreaIndicators prefab — root containing per-area trigger
+                // children (CaveAI, DownstreamAI, TimeTrialAI, …) used by
+                // ActivityHud to drive the location label.  The artist
+                // currently ships this as an FBX (the children are simple
+                // box meshes — no authored colliders), so accept .fbx as
+                // well as .prefab.  Exact filename match to avoid clashing
+                // with anything else that happens to contain "area".
+                if (assetName == "areaindicators"
+                    && (asset.EndsWith(".prefab") || asset.EndsWith(".fbx")))
+                    areaIndicatorsPrefab = bundle.LoadAsset<GameObject>(asset);
             }
         }
     }

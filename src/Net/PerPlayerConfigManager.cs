@@ -622,20 +622,28 @@ namespace MyPuckMod
         // When true, every player-facing puck-spawn/teleport entry
         // point (SpawnInFront / TeleportPuck / GroundPass / AirPass /
         // LiftPuck / RandomHitPuck) becomes a no-op for everyone.
-        // Used by TimeTrial to enforce "you can't spawn a new puck
-        // mid-trial — if you lose yours, that's a DNF".  Cleared when
-        // the trial ends.
+        // Used by activity controllers (TimeTrial / SkeeballDuel) to
+        // enforce "you can't spawn a new puck mid-activity" — without
+        // this an in-progress duel could be cheesed by spawning extra
+        // pucks that each carry their own scoring cooldown.  Cleared
+        // when the activity ends.
         public static bool SpawnBlocked;
 
         private static bool BlockedFeedback(Player player, string verb)
         {
             if (!SpawnBlocked) return false;
             if (player == null) return true;
+            // Generic blocker message — multiple activity controllers
+            // (TimeTrial, SkeeballDuel, …) set SpawnBlocked.  Hardcoding
+            // "time trial in progress" was confusing when the player was
+            // actually mid-skeeball-duel; the generic phrasing covers
+            // every current and future caller without lying about which
+            // one fired.
             try
             {
                 var inst = PuckAttackBehaviour.Instance;
                 if (inst != null)
-                    inst.SendOwpFeedbackPublic("Can't " + verb + " — time trial in progress.", player.OwnerClientId);
+                    inst.SendOwpFeedbackPublic("Can't " + verb + ". Activity in progress.", player.OwnerClientId);
             }
             catch { }
             return true;
@@ -700,6 +708,7 @@ namespace MyPuckMod
                 Rigidbody bodyRb = player.PlayerBody.GetComponent<Rigidbody>();
                 Vector3 bodyVel = bodyRb != null ? bodyRb.linearVelocity : Vector3.zero;
                 TeleportPuck(player, stickSpawnPos, bodyVel, Vector3.zero);
+                TimeTrial.OnParticipantPuckSpawn(player);
                 return;
             }
 
@@ -711,6 +720,9 @@ namespace MyPuckMod
             Vector3 playerVel = rb != null ? rb.linearVelocity : Vector3.zero;
 
             TeleportPuck(player, spawnPos, playerVel + forward * 0.25f, Vector3.zero);
+            // Time-trial participants pay a 5s penalty per spawn — the
+            // hook no-ops outside an active trial.
+            TimeTrial.OnParticipantPuckSpawn(player);
         }
 
         /// <summary>

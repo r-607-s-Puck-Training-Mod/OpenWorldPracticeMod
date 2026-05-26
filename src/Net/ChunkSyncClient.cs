@@ -179,7 +179,7 @@ namespace MyPuckMod.Net
                     reader.ReadValueSafe(out ushort count);
                     for (int i = 0; i < count; i++)
                         ReadSingle(reader);
-                    Debug.Log("[OWP] ChunkSyncClient: applied bulk snapshot (" + count + " slots).");
+                    Debug.Log("[OWP] ChunkSyncClient: applied bulk snapshot (" + count + " entries).");
                 }
                 else
                 {

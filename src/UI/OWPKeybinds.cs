@@ -69,6 +69,12 @@ namespace MyPuckMod.UI
         // The serialiser still reads + writes it, but no code path reads
         // it any more — safe to drop in a later cleanup pass.
         public float MinimapChipScale = 0.2f;
+
+        // Toggles the POI overlay (THEATRE / SPAWN / JUMP / etc. labels) on
+        // top of the minimap.  Minimap fill opacity isn't here — that rides
+        // the vanilla "Minimap Background Opacity" slider (Settings → Game);
+        // lowering it reveals just the outline beneath.
+        public bool ShowPoiOverlay = true;
     }
 
     public static class OWPKeybindManager

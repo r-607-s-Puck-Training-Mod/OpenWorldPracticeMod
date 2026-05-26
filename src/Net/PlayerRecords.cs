@@ -1,0 +1,706 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using UnityEngine;
+
+namespace MyPuckMod.Net
+{
+    [Serializable]
+    public class LeaderboardSnapshot
+    {
+        // One name + one value per metric.  Flat layout (no nested objects)
+        // because Unity's JsonUtility is unreliable with nested serializable
+        // types — keeping every field a primitive sidesteps the ToJson
+        // wrapper bug we hit earlier on PlayerRecordsFile.
+        public string ttNormalName    = "";  public float ttNormalSec     = -1f;
+        public string ttHardName      = "";  public float ttHardSec       = -1f;
+        public string skPvPName       = "";  public int   skPvPScore      = -1;
+        public string skCoOpName      = "";  public int   skCoOpScore     = -1;
+        public string tgEasyName      = "";  public int   tgEasyHits      = -1;
+        public string tgMedName       = "";  public int   tgMedHits       = -1;
+        public string tgHardName      = "";  public int   tgHardHits      = -1;
+        public string dtDoubleOutName = "";  public int   dtDoubleOutDarts = -1;
+        public string dtBustName      = "";  public int   dtBustDarts     = -1;
+        public string dtNoBustName    = "";  public int   dtNoBustDarts   = -1;
+    }
+
+    [Serializable]
+    public class PlayerRecord
+    {
+        public string steamId;
+        public string name;
+
+        // TimeTrial — best (lowest) finish time in seconds, per mode.
+        // -1f sentinels mean "no record yet".  Lower is better.
+        public float timeTrialBestNormal = -1f;
+        public float timeTrialBestHard   = -1f;
+
+        // Skeeball — highest single-round score.
+        // PvP: individual score.  CoOp: best TEAM total the player participated
+        // in (every co-op participant gets the same number stored).
+        public int skeeballHighPvP  = -1;
+        public int skeeballHighCoOp = -1;
+
+        // MovingTarget — max hits in a single session, per variant.
+        public int targetEasyMaxHits = -1;
+        public int targetMaxHits     = -1;
+        public int targetHardMaxHits = -1;
+
+        // Darts — fewest darts thrown to check out, per rule set.  Lower
+        // is better; the "PB" reads naturally as "won in N darts".  Default
+        // / disconnect wins don't update this since the player didn't
+        // actually check out on a dart.
+        public int dartsBestDartsDoubleOut = -1;
+        public int dartsBestDartsBust      = -1;
+        public int dartsBestDartsNoBust    = -1;
+    }
+
+    [Serializable]
+    public class PlayerRecordsFile
+    {
+        public List<PlayerRecord> records = new List<PlayerRecord>();
+    }
+
+    /// <summary>
+    /// Server-side persistent store of per-player activity records (PBs +
+    /// high scores) keyed by Steam ID.  Mirrors the MOTD mod's server-
+    /// config pattern: JSON at &lt;puck-root&gt;/config/OWPRecords.json,
+    /// loaded lazily on the server, never created on clients.
+    ///
+    /// Each activity's finish handler calls one of the Update* methods;
+    /// the update overwrites the on-disk record if it beats the old one
+    /// (lower for time trial, higher for everything else), saves the
+    /// file, and pushes the updated record back to the owning client so
+    /// their HUD can display the new PB suffix.
+    /// </summary>
+    public static class PlayerRecords
+    {
+        private static readonly Dictionary<string, PlayerRecord> _byId
+            = new Dictionary<string, PlayerRecord>(StringComparer.OrdinalIgnoreCase);
+        private static string _path;
+        private static bool _loaded;
+
+        private static Action<Dictionary<string, object>> _onPlayerBodySpawned;
+        private static bool _hooked;
+
+        // ── Initialize / Shutdown (lifecycle for the body-spawn hook) ─
+
+        /// <summary>
+        /// Subscribes to <c>Event_Everyone_OnPlayerBodySpawned</c> so we
+        /// push every player their record once their Player object is
+        /// guaranteed alive in <c>PlayerManager</c>.  The
+        /// <see cref="OpenWorldNetworkSync.OnClientConnected_Server"/>
+        /// sync path can fire BEFORE the Player has been added to
+        /// PlayerManager (especially for the host on self-connect), and
+        /// <see cref="ResolveIdentity"/> returns false in that window —
+        /// so without this hook the host's existing PB never reaches
+        /// their own HUD until they finish a new activity.
+        /// </summary>
+        public static void Initialize()
+        {
+            if (_hooked) return;
+            _onPlayerBodySpawned = OnPlayerBodySpawned;
+            try { EventManager.AddEventListener("Event_Everyone_OnPlayerBodySpawned", _onPlayerBodySpawned); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.Initialize: AddEventListener failed: " + ex.Message); }
+            _hooked = true;
+        }
+
+        public static void Shutdown()
+        {
+            if (!_hooked) return;
+            try { EventManager.RemoveEventListener("Event_Everyone_OnPlayerBodySpawned", _onPlayerBodySpawned); }
+            catch { }
+            _hooked = false;
+        }
+
+        private static void OnPlayerBodySpawned(Dictionary<string, object> msg)
+        {
+            try
+            {
+                if (!NetworkRoles.IsServer) return;
+                if (msg == null || !msg.ContainsKey("playerBody")) return;
+                var body = msg["playerBody"] as PlayerBody;
+                if (body == null) return;
+
+                // Use body.Player directly instead of routing through
+                // PlayerManager.GetPlayerByClientId — that lookup was the
+                // exact race we're hooking this event to dodge.  body.Player
+                // is set by PlayerBody.OnNetworkSpawn BEFORE this event
+                // fires (same guarantee PerPlayerConfigManager relies on).
+                var player = body.Player;
+                if (player == null) return;
+                if (player.IsReplay != null && player.IsReplay.Value) return;
+                if (player.SteamId == null) return;
+                string steamId = player.SteamId.Value.ToString();
+                if (string.IsNullOrEmpty(steamId)) return;
+                ulong clientId = body.OwnerClientId;
+
+                EnsureLoaded();
+
+                // Always push the leaderboard — a joiner with no record of
+                // their own still needs to see the LEADER line.
+                try { OpenWorldNetworkSync.SendLeaderboardToClient(clientId, ComputeLeaderboard()); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: body-spawn leaderboard send failed: " + ex.Message); }
+
+                // Push their own record by steamId lookup — bypasses
+                // PlayerManager entirely so this works on the host's first
+                // body-spawn even if the Player→PlayerManager registration
+                // is still in flight.  Name refresh is deferred to the
+                // next GetOrCreate call (i.e. their next PB save).
+                var rec = TryGet(steamId);
+                if (rec == null) return;
+                try { OpenWorldNetworkSync.SendPlayerRecordToClient(clientId, rec); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: body-spawn record send failed: " + ex.Message); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] PlayerRecords.OnPlayerBodySpawned threw: " + ex.Message);
+            }
+        }
+
+        // ── Path resolution (matches MOTD's pattern) ──────────────────
+        private static string ResolvePath()
+        {
+            string gameRoot = Application.dataPath;
+            if (gameRoot.EndsWith("Puck_Data"))
+                gameRoot = Directory.GetParent(gameRoot).FullName;
+            string configDir = Path.Combine(gameRoot, "config");
+            try { if (!Directory.Exists(configDir)) Directory.CreateDirectory(configDir); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: couldn't create config dir: " + ex.Message); }
+            return Path.Combine(configDir, "OWPRecords.json");
+        }
+
+        // ── Lifecycle ─────────────────────────────────────────────────
+
+        /// <summary>
+        /// Load the records file from disk if it exists.  Idempotent.
+        /// Server-only — pure clients don't read or write the file.
+        /// </summary>
+        public static void EnsureLoaded()
+        {
+            if (_loaded) return;
+            // IsServer check first — flipping _loaded for a client would
+            // permanently lock out the load when the same process later
+            // becomes a server (single-process host migration / shutdown +
+            // re-host).  Server-only callers already gate, so this is
+            // belt-and-braces.
+            if (!NetworkRoles.IsServer) return;
+            _loaded = true;
+
+            _path = ResolvePath();
+            if (!File.Exists(_path))
+            {
+                Debug.Log("[OWP] PlayerRecords: no existing file at " + _path + " — starting fresh.");
+                return;
+            }
+            try
+            {
+                string raw = File.ReadAllText(_path);
+
+                // First try the wrapper-class parse.  If it works (the
+                // common case once the file has been saved at least once
+                // by the manual writer), we're done.
+                bool parsedAny = false;
+                try
+                {
+                    var parsed = JsonUtility.FromJson<PlayerRecordsFile>(raw);
+                    if (parsed != null && parsed.records != null && parsed.records.Count > 0)
+                    {
+                        foreach (var r in parsed.records)
+                        {
+                            if (r == null || string.IsNullOrEmpty(r.steamId)) continue;
+                            _byId[r.steamId] = r;
+                            parsedAny = true;
+                        }
+                    }
+                }
+                catch (Exception inner)
+                {
+                    Debug.LogWarning("[OWP] PlayerRecords: wrapper parse threw: " + inner.Message);
+                }
+
+                // Fallback: JsonUtility.FromJson on a List-bearing wrapper
+                // has the same opaque-failure mode as its ToJson did
+                // (returns a wrapper with empty records even though the
+                // raw JSON had data).  When that happens we manually
+                // extract each top-level `{...}` block from inside the
+                // records:[ … ] array and decode each as a single
+                // PlayerRecord (which JsonUtility handles correctly).
+                if (!parsedAny && raw.IndexOf("\"steamId\"", StringComparison.Ordinal) >= 0)
+                {
+                    int extracted = ManualParseRecords(raw, _byId);
+                    if (extracted > 0)
+                        Debug.Log("[OWP] PlayerRecords: wrapper parse returned empty; manual fallback recovered "
+                                  + extracted + " record(s).");
+                }
+
+                Debug.Log("[OWP] PlayerRecords: loaded " + _byId.Count + " record(s) from " + _path + ".");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] PlayerRecords: failed to parse " + _path + ": " + ex.Message);
+            }
+        }
+
+        // Brace-depth scanner: find each top-level `{...}` block inside
+        // the records:[ … ] array.  Handles strings (and escaped quotes
+        // within them) so a steamId containing `{` or `}` doesn't throw
+        // off the depth counter.  Returns the count added to <paramref name="dest"/>.
+        private static int ManualParseRecords(string raw, Dictionary<string, PlayerRecord> dest)
+        {
+            int added = 0;
+            int recordsIdx = raw.IndexOf("\"records\"", StringComparison.Ordinal);
+            if (recordsIdx < 0) return 0;
+            int arrayOpen = raw.IndexOf('[', recordsIdx);
+            if (arrayOpen < 0) return 0;
+
+            int i = arrayOpen + 1;
+            int n = raw.Length;
+            while (i < n)
+            {
+                // Skip whitespace + commas between top-level records.
+                while (i < n && (raw[i] == ' ' || raw[i] == ',' || raw[i] == '\n' || raw[i] == '\r' || raw[i] == '\t'))
+                    i++;
+                if (i >= n) break;
+                if (raw[i] == ']') break;        // end of records array
+                if (raw[i] != '{') { i++; continue; }
+
+                int objStart = i;
+                int depth = 0;
+                bool inString = false;
+                for (; i < n; i++)
+                {
+                    char c = raw[i];
+                    if (inString)
+                    {
+                        if (c == '\\' && i + 1 < n) { i++; continue; }
+                        if (c == '"') inString = false;
+                        continue;
+                    }
+                    if (c == '"') { inString = true; continue; }
+                    if (c == '{') depth++;
+                    else if (c == '}')
+                    {
+                        depth--;
+                        if (depth == 0) { i++; break; }
+                    }
+                }
+                int objEnd = i; // one past the closing brace
+                if (objEnd <= objStart) break;
+
+                string block = raw.Substring(objStart, objEnd - objStart);
+                try
+                {
+                    var rec = JsonUtility.FromJson<PlayerRecord>(block);
+                    if (rec != null && !string.IsNullOrEmpty(rec.steamId))
+                    {
+                        dest[rec.steamId] = rec;
+                        added++;
+                    }
+                }
+                catch { /* skip malformed record */ }
+            }
+            return added;
+        }
+
+        private static void Save()
+        {
+            if (!NetworkRoles.IsServer) return;
+            if (string.IsNullOrEmpty(_path)) _path = ResolvePath();
+            try
+            {
+                // Build the JSON manually rather than feeding a wrapper
+                // class to JsonUtility — JsonUtility silently emitted an
+                // empty `{}` when fed a `PlayerRecordsFile { records: [...] }`
+                // wrapper, so we drive the array shell ourselves and only
+                // rely on JsonUtility for the leaf PlayerRecord encode
+                // (which works correctly when called directly).
+                var sb = new System.Text.StringBuilder(256);
+                sb.Append("{\n  \"records\": [");
+                bool first = true;
+                foreach (var kv in _byId)
+                {
+                    if (!first) sb.Append(',');
+                    sb.Append("\n    ");
+                    sb.Append(JsonUtility.ToJson(kv.Value, false));
+                    first = false;
+                }
+                if (!first) sb.Append("\n  ");
+                sb.Append("]\n}");
+
+                // Atomic write: stage to .tmp first, then File.Replace (or
+                // Move on first run) so a crash mid-write doesn't truncate
+                // the existing records file.  Same pattern OWPKeybinds uses
+                // for its config write.
+                string content = sb.ToString();
+                string tmp = _path + ".tmp";
+                File.WriteAllText(tmp, content);
+                if (File.Exists(_path)) File.Replace(tmp, _path, null);
+                else                    File.Move(tmp, _path);
+                Debug.Log("[OWP] PlayerRecords: saved " + _byId.Count
+                          + " record(s) to " + _path + ".");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] PlayerRecords: failed to write " + _path + ": " + ex.Message);
+            }
+        }
+
+        // ── Helpers ───────────────────────────────────────────────────
+
+        // Resolve (clientId → steamId + name) without crashing if the player
+        // has dropped between the activity finishing and the update call.
+        private static bool ResolveIdentity(ulong clientId, out string steamId, out string name)
+        {
+            steamId = null; name = null;
+            try
+            {
+                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var p = pm?.GetPlayerByClientId(clientId);
+                if (p == null) return false;
+                if (p.SteamId == null) return false;
+                steamId = p.SteamId.Value.ToString();
+                if (string.IsNullOrEmpty(steamId)) return false;
+                name = p.Username != null ? p.Username.Value.ToString() : null;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static PlayerRecord GetOrCreate(string steamId, string name)
+        {
+            if (!_byId.TryGetValue(steamId, out var rec))
+            {
+                rec = new PlayerRecord { steamId = steamId, name = name };
+                _byId[steamId] = rec;
+            }
+            else if (!string.IsNullOrEmpty(name))
+            {
+                rec.name = name; // refresh latest display name
+            }
+            return rec;
+        }
+
+        /// <summary>Lookup by steam ID; null if no record stored.</summary>
+        public static PlayerRecord TryGet(string steamId)
+        {
+            if (string.IsNullOrEmpty(steamId)) return null;
+            _byId.TryGetValue(steamId, out var r);
+            return r;
+        }
+
+        /// <summary>Lookup by client ID; null if the player can't be resolved or has no record.</summary>
+        public static PlayerRecord TryGetForClient(ulong clientId)
+        {
+            if (!ResolveIdentity(clientId, out var steamId, out _)) return null;
+            return TryGet(steamId);
+        }
+
+        // ── Update entry points ───────────────────────────────────────
+
+        /// <summary>Lower is better.  No-op if the new time isn't an improvement.</summary>
+        public static void UpdateTimeTrial(ulong clientId, TimeTrialMode mode, float seconds)
+        {
+            if (!NetworkRoles.IsServer) return;
+            EnsureLoaded();
+            if (seconds <= 0f || float.IsNaN(seconds) || float.IsInfinity(seconds)) return;
+            if (!ResolveIdentity(clientId, out var steamId, out var name)) return;
+            var rec = GetOrCreate(steamId, name);
+
+            bool improved = false;
+            if (mode == TimeTrialMode.Hard)
+            {
+                if (rec.timeTrialBestHard < 0f || seconds < rec.timeTrialBestHard)
+                {
+                    rec.timeTrialBestHard = seconds;
+                    improved = true;
+                }
+            }
+            else
+            {
+                if (rec.timeTrialBestNormal < 0f || seconds < rec.timeTrialBestNormal)
+                {
+                    rec.timeTrialBestNormal = seconds;
+                    improved = true;
+                }
+            }
+            if (improved) PersistAndSync(clientId, rec);
+        }
+
+        public static void UpdateSkeeball(ulong clientId, SkeeballGameMode mode, int score)
+        {
+            if (!NetworkRoles.IsServer) return;
+            EnsureLoaded();
+            if (score < 0) return;
+            if (!ResolveIdentity(clientId, out var steamId, out var name)) return;
+            var rec = GetOrCreate(steamId, name);
+
+            bool improved = false;
+            if (mode == SkeeballGameMode.CoOp)
+            {
+                if (score > rec.skeeballHighCoOp) { rec.skeeballHighCoOp = score; improved = true; }
+            }
+            else
+            {
+                if (score > rec.skeeballHighPvP) { rec.skeeballHighPvP = score; improved = true; }
+            }
+            if (improved) PersistAndSync(clientId, rec);
+        }
+
+        public static void UpdateMovingTarget(ulong clientId, string variantLabel, int hits)
+        {
+            if (!NetworkRoles.IsServer) return;
+            EnsureLoaded();
+            if (hits < 0) return;
+            if (!ResolveIdentity(clientId, out var steamId, out var name)) return;
+            var rec = GetOrCreate(steamId, name);
+
+            bool improved = false;
+            string vl = variantLabel ?? "Target";
+            if (vl.IndexOf("Easy", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (hits > rec.targetEasyMaxHits) { rec.targetEasyMaxHits = hits; improved = true; }
+            }
+            else if (vl.IndexOf("Hard", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (hits > rec.targetHardMaxHits) { rec.targetHardMaxHits = hits; improved = true; }
+            }
+            else
+            {
+                if (hits > rec.targetMaxHits) { rec.targetMaxHits = hits; improved = true; }
+            }
+            if (improved) PersistAndSync(clientId, rec);
+        }
+
+        /// <summary>Lower is better.  No-op if <paramref name="dartsThrown"/> isn't an improvement.</summary>
+        public static void UpdateDartsCheckout(ulong clientId, DartsGameMode mode, int dartsThrown)
+        {
+            if (!NetworkRoles.IsServer) return;
+            EnsureLoaded();
+            if (dartsThrown <= 0) return;
+            if (!ResolveIdentity(clientId, out var steamId, out var name)) return;
+            var rec = GetOrCreate(steamId, name);
+
+            bool improved = false;
+            switch (mode)
+            {
+                case DartsGameMode.Bust:
+                    if (rec.dartsBestDartsBust < 0 || dartsThrown < rec.dartsBestDartsBust)
+                    { rec.dartsBestDartsBust = dartsThrown; improved = true; }
+                    break;
+                case DartsGameMode.NoBust:
+                    if (rec.dartsBestDartsNoBust < 0 || dartsThrown < rec.dartsBestDartsNoBust)
+                    { rec.dartsBestDartsNoBust = dartsThrown; improved = true; }
+                    break;
+                default:
+                    if (rec.dartsBestDartsDoubleOut < 0 || dartsThrown < rec.dartsBestDartsDoubleOut)
+                    { rec.dartsBestDartsDoubleOut = dartsThrown; improved = true; }
+                    break;
+            }
+            if (improved) PersistAndSync(clientId, rec);
+        }
+
+        private static void PersistAndSync(ulong clientId, PlayerRecord rec)
+        {
+            Save();
+            try { OpenWorldNetworkSync.SendPlayerRecordToClient(clientId, rec); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: client sync failed: " + ex.Message); }
+            // Any per-player improvement may also be a new global best —
+            // recompute and broadcast so every connected client's tooltip
+            // shows the updated LEADER line.
+            try { OpenWorldNetworkSync.BroadcastLeaderboard(ComputeLeaderboard()); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: leaderboard broadcast failed: " + ex.Message); }
+        }
+
+        /// <summary>
+        /// Walk every stored record and find the best-per-metric.  "Best"
+        /// is LOWEST for time-trial + darts (fewer seconds / fewer darts
+        /// to win = better) and HIGHEST for skeeball + target (more
+        /// points / hits = better).  Names that come back blank mean no
+        /// player has registered a score on that metric yet.
+        /// </summary>
+        public static LeaderboardSnapshot ComputeLeaderboard()
+        {
+            var lb = new LeaderboardSnapshot();
+            foreach (var kv in _byId)
+            {
+                var r = kv.Value;
+                if (r == null) continue;
+                string nm = string.IsNullOrEmpty(r.name) ? "?" : r.name;
+
+                // Time trial — lower is better.
+                if (r.timeTrialBestNormal > 0f && (lb.ttNormalSec < 0f || r.timeTrialBestNormal < lb.ttNormalSec))
+                { lb.ttNormalSec = r.timeTrialBestNormal; lb.ttNormalName = nm; }
+                if (r.timeTrialBestHard   > 0f && (lb.ttHardSec   < 0f || r.timeTrialBestHard   < lb.ttHardSec))
+                { lb.ttHardSec   = r.timeTrialBestHard;   lb.ttHardName   = nm; }
+
+                // Skeeball — higher is better.
+                if (r.skeeballHighPvP  > lb.skPvPScore)  { lb.skPvPScore  = r.skeeballHighPvP;  lb.skPvPName  = nm; }
+                if (r.skeeballHighCoOp > lb.skCoOpScore) { lb.skCoOpScore = r.skeeballHighCoOp; lb.skCoOpName = nm; }
+
+                // Target — higher is better.
+                if (r.targetEasyMaxHits > lb.tgEasyHits) { lb.tgEasyHits = r.targetEasyMaxHits; lb.tgEasyName = nm; }
+                if (r.targetMaxHits     > lb.tgMedHits)  { lb.tgMedHits  = r.targetMaxHits;     lb.tgMedName  = nm; }
+                if (r.targetHardMaxHits > lb.tgHardHits) { lb.tgHardHits = r.targetHardMaxHits; lb.tgHardName = nm; }
+
+                // Darts — fewer darts is better.
+                if (r.dartsBestDartsDoubleOut > 0 && (lb.dtDoubleOutDarts < 0 || r.dartsBestDartsDoubleOut < lb.dtDoubleOutDarts))
+                { lb.dtDoubleOutDarts = r.dartsBestDartsDoubleOut; lb.dtDoubleOutName = nm; }
+                if (r.dartsBestDartsBust     > 0 && (lb.dtBustDarts     < 0 || r.dartsBestDartsBust     < lb.dtBustDarts))
+                { lb.dtBustDarts     = r.dartsBestDartsBust;     lb.dtBustName     = nm; }
+                if (r.dartsBestDartsNoBust   > 0 && (lb.dtNoBustDarts   < 0 || r.dartsBestDartsNoBust   < lb.dtNoBustDarts))
+                { lb.dtNoBustDarts   = r.dartsBestDartsNoBust;   lb.dtNoBustName   = nm; }
+            }
+            return lb;
+        }
+
+        /// <summary>
+        /// Server: push <paramref name="clientId"/> their own record (if any).
+        /// Called from <see cref="OpenWorldNetworkSync.OnClientConnected_Server"/>
+        /// so the joiner's HUD has its PB suffix immediately, not only after
+        /// they finish another run.
+        /// </summary>
+        public static void SyncToClientOnConnect(ulong clientId)
+        {
+            if (!NetworkRoles.IsServer) return;
+            EnsureLoaded();
+            // Always send the current leaderboard so the joiner's tooltip
+            // shows the LEADER line even before they've earned any record
+            // of their own.  Independent of the per-client record below.
+            try { OpenWorldNetworkSync.SendLeaderboardToClient(clientId, ComputeLeaderboard()); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: connect leaderboard send failed: " + ex.Message); }
+
+            var rec = TryGetForClient(clientId);
+            if (rec == null) return;
+            try { OpenWorldNetworkSync.SendPlayerRecordToClient(clientId, rec); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: connect sync failed: " + ex.Message); }
+        }
+    }
+
+    /// <summary>
+    /// Client-side cache of the current server-wide leaderboard (best player
+    /// per metric).  Populated by the OWPMOD/Leaderboard CMM message; read
+    /// by OWPUI's records tooltip and ActivityHud's idle suffix to show the
+    /// "LEADER · Name X" line.
+    /// </summary>
+    public static class ClientLeaderboard
+    {
+        private static LeaderboardSnapshot _snap = new LeaderboardSnapshot();
+        public static LeaderboardSnapshot Snapshot => _snap;
+
+        public static void ApplyFromWire(string json)
+        {
+            if (string.IsNullOrEmpty(json)) { _snap = new LeaderboardSnapshot(); return; }
+            try
+            {
+                var parsed = JsonUtility.FromJson<LeaderboardSnapshot>(json);
+                if (parsed != null) _snap = parsed;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] ClientLeaderboard: decode failed: " + ex.Message);
+            }
+        }
+
+        public static void Clear() => _snap = new LeaderboardSnapshot();
+    }
+
+    /// <summary>
+    /// Client-side cache of the local player's own record, populated by the
+    /// OWPMOD/PlayerRecord CMM message.  Read by ActivityHud to append a "PB
+    /// X" suffix to the idle area label.
+    /// </summary>
+    public static class ClientPlayerRecords
+    {
+        private static PlayerRecord _mine;
+        public static PlayerRecord MyRecord => _mine;
+
+        /// <summary>Replace the cached record with the wire-decoded copy.</summary>
+        public static void ApplyFromWire(string json)
+        {
+            if (string.IsNullOrEmpty(json)) { _mine = null; return; }
+            try
+            {
+                var parsed = JsonUtility.FromJson<PlayerRecord>(json);
+                if (parsed != null) _mine = parsed;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] ClientPlayerRecords: decode failed: " + ex.Message);
+            }
+        }
+
+        public static void Clear() => _mine = null;
+
+        // ── HUD formatting ───────────────────────────────────────────
+
+        /// <summary>
+        /// Given the idle area label (output of AreaRegistry.FormatAreaName,
+        /// e.g. "TIME TRIAL", "SKEEBALL", "TARGET PRACTICE", "DARTS"),
+        /// return the " · PB X" suffix to append, or "" if no record fits
+        /// (unknown area, or no PB stored yet).
+        /// </summary>
+        public static string SuffixForArea(string areaName)
+        {
+            if (_mine == null || string.IsNullOrEmpty(areaName)) return "";
+
+            // Substring matching: the actual AreaIndicator child names ("TIME
+            // TRIAL", "SKEEBALL", "TARGET PRACTICE", "DARTS"/"DART BOARD",
+            // etc.) come from the AreaIndicators FBX and the artist may
+            // tweak them.  Contains-style lookups stay robust across small
+            // renames.  Check TIME TRIAL before TRIAL-less matches just in
+            // case ordering matters; case-insensitive throughout.
+            string upper = areaName.ToUpperInvariant();
+
+            if (upper.Contains("TIME TRIAL"))
+            {
+                float best = -1f;
+                if (_mine.timeTrialBestNormal > 0f) best = _mine.timeTrialBestNormal;
+                if (_mine.timeTrialBestHard   > 0f && (best < 0f || _mine.timeTrialBestHard < best))
+                    best = _mine.timeTrialBestHard;
+                if (best <= 0f) return "";
+                return " · PB " + FormatTime(best);
+            }
+            if (upper.Contains("SKEEBALL"))
+            {
+                if (_mine.skeeballHighPvP <= 0) return "";
+                return " · PB " + _mine.skeeballHighPvP;
+            }
+            if (upper.Contains("TARGET"))
+            {
+                int best = -1;
+                if (_mine.targetEasyMaxHits > best) best = _mine.targetEasyMaxHits;
+                if (_mine.targetMaxHits     > best) best = _mine.targetMaxHits;
+                if (_mine.targetHardMaxHits > best) best = _mine.targetHardMaxHits;
+                if (best <= 0) return "";
+                return " · PB " + best;
+            }
+            if (upper.Contains("DART"))
+            {
+                int best = -1;
+                if (_mine.dartsBestDartsDoubleOut > 0) best = _mine.dartsBestDartsDoubleOut;
+                if (_mine.dartsBestDartsBust      > 0 && (best < 0 || _mine.dartsBestDartsBust   < best))
+                    best = _mine.dartsBestDartsBust;
+                if (_mine.dartsBestDartsNoBust    > 0 && (best < 0 || _mine.dartsBestDartsNoBust < best))
+                    best = _mine.dartsBestDartsNoBust;
+                if (best <= 0) return "";
+                return " · PB " + best + " darts";
+            }
+            return "";
+        }
+
+        // MM:SS for >= 60s, else "S.s" with a single decimal so a sub-minute
+        // PB doesn't display as "00:42" (loses the fractional part).
+        private static string FormatTime(float seconds)
+        {
+            if (seconds >= 60f)
+            {
+                int total = Mathf.FloorToInt(seconds);
+                int mm = total / 60;
+                int ss = total % 60;
+                return mm + ":" + ss.ToString("D2");
+            }
+            return seconds.ToString("0.0") + "s";
+        }
+    }
+}

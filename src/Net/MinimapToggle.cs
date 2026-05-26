@@ -96,9 +96,17 @@ namespace MyPuckMod.Net
         // active window and stays bound to the live VE.
         private static EventCallback<GeometryChangedEvent> _squareGeomCb;
 
-        // Lazy-loaded custom texture.  Cached for the lifetime of the
-        // mod load (HideAndDontSave so scene reloads don't destroy it).
+        // Lazy-loaded custom textures.  Cached for the lifetime of the
+        // mod load (HideAndDontSave so scene reloads don't destroy them).
+        //   _outlineTexture → outline.png   (bottom layer, on outer Minimap VE)
+        //   _customTexture  → MiniMap.png   (middle layer, on Background VE —
+        //       vanilla's MinimapBackgroundOpacity slider auto-controls this
+        //       because Puck's SetBackgroundOpacity targets the same VE)
+        //   _poiTexture     → poi_overlay.png (top layer, on Foreground VE,
+        //       gated by OWPKeybindConfig.ShowPoiOverlay via display None/Flex)
         private static Texture2D _customTexture;
+        private static Texture2D _outlineTexture;
+        private static Texture2D _poiTexture;
 
         // Cached delegate for EventManager subscription so Disable can
         // unsubscribe without re-allocating a new closure.
@@ -122,6 +130,22 @@ namespace MyPuckMod.Net
         }
 
         public static void Reapply() => Apply();
+
+        /// <summary>
+        /// Push the current <see cref="OWPKeybindConfig.ShowPoiOverlay"/>
+        /// value to the live Foreground VE's display style.  Called by Apply
+        /// on every scene load and by the settings-panel toggle the moment
+        /// the user clicks it (no need to re-Apply the whole minimap).
+        /// </summary>
+        public static void ApplyPoiVisibility()
+        {
+            if (!_active) return;
+            if (_cachedForegroundVE == null) return;
+            bool show = OWPKeybindManager.Config.ShowPoiOverlay;
+            _cachedForegroundVE.style.display = show
+                ? new StyleEnum<DisplayStyle>(DisplayStyle.Flex)
+                : new StyleEnum<DisplayStyle>(DisplayStyle.None);
+        }
 
         // The vanilla UIMinimapController.Event_Everyone_OnLevelSpawned
         // sets `uiMinimap.Bounds = level.Bounds` — which would overwrite
@@ -280,36 +304,76 @@ namespace MyPuckMod.Net
                 if (wNow > 0f) _cachedMinimapVE.style.height = wNow;
             }
 
-            // Apply the custom skin.  Loading the texture lazily here
+            // Apply the custom skin.  Loading the textures lazily here
             // (rather than at Enable()) lets the first scene-load Reapply
-            // pick it up even if the file wasn't on disk during Enable().
+            // pick them up even if the files weren't on disk during Enable().
             //
             // Tree dump confirmed the vanilla layering:
             //   Background  → ice texture (under everything)
             //   Foreground  → rink outline + lines + face-off circles
             //   Content     → player / puck markers (keep these)
-            // We want a clean view of our open-world image with markers on
-            // top.  Clear Background's + Foreground's images (Foreground is
-            // what was drawing the rink overlay the user asked to remove),
-            // and paint our texture on the outer Minimap with ScaleToFit so
-            // the square 1080×1080 image isn't stretched into the portrait
-            // container.
+            // UITK draws parent backgroundImage first, then each child in
+            // document order, so the visible Z-order is:
+            //   outer Minimap bg → Background → Foreground → Content
+            // We exploit that to stack three open-world layers:
+            //   • outer Minimap bg  → outline.png            (bottom, always shows)
+            //   • Background bg     → MiniMap.png            (middle, slider-controlled)
+            //   • Foreground bg     → poi_overlay.png        (top, toggleable)
+            // MiniMap.png sits on the Background VE specifically so vanilla's
+            // MinimapBackgroundOpacity slider — which calls
+            // UIMinimap.SetBackgroundOpacity → background.style.opacity —
+            // dims/hides the gray landmasses while leaving the outline
+            // visible underneath.  Cranking that slider down reveals the
+            // outline alone; cranking it up shows the full landmass fill.
+            // POI visibility is gated by ShowPoiOverlay (mod setting) via
+            // Foreground.style.display, applied in ApplyPoiVisibility below.
             var tex = LoadCustomTexture();
+            var outline = LoadOutlineTexture();
+            var poi = LoadPoiTexture();
             if (tex != null)
             {
 #pragma warning disable CS0618
                 if (_cachedBackgroundVE != null)
-                    _cachedBackgroundVE.style.backgroundImage = StyleKeyword.None;
+                {
+                    _cachedBackgroundVE.style.backgroundImage = new StyleBackground(tex);
+                    _cachedBackgroundVE.style.unityBackgroundScaleMode =
+                        new StyleEnum<ScaleMode>(ScaleMode.ScaleToFit);
+                }
                 if (_cachedForegroundVE != null)
-                    _cachedForegroundVE.style.backgroundImage = StyleKeyword.None;
+                {
+                    if (poi != null)
+                    {
+                        _cachedForegroundVE.style.backgroundImage = new StyleBackground(poi);
+                        _cachedForegroundVE.style.unityBackgroundScaleMode =
+                            new StyleEnum<ScaleMode>(ScaleMode.ScaleToFit);
+                    }
+                    else
+                    {
+                        _cachedForegroundVE.style.backgroundImage = StyleKeyword.None;
+                    }
+                }
                 if (_cachedMinimapVE != null)
                 {
-                    _cachedMinimapVE.style.backgroundImage = new StyleBackground(tex);
+                    if (outline != null)
+                    {
+                        _cachedMinimapVE.style.backgroundImage = new StyleBackground(outline);
+                    }
+                    else
+                    {
+                        // Fallback so the layer still shows the open-world
+                        // map even when outline.png is missing — MiniMap.png
+                        // on Background still paints the gray landmasses,
+                        // but the user gets a visible warning instead of an
+                        // empty bottom layer.
+                        _cachedMinimapVE.style.backgroundImage = new StyleBackground(tex);
+                    }
                     _cachedMinimapVE.style.unityBackgroundScaleMode =
                         new StyleEnum<ScaleMode>(ScaleMode.ScaleToFit);
                 }
 #pragma warning restore CS0618
             }
+
+            ApplyPoiVisibility();
 
             // Lock the team-flip behaviour: vanilla UIMinimap negates every
             // player / puck world position when the local player is on the
@@ -395,9 +459,21 @@ namespace MyPuckMod.Net
                     // correct keyword (Initial resets to spec default,
                     // Null clears the inline so USS cascade wins).
                     if (_cachedBackgroundVE != null)
+                    {
                         _cachedBackgroundVE.style.backgroundImage = StyleKeyword.Null;
+#pragma warning disable CS0618
+                        _cachedBackgroundVE.style.unityBackgroundScaleMode = StyleKeyword.Null;
+#pragma warning restore CS0618
+                    }
                     if (_cachedForegroundVE != null)
+                    {
                         _cachedForegroundVE.style.backgroundImage = StyleKeyword.Null;
+                        // Release any display override our POI toggle pushed.
+                        _cachedForegroundVE.style.display = StyleKeyword.Null;
+#pragma warning disable CS0618
+                        _cachedForegroundVE.style.unityBackgroundScaleMode = StyleKeyword.Null;
+#pragma warning restore CS0618
+                    }
                     if (_cachedMinimapVE != null)
                     {
                         _cachedMinimapVE.style.backgroundImage = StyleKeyword.Null;
@@ -439,9 +515,22 @@ namespace MyPuckMod.Net
                             miniVE.style.unityBackgroundScaleMode = StyleKeyword.Null;
 #pragma warning restore CS0618
                             var bg = miniVE.Q<VisualElement>("Background");
-                            if (bg != null) bg.style.backgroundImage = StyleKeyword.Null;
+                            if (bg != null)
+                            {
+                                bg.style.backgroundImage = StyleKeyword.Null;
+#pragma warning disable CS0618
+                                bg.style.unityBackgroundScaleMode = StyleKeyword.Null;
+#pragma warning restore CS0618
+                            }
                             var fg = miniVE.Q<VisualElement>("Foreground");
-                            if (fg != null) fg.style.backgroundImage = StyleKeyword.Null;
+                            if (fg != null)
+                            {
+                                fg.style.backgroundImage = StyleKeyword.Null;
+                                fg.style.display = StyleKeyword.Null;
+#pragma warning disable CS0618
+                                fg.style.unityBackgroundScaleMode = StyleKeyword.Null;
+#pragma warning restore CS0618
+                            }
                         }
                         // Same display-override release as the snapshot path.
                         view.style.display = StyleKeyword.Null;
@@ -680,8 +769,23 @@ namespace MyPuckMod.Net
         }
 
         private static Texture2D LoadCustomTexture()
+            => LoadAssetTexture("MiniMap.png", "OWP_MinimapImage", ref _customTexture);
+
+        private static Texture2D LoadOutlineTexture()
+            => LoadAssetTexture("outline.png", "OWP_MinimapOutline", ref _outlineTexture);
+
+        private static Texture2D LoadPoiTexture()
+            => LoadAssetTexture("poi_overlay.png", "OWP_MinimapPoi", ref _poiTexture);
+
+        // Generic loader for PNGs that ship alongside the DLL.  Mirrors the
+        // candidate-paths logic from OWPUI.LoadWelcomeTexture so the asset
+        // is found whether it sits next to the dll (Steam Plugins folder)
+        // or under a Windows/Linux subdir (some packaging tools nest by
+        // platform).  Cached via the supplied ref so repeated calls are
+        // a single dictionary-style read.
+        private static Texture2D LoadAssetTexture(string fileName, string texName, ref Texture2D cache)
         {
-            if (_customTexture != null) return _customTexture;
+            if (cache != null) return cache;
 
             try
             {
@@ -689,15 +793,11 @@ namespace MyPuckMod.Net
                     System.Reflection.Assembly.GetExecutingAssembly().Location);
                 if (string.IsNullOrEmpty(modPath)) return null;
 
-                // Mirror the candidate-paths logic from OWPUI.LoadWelcomeTexture
-                // so the asset is found whether it sits next to the dll
-                // (Steam Plugins folder) or under a Windows/Linux subdir
-                // (some packaging tools nest by platform).
                 string[] candidates =
                 {
-                    Path.Combine(modPath, "MiniMap.png"),
-                    Path.Combine(modPath, "Windows", "MiniMap.png"),
-                    Path.Combine(modPath, "Linux",   "MiniMap.png"),
+                    Path.Combine(modPath, fileName),
+                    Path.Combine(modPath, "Windows", fileName),
+                    Path.Combine(modPath, "Linux",   fileName),
                 };
 
                 foreach (var p in candidates)
@@ -705,24 +805,24 @@ namespace MyPuckMod.Net
                     if (!File.Exists(p)) continue;
                     byte[] bytes = File.ReadAllBytes(p);
                     var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
-                    tex.name = "OWP_MinimapImage";
+                    tex.name = texName;
                     tex.hideFlags = HideFlags.HideAndDontSave;
                     if (tex.LoadImage(bytes))
                     {
-                        _customTexture = tex;
-                        Debug.Log("[OWP] Minimap texture loaded from " + p
+                        cache = tex;
+                        Debug.Log("[OWP] " + fileName + " loaded from " + p
                                   + " (" + tex.width + "x" + tex.height + ").");
-                        return _customTexture;
+                        return cache;
                     }
                     UnityEngine.Object.Destroy(tex);
-                    Debug.LogWarning("[OWP] MiniMap.png found at " + p
+                    Debug.LogWarning("[OWP] " + fileName + " found at " + p
                                      + " but Texture2D.LoadImage failed.");
                 }
-                Debug.LogWarning("[OWP] MiniMap.png not found next to mod DLL — vanilla rink texture stays in place.");
+                Debug.LogWarning("[OWP] " + fileName + " not found next to mod DLL.");
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[OWP] LoadCustomTexture failed: " + ex.Message);
+                Debug.LogWarning("[OWP] LoadAssetTexture(" + fileName + ") failed: " + ex.Message);
             }
             return null;
         }

@@ -16,15 +16,14 @@ namespace MyPuckMod
     /// machine hook on <see cref="TimeTrial"/>.
     ///
     /// Semantics:
-    ///   QueueArea  — fires on OnTriggerEXIT.  Players are teleported
-    ///                INSIDE the queue area at launch; the countdown
-    ///                runs while they wait; once GO! flips the state
-    ///                to Running, the moment they skate OUT of the
-    ///                queue area their personal timer starts.
+    ///   QueueArea  — kept for backwards compatibility only.  Timers
+    ///                start at GO! now; this gate fires nothing useful
+    ///                server-side and isn't spawned with a client-side
+    ///                volume — the lobby prompt uses distance polling.
     ///   CheckPoint — fires on OnTriggerENTER.  Marks the mid-course
     ///                gate as passed.
     ///   FinishLine — fires on OnTriggerENTER.  Validates checkpoint
-    ///                + puck-nearby and either finishes the run or DNFs.
+    ///                + body crossing and finishes the run.
     ///
     /// Each hook short-circuits internally when no trial is active,
     /// so players walking past the gates outside of a trial do nothing.

@@ -41,6 +41,14 @@ namespace MyPuckMod.UI
         private UITK.Label _challengePopupLabel;
         private bool _challengePopupVisible;
 
+        // Floating records tooltip — parented to the UIDocument root (NOT
+        // _panel) so it can render OVER the panel surface and follow the
+        // cursor freely.  PickingMode.Ignore so it never blocks the row's
+        // click handler.  Hidden by default; shown by row PointerEnter
+        // callbacks in BuildActivityButtonRow.
+        private UITK.VisualElement _recordsTooltip;
+        private UITK.Label _recordsTooltipLabel;
+
         // Singleton accessor — PuckAttackBehaviour uses this to auto-open the
         // panel on the Welcome tab when a player joins an OWP server.
         public static OWPUI Instance { get; private set; }
@@ -194,7 +202,7 @@ namespace MyPuckMod.UI
             // EASY / MEDIUM / HARD modal (see ShowTargetDifficultyModal)
             // instead of dispatching a command directly.  STOP works for
             // whichever difficulty is currently running.
-            ("START TARGET",      "Spawn a target with a 5-minute session timer — pick Easy / Medium / Hard.",
+            ("START TARGET",      "Spawn a target. Pick Easy, Medium, or Hard. 5-minute session.",
                                   TARGET_PICKER_SENTINEL, "/targetstop",
                                   new[] { "Target", "Target Easy", "Target Hard" }, false),
             // Lobby-flow rows.  START opens (or joins) the activity's
@@ -205,9 +213,9 @@ namespace MyPuckMod.UI
             // snapshot (SyncActivityRowsFromLobby), so the pill flips
             // back to START when someone else cancels or the activity
             // launches.
-            ("DARTS DUEL",        "Open a darts lobby.  Use the side panel to invite a player and launch when ready.", "__lobby_darts__",    "__lobby_darts_stop__",    null, false),
-            ("SKEEBALL DUEL",     "Open a skeeball lobby.  1-2 players via the side panel.",                            "__lobby_skeeball__", "__lobby_skeeball_stop__", null, false),
-            ("CURLING DUEL",      "Open a curling lobby.  2-4 players via the side panel.",                             "__lobby_curling__",  "__lobby_curling_stop__",  null, false),
+            ("DARTS DUEL",        "Open a darts lobby.  1-4 players via the side panel.",                               "__lobby_darts__",    "__lobby_darts_stop__",    null, false),
+            ("SKEEBALL DUEL",     "Open a skeeball lobby. 1-4 players. 3-minute round, pink/blue/green zones score.", "__lobby_skeeball__", "__lobby_skeeball_stop__", null, false),
+            ("CURLING DUEL",      "Open a curling lobby.  1-4 players via the side panel.",                             "__lobby_curling__",  "__lobby_curling_stop__",  null, false),
             ("TIME TRIAL",        "Open a time-trial lobby.  1-4 racers via the side panel.",                           "__lobby_timetrial__","__lobby_timetrial_stop__",null, false),
             ("OBSTACLE COURSE",   "Spawns the preset-1 obstacle course around the world.",                        "/p1",          "/clearobjects", null, true),
             ("ZIGZAG DRILL",      "Lays down a row of zigzag gates to weave through.",                            "/spawnzigzag", "/clearobjects", null, true),
@@ -231,9 +239,10 @@ namespace MyPuckMod.UI
             ("TIME TRIALS",     "Line up at the time trials course (2-player).",       "/owp_tp_timetrials"),
             ("THEATRE",         "Sit in the theatre (2-player).",                      "/owp_tp_theatre"),
             ("WATERFALL",       "Visit the waterfall viewpoint.",                     "/owp_tp_waterfall"),
-            ("TINY RIVER",      "Visit the tiny river.",                              "/owp_tp_tinyriver"),
+            ("LITTLE CREEK",    "Visit the little creek.",                            "/owp_tp_tinyriver"),
             ("RAPIDS",          "Visit the rapids.",                                  "/owp_tp_rapids"),
             ("TARGET PRACTICE", "Stand at the target practice area.",                 "/owp_tp_targetpractice"),
+            ("CAVE",            "Visit the cave.",                                    "/owp_tp_cave"),
         };
 
         // Per-row "is currently running" state for toggleable Activities
@@ -366,11 +375,24 @@ namespace MyPuckMod.UI
         {
             if (Instance == this) Instance = null;
             UI.ActivityHud.OnStateChanged -= OnActivityHudStateChanged;
+            // Network-sync event unsubs.  BuildLobbySideUI's -= / +=
+            // pattern only protects against double-subscription on the
+            // SAME instance — a destroyed-then-recreated OWPUI gets a
+            // new bound method whose reference doesn't match the old
+            // subscription, so the old binding lingers and fires into
+            // a destroyed VisualElement.  Unsubscribe both events here.
+            Net.OpenWorldNetworkSync.OnLobbySnapshotChanged   -= RefreshLobbyUI;
+            Net.OpenWorldNetworkSync.OnLobbySnapshotChanged   -= RefreshQueuePrompt;
+            Net.OpenWorldNetworkSync.OnActiveActivityChanged  -= RefreshLobbyUI;
+            Net.OpenWorldNetworkSync.OnActiveActivityChanged  -= RefreshQueuePrompt;
             _panel?.RemoveFromHierarchy();
             _backdrop?.RemoveFromHierarchy();
             _captureOverlay?.RemoveFromHierarchy();
             _challengePopup?.RemoveFromHierarchy();
             _targetPickerBackdrop?.RemoveFromHierarchy();
+            _dartsModePickerBackdrop?.RemoveFromHierarchy();
+            _timeTrialModePickerBackdrop?.RemoveFromHierarchy();
+            _skeeballModePickerBackdrop?.RemoveFromHierarchy();
         }
 
         // ── Challenge popup (top-right, non-input-stealing) ────────────
@@ -582,6 +604,11 @@ namespace MyPuckMod.UI
             _panel.style.display    = DisplayStyle.None;
             _isVisible = false;
             SetLobbySideUIVisible(false);
+            // Tear down any open records tooltip — UI Toolkit doesn't
+            // dispatch PointerLeave to hover targets when their ancestor
+            // is hidden, so without this the tooltip can stay floating
+            // over the in-world view after F1 closes mid-hover.
+            HideRecordsTooltip();
             // Restore IsMouseRequired BEFORE the cursor — the game pipes
             // IsMouseRequired changes through ApplicationManager.SetMouseVisibility,
             // which also writes cursor state.  Doing it first lets our explicit
@@ -643,6 +670,58 @@ namespace MyPuckMod.UI
             _savedCursorState = false;
         }
 
+        // Set true while a standalone modal (no F1 panel open) is
+        // holding cursor + input control on the player's behalf.  Lets
+        // the modal-hide path know whether to release cursor/input
+        // (true) or leave it for F1 to manage (false).
+        private bool _modalOwnsCursor;
+
+        /// <summary>
+        /// Make a standalone modal (mode picker etc.) usable when the
+        /// F1 panel ISN'T already open — the L-key launch path and
+        /// queue-prompt button both invoke modals without the F1 panel
+        /// having grabbed cursor + input first.  Idempotent + cheap to
+        /// call from the F1-open path too (no-op when F1 is visible
+        /// since F1 already owns cursor + input).
+        ///
+        /// Also creates the UI document if it hasn't been built yet
+        /// (modals live under _doc.rootVisualElement, which is null
+        /// until CreateUI runs for the first time).
+        /// </summary>
+        private void EnsureModalCursorAndDoc()
+        {
+            if (_panel == null) CreateUI();
+            if (_isVisible) return;   // F1 already owns cursor + input
+            if (_modalOwnsCursor) return;
+
+            _prevLockState     = UnityEngine.Cursor.lockState;
+            _prevCursorVisible = UnityEngine.Cursor.visible;
+            _savedCursorState  = true;
+
+            UnityEngine.Cursor.lockState = CursorLockMode.None;
+            UnityEngine.Cursor.visible   = true;
+
+            SuppressPlayerInput();
+            _modalOwnsCursor = true;
+        }
+
+        /// <summary>
+        /// Counterpart to <see cref="EnsureModalCursorAndDoc"/> — only
+        /// releases cursor + input if THIS modal grabbed them (F1
+        /// staying open would have meant we never grabbed in the first
+        /// place, so no-op there).
+        /// </summary>
+        private void ReleaseModalCursorIfGrabbed()
+        {
+            if (!_modalOwnsCursor) return;
+            // If the F1 panel opened while the modal was up, it now
+            // owns cursor + input — bow out without releasing.
+            if (_isVisible) { _modalOwnsCursor = false; return; }
+            RestorePlayerInput();
+            RestoreCursor();
+            _modalOwnsCursor = false;
+        }
+
         private void Update()
         {
             // Mod is inert on vanilla servers / when offline.  Force-hide the
@@ -656,12 +735,24 @@ namespace MyPuckMod.UI
             }
 
             // Toggle UI with F1 (works even when panel is closed).
+            // When a picker modal is up, F1 closes the MODAL first
+            // rather than toggling the F1 panel underneath — a raw
+            // F1 toggle would otherwise leave the modal orphaned and
+            // (on the L-key open path) leak the cursor-grab state
+            // into a half-open UI.
             var kb = Keyboard.current;
             if (kb != null && !IsChatOpen() && kb[ToggleKey].wasPressedThisFrame && !_isCapturing)
             {
+                if (IsAnyPickerModalVisible) { HideAnyPickerModal(); return; }
                 ToggleUI();
                 return;
             }
+
+            // Queue-area distance poll — drives the time-trial lobby
+            // prompt's enter/exit transitions.  Cheap (one transform
+            // lookup + XZ distance check), runs every frame so a player
+            // stepping in/out of the queue gets immediate UI feedback.
+            PollQueueAreaPresence();
 
             // Challenge popup hotkeys — Y accepts, N declines.  Active
             // ONLY when the popup is currently shown and the chat input
@@ -680,6 +771,30 @@ namespace MyPuckMod.UI
                     SendDartsResponse("/darts decline");
                     return;
                 }
+            }
+
+            // Queue-area prompt hotkeys — H/J/L/K dispatch the action
+            // currently shown on the prompt.  Same activation rules as
+            // the challenge popup (works while skating, not while chat
+            // / capture is up).
+            if (QueuePromptVisible && kb != null && !IsChatOpen() && !_isCapturing)
+            {
+                if (kb.hKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.H)) return;
+                if (kb.jKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.J)) return;
+                if (kb.lKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.L)) return;
+                if (kb.kKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.K)) return;
+            }
+
+            // ESC closes the topmost picker modal first, regardless of
+            // whether the F1 panel itself is open.  Modals opened via
+            // the L-key shortcut (no F1) need ESC to dismiss; modals
+            // opened from F1 need ESC to close just the modal without
+            // also closing F1.  Either way HideAnyPickerModal handles
+            // cursor restoration via the picker's Hide path.
+            if (IsAnyPickerModalVisible && kb != null && kb.escapeKey.wasPressedThisFrame)
+            {
+                HideAnyPickerModal();
+                return;
             }
 
             if (!_isVisible && !_isCapturing)
@@ -777,6 +892,7 @@ namespace MyPuckMod.UI
                 // when the cursor is unlocked (e.g. F1 is open).
                 BuildChallengePopup(root);
                 BuildLobbySideUI(root);
+                BuildRecordsTooltip(root);
 
                 _backdrop = new UITK.VisualElement { name = "OWP_Backdrop" };
                 _backdrop.style.position = Position.Absolute;
@@ -1290,9 +1406,9 @@ namespace MyPuckMod.UI
 
             _settingsSectionVE.Add(BuildToggleRow(
                 "SPAWN PUCK OVER STICK",
-                "When on, SPAWN PUCK drops the puck right over your stick "
-              + "carrying your velocity — MaxPractice-style.  When off, the "
-              + "puck spawns 2 m in front of you on the ice.",
+                "When on, SPAWN PUCK drops the puck over your stick, "
+              + "carrying your velocity. When off, the puck spawns "
+              + "2 m in front of you on the ice.",
                 () => _spawnModeOverStickUI,
                 v =>
                 {
@@ -1301,13 +1417,25 @@ namespace MyPuckMod.UI
                     OWPKeybindManager.SaveConfig();
                 }));
 
+            _settingsSectionVE.Add(BuildToggleRow(
+                "SHOW POI OVERLAY",
+                "Draws the labelled points of interest on top of the minimap. "
+              + "The minimap fill rides the vanilla Minimap Background Opacity slider. "
+              + "Drop it to reveal just the outline.",
+                () => OWPKeybindManager.Config.ShowPoiOverlay,
+                v =>
+                {
+                    OWPKeybindManager.Config.ShowPoiOverlay = v;
+                    OWPKeybindManager.SaveConfig();
+                    MinimapToggle.ApplyPoiVisibility();
+                }));
+
             _settingsSectionVE.Add(BuildPresetDropdownRow(
                 "CONFIG PRESET",
-                "Picks the physics ruleset applied to YOUR skater, stick, and "
-              + "puck.  Other players are unaffected — everyone can run a "
-              + "different preset on the same server.  Vanilla = base game; "
-              + "Ponce / PHL apply the tournament feels; Custom unlocks "
-              + "per-field sliders below.",
+                "Picks the physics ruleset for YOUR skater, stick, and puck. "
+              + "Other players are unaffected. Vanilla is base game. "
+              + "Ponce and PHL apply tournament feels. "
+              + "Custom unlocks per-field sliders below.",
                 getter: () => _presetUI,
                 setter: p =>
                 {
@@ -1443,7 +1571,7 @@ namespace MyPuckMod.UI
             B("Puck",     "PuckDragSpeedDependence",       "SPEED-DEPENDENT DRAG",     "If on, drag grows cubically when puck speed exceeds NOMINAL SPEED."),
             F("Puck",     "PuckNominalSpeed",              "PUCK NOMINAL SPEED",       "Reference speed where the cubic-drag curve crosses base drag.",         0f, 50f, 0.5f),
             F("Puck",     "PuckDragFactor",                "PUCK DRAG FACTOR",         "Strength of the cubic drag term above NOMINAL SPEED.",                  0f, 0.01f, 0.0001f, "0.0000"),
-            B("Puck",     "EnablePuckThroughGroin",        "PUCK THROUGH GROIN",       "Puck phases through your groin collider (lets it pop the 5-hole).  Skater-only — goalies are unaffected."),
+            B("Puck",     "EnablePuckThroughGroin",        "PUCK THROUGH GROIN",       "Puck phases through your groin collider. Skater-only."),
             // ── Goalie ───────────────────────────────────────────────
             // Movement caps + positioner-output applied ONLY when the
             // player is in the Goalie role.  Skater fields above don't
@@ -1454,7 +1582,7 @@ namespace MyPuckMod.UI
             F("Goalie",   "GoalieMaxBackwardsSpeed",       "GOALIE MAX BACK SPEED",    "Backward speed cap for a Goalie.",                                      0f, 15f, 0.1f),
             F("Goalie",   "GoalieMaxBackwardsSprintSpeed", "GOALIE MAX BACK SPRINT",   "Sprint backward cap for a Goalie.",                                     0f, 15f, 0.1f),
             F("Goalie",   "GoalieTurnMaxSpeed",            "GOALIE TURN MAX SPEED",    "Cap on Goalie rotation speed.",                                         0f,  5f, 0.05f),
-            F("Goalie",   "GoalieTurnAcceleration",        "GOALIE TURN ACCEL",        "Goalie turn acceleration (static — no speed scaling).",                 0f, 10f, 0.05f),
+            F("Goalie",   "GoalieTurnAcceleration",        "GOALIE TURN ACCEL",        "Goalie turn acceleration.",                                             0f, 10f, 0.05f),
             F("Goalie",   "GoalieTurnBrakeAcceleration",   "GOALIE TURN BRAKE",        "Goalie counter-turn brake (static).",                                   0f, 20f, 0.1f),
             F("Goalie",   "GoalieTurnDrag",                "GOALIE TURN DRAG",         "Goalie angular-velocity damping.",                                      0f, 10f, 0.1f),
             F("Goalie",   "GoaliePositionerOutputMax",     "GOALIE POSITIONER OUT MAX","Stick-positioner PID output cap for goalies (replaces POSITIONER OUTPUT MAX in that role).", 0f, 3000f, 50f, "0"),
@@ -1508,7 +1636,7 @@ namespace MyPuckMod.UI
                 return;
             }
 
-            var banner = new UITK.Label("EDITING CUSTOM PRESET — changes save and push to server live.");
+            var banner = new UITK.Label("EDITING CUSTOM PRESET. Changes save and push to server live.");
             banner.style.fontSize = 11;
             banner.style.color = Accent;
             banner.style.unityFontStyleAndWeight = FontStyle.Bold;
@@ -1596,7 +1724,7 @@ namespace MyPuckMod.UI
                 void RefreshPill()
                 {
                     bool v = field != null && (bool)field.GetValue(values);
-                    pill.text = field == null ? "—" : (v ? "ON" : "OFF");
+                    pill.text = field == null ? "-" : (v ? "ON" : "OFF");
                     pill.style.backgroundColor = new UITK.StyleColor(v && editable ? AccentDim : ButtonBg);
                     pill.style.color = editable ? (v ? TextPrimary : TextMuted) : TextDim;
                     SetBorderColor(pill, v && editable ? Accent : PanelBorder);
@@ -1695,7 +1823,7 @@ namespace MyPuckMod.UI
                     string text;
                     if (field == null)
                     {
-                        text = "—";
+                        text = "-";
                     }
                     else
                     {
@@ -2466,7 +2594,7 @@ namespace MyPuckMod.UI
             ForceUIFont(_duelPickerTitleLabel);
             _duelPickerPanel.Add(_duelPickerTitleLabel);
 
-            var blurb = new UITK.Label("Click INVITE next to an opponent — they'll see an accept-popup. Once they accept, both players teleport to the activity area.");
+            var blurb = new UITK.Label("Click INVITE next to an opponent. They'll see an accept-popup. Once accepted, both players teleport to the activity area.");
             blurb.style.fontSize = 11;
             blurb.style.color = TextMuted;
             blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
@@ -2558,7 +2686,7 @@ namespace MyPuckMod.UI
             ForceUIFont(title);
             _targetPickerPanel.Add(title);
 
-            var blurb = new UITK.Label("Pick a difficulty — 5-minute session timer either way.");
+            var blurb = new UITK.Label("Pick a difficulty. 5-minute session timer either way.");
             blurb.style.fontSize = 11;
             blurb.style.color = TextMuted;
             blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
@@ -2632,6 +2760,466 @@ namespace MyPuckMod.UI
                 // Match the normal Activity-row START flow — close the
                 // F1 panel so the spawning target is visible immediately.
                 HideUI();
+            };
+            row.Add(btn);
+            return row;
+        }
+
+        // ── Darts mode picker (Double Out / Bust / No Bust) ────────────
+        // Mirrors the target-difficulty modal pattern.  Shown when the
+        // host clicks LAUNCH in the darts lobby — picks the rule set
+        // (see DartsGameMode) and sends `/darts launch <mode>` to the
+        // server.  The lobby is closed and the duel starts with the
+        // chosen rules.
+
+        private UITK.VisualElement _dartsModePickerBackdrop;
+        private UITK.VisualElement _dartsModePickerPanel;
+
+        private void ShowDartsModePickerModal()
+        {
+            EnsureModalCursorAndDoc();
+            if (_dartsModePickerBackdrop == null) BuildDartsModePickerModal();
+            if (_dartsModePickerBackdrop == null) { ReleaseModalCursorIfGrabbed(); return; }
+            _dartsModePickerBackdrop.style.display = UITK.DisplayStyle.Flex;
+        }
+
+        private void HideDartsModePickerModal()
+        {
+            if (_dartsModePickerBackdrop != null)
+                _dartsModePickerBackdrop.style.display = UITK.DisplayStyle.None;
+            ReleaseModalCursorIfGrabbed();
+        }
+
+        private void BuildDartsModePickerModal()
+        {
+            var root = _doc != null ? _doc.rootVisualElement : null;
+            if (root == null) return;
+
+            _dartsModePickerBackdrop = new UITK.VisualElement { name = "OWP_DartsModePickerBackdrop" };
+            _dartsModePickerBackdrop.style.position = UITK.Position.Absolute;
+            _dartsModePickerBackdrop.style.left = 0; _dartsModePickerBackdrop.style.top = 0;
+            _dartsModePickerBackdrop.style.right = 0; _dartsModePickerBackdrop.style.bottom = 0;
+            _dartsModePickerBackdrop.style.backgroundColor = new UITK.StyleColor(Backdrop);
+            _dartsModePickerBackdrop.style.display = UITK.DisplayStyle.None;
+            _dartsModePickerBackdrop.pickingMode = UITK.PickingMode.Position;
+            _dartsModePickerBackdrop.RegisterCallback<UITK.PointerUpEvent>(_ => HideDartsModePickerModal());
+
+            _dartsModePickerPanel = new UITK.VisualElement { name = "OWP_DartsModePickerPanel" };
+            _dartsModePickerPanel.style.position = UITK.Position.Absolute;
+            _dartsModePickerPanel.style.left = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _dartsModePickerPanel.style.top  = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _dartsModePickerPanel.style.translate = new UITK.Translate(
+                new UITK.Length(-50, UITK.LengthUnit.Percent),
+                new UITK.Length(-50, UITK.LengthUnit.Percent), 0f);
+            _dartsModePickerPanel.style.width = 380;
+            _dartsModePickerPanel.style.paddingLeft = 18; _dartsModePickerPanel.style.paddingRight = 18;
+            _dartsModePickerPanel.style.paddingTop  = 16; _dartsModePickerPanel.style.paddingBottom = 14;
+            _dartsModePickerPanel.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _dartsModePickerPanel.style.borderTopLeftRadius = 10; _dartsModePickerPanel.style.borderTopRightRadius = 10;
+            _dartsModePickerPanel.style.borderBottomLeftRadius = 10; _dartsModePickerPanel.style.borderBottomRightRadius = 10;
+            SetBorderColor(_dartsModePickerPanel, Accent);
+            SetBorderWidth(_dartsModePickerPanel, 1f);
+            _dartsModePickerPanel.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+            var title = new UITK.Label("DARTS MODE");
+            title.style.fontSize = 13;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 3;
+            title.style.marginBottom = 4;
+            ForceUIFont(title);
+            _dartsModePickerPanel.Add(title);
+
+            var blurb = new UITK.Label("Pick how the game finishes. 501 either way, 3 darts per turn.");
+            blurb.style.fontSize = 11;
+            blurb.style.color = TextMuted;
+            blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
+            blurb.style.marginBottom = 12;
+            ForceUIFont(blurb);
+            _dartsModePickerPanel.Add(blurb);
+
+            _dartsModePickerPanel.Add(BuildDartsModeButton(
+                "DOUBLE OUT", "Must finish on a double.  Bust on overshoot / land on 1 / 0-without-double.",
+                "/darts host dout", Accent, AccentDim));
+            _dartsModePickerPanel.Add(BuildDartsModeButton(
+                "BUST", "Any dart finishes you at exactly 0.  Bust on overshoot only.",
+                "/darts host bust",
+                new Color32(255, 170, 60, 255),
+                new Color32(120, 80, 30, 255)));
+            _dartsModePickerPanel.Add(BuildDartsModeButton(
+                "NO BUST", "Any dart at or below 0 wins. Overshoots count. No bust ever.",
+                "/darts host nobust",
+                new Color32(120, 200, 120, 255),
+                new Color32(40, 80, 40, 255)));
+
+            var cancelRow = new UITK.VisualElement();
+            cancelRow.style.flexDirection = UITK.FlexDirection.Row;
+            cancelRow.style.justifyContent = UITK.Justify.Center;
+            cancelRow.style.marginTop = 8;
+            var cancelBtn = MakePopupButton("CANCEL", new Color(0.7f, 0.7f, 0.75f, 1f), ButtonBg);
+            cancelBtn.style.minWidth = 120; cancelBtn.style.maxWidth = 120;
+            cancelBtn.clicked += () => HideDartsModePickerModal();
+            cancelRow.Add(cancelBtn);
+            _dartsModePickerPanel.Add(cancelRow);
+
+            _dartsModePickerBackdrop.Add(_dartsModePickerPanel);
+            root.Add(_dartsModePickerBackdrop);
+        }
+
+        // ── TimeTrial mode picker (Normal / Hard) ──────────────────────
+        // Hard mode disables puck-spawning for the duration of the
+        // trial — see TimeTrialMode.Hard.  Same modal pattern as the
+        // darts picker; sends `/timetrial launch <mode>`.
+
+        private UITK.VisualElement _timeTrialModePickerBackdrop;
+        private UITK.VisualElement _timeTrialModePickerPanel;
+
+        private void ShowTimeTrialModePickerModal()
+        {
+            EnsureModalCursorAndDoc();
+            if (_timeTrialModePickerBackdrop == null) BuildTimeTrialModePickerModal();
+            if (_timeTrialModePickerBackdrop == null) { ReleaseModalCursorIfGrabbed(); return; }
+            _timeTrialModePickerBackdrop.style.display = UITK.DisplayStyle.Flex;
+        }
+
+        private void HideTimeTrialModePickerModal()
+        {
+            if (_timeTrialModePickerBackdrop != null)
+                _timeTrialModePickerBackdrop.style.display = UITK.DisplayStyle.None;
+            ReleaseModalCursorIfGrabbed();
+        }
+
+        private void BuildTimeTrialModePickerModal()
+        {
+            var root = _doc != null ? _doc.rootVisualElement : null;
+            if (root == null) return;
+
+            _timeTrialModePickerBackdrop = new UITK.VisualElement { name = "OWP_TimeTrialModePickerBackdrop" };
+            _timeTrialModePickerBackdrop.style.position = UITK.Position.Absolute;
+            _timeTrialModePickerBackdrop.style.left = 0; _timeTrialModePickerBackdrop.style.top = 0;
+            _timeTrialModePickerBackdrop.style.right = 0; _timeTrialModePickerBackdrop.style.bottom = 0;
+            _timeTrialModePickerBackdrop.style.backgroundColor = new UITK.StyleColor(Backdrop);
+            _timeTrialModePickerBackdrop.style.display = UITK.DisplayStyle.None;
+            _timeTrialModePickerBackdrop.pickingMode = UITK.PickingMode.Position;
+            _timeTrialModePickerBackdrop.RegisterCallback<UITK.PointerUpEvent>(_ => HideTimeTrialModePickerModal());
+
+            _timeTrialModePickerPanel = new UITK.VisualElement { name = "OWP_TimeTrialModePickerPanel" };
+            _timeTrialModePickerPanel.style.position = UITK.Position.Absolute;
+            _timeTrialModePickerPanel.style.left = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _timeTrialModePickerPanel.style.top  = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _timeTrialModePickerPanel.style.translate = new UITK.Translate(
+                new UITK.Length(-50, UITK.LengthUnit.Percent),
+                new UITK.Length(-50, UITK.LengthUnit.Percent), 0f);
+            _timeTrialModePickerPanel.style.width = 380;
+            _timeTrialModePickerPanel.style.paddingLeft = 18; _timeTrialModePickerPanel.style.paddingRight = 18;
+            _timeTrialModePickerPanel.style.paddingTop  = 16; _timeTrialModePickerPanel.style.paddingBottom = 14;
+            _timeTrialModePickerPanel.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _timeTrialModePickerPanel.style.borderTopLeftRadius = 10; _timeTrialModePickerPanel.style.borderTopRightRadius = 10;
+            _timeTrialModePickerPanel.style.borderBottomLeftRadius = 10; _timeTrialModePickerPanel.style.borderBottomRightRadius = 10;
+            SetBorderColor(_timeTrialModePickerPanel, Accent);
+            SetBorderWidth(_timeTrialModePickerPanel, 1f);
+            _timeTrialModePickerPanel.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+            var title = new UITK.Label("TIME TRIAL MODE");
+            title.style.fontSize = 13;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 3;
+            title.style.marginBottom = 4;
+            ForceUIFont(title);
+            _timeTrialModePickerPanel.Add(title);
+
+            var blurb = new UITK.Label("Pick a difficulty. 5-minute timeout either way.");
+            blurb.style.fontSize = 11;
+            blurb.style.color = TextMuted;
+            blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
+            blurb.style.marginBottom = 12;
+            ForceUIFont(blurb);
+            _timeTrialModePickerPanel.Add(blurb);
+
+            _timeTrialModePickerPanel.Add(BuildTimeTrialModeButton(
+                "NORMAL", "Lose the puck?  /owp_spawn for a fresh one (5s penalty per spawn).",
+                "/timetrial host normal", Accent, AccentDim));
+            _timeTrialModePickerPanel.Add(BuildTimeTrialModeButton(
+                "HARD", "Puck spawning DISABLED. Lose the puck, go retrieve it.",
+                "/timetrial host hard", Danger,
+                new Color(Danger.r * 0.45f, Danger.g * 0.2f, Danger.b * 0.2f, 1f)));
+
+            var cancelRow = new UITK.VisualElement();
+            cancelRow.style.flexDirection = UITK.FlexDirection.Row;
+            cancelRow.style.justifyContent = UITK.Justify.Center;
+            cancelRow.style.marginTop = 8;
+            var cancelBtn = MakePopupButton("CANCEL", new Color(0.7f, 0.7f, 0.75f, 1f), ButtonBg);
+            cancelBtn.style.minWidth = 120; cancelBtn.style.maxWidth = 120;
+            cancelBtn.clicked += () => HideTimeTrialModePickerModal();
+            cancelRow.Add(cancelBtn);
+            _timeTrialModePickerPanel.Add(cancelRow);
+
+            _timeTrialModePickerBackdrop.Add(_timeTrialModePickerPanel);
+            root.Add(_timeTrialModePickerBackdrop);
+        }
+
+        private UITK.VisualElement BuildTimeTrialModeButton(
+            string label, string sublabel, string command, Color borderColor, Color bg)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 6;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 12; row.style.paddingRight = 8;
+            row.style.paddingTop = 8; row.style.paddingBottom = 8;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 10;
+
+            var sub = new UITK.Label(sublabel);
+            sub.style.fontSize = 11; sub.style.color = TextMuted;
+            sub.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(sub);
+            textCol.Add(sub);
+            row.Add(textCol);
+
+            var btn = MakePopupButton(label, borderColor, bg);
+            btn.style.flexGrow = 0; btn.style.flexShrink = 0;
+            btn.style.minWidth = 110; btn.style.maxWidth = 110;
+            btn.clicked += () =>
+            {
+                try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] TimeTrial mode send failed: " + ex.Message); }
+                // Just close the modal.  If F1 was already open
+                // (mode-picker launched from the side panel), expand the
+                // lobby pullout so the host sees their new lobby.  If
+                // F1 was CLOSED (mode-picker launched from the queue
+                // prompt while skating), leave it closed — the queue
+                // prompt's own state-change refresh updates to show the
+                // new lobby with Launch/Cancel hotkeys, and force-
+                // opening F1 here would yank the player into a menu
+                // they didn't ask for.
+                HideTimeTrialModePickerModal();
+                if (_isVisible) ExpandLobbyPanel();
+            };
+            row.Add(btn);
+            return row;
+        }
+
+        // ── Skeeball mode picker (PvP / Co-op) ─────────────────────────
+        // PvP rotates players with a 10s shot clock per turn; Co-op
+        // sums every player's score into one team total.  Solo
+        // (1-player) ignores the choice — the round always falls
+        // through to the time-based personal-best path.  Same modal
+        // pattern as the darts / time-trial pickers; sends
+        // `/skeeball host <mode>` so the server can lock the rule
+        // set into the lobby state.
+        private UITK.VisualElement _skeeballModePickerBackdrop;
+        private UITK.VisualElement _skeeballModePickerPanel;
+
+        private void ShowSkeeballModePickerModal()
+        {
+            EnsureModalCursorAndDoc();
+            if (_skeeballModePickerBackdrop == null) BuildSkeeballModePickerModal();
+            if (_skeeballModePickerBackdrop == null) { ReleaseModalCursorIfGrabbed(); return; }
+            _skeeballModePickerBackdrop.style.display = UITK.DisplayStyle.Flex;
+        }
+
+        private void HideSkeeballModePickerModal()
+        {
+            if (_skeeballModePickerBackdrop != null)
+                _skeeballModePickerBackdrop.style.display = UITK.DisplayStyle.None;
+            ReleaseModalCursorIfGrabbed();
+        }
+
+        private void BuildSkeeballModePickerModal()
+        {
+            var root = _doc != null ? _doc.rootVisualElement : null;
+            if (root == null) return;
+
+            _skeeballModePickerBackdrop = new UITK.VisualElement { name = "OWP_SkeeballModePickerBackdrop" };
+            _skeeballModePickerBackdrop.style.position = UITK.Position.Absolute;
+            _skeeballModePickerBackdrop.style.left = 0; _skeeballModePickerBackdrop.style.top = 0;
+            _skeeballModePickerBackdrop.style.right = 0; _skeeballModePickerBackdrop.style.bottom = 0;
+            _skeeballModePickerBackdrop.style.backgroundColor = new UITK.StyleColor(Backdrop);
+            _skeeballModePickerBackdrop.style.display = UITK.DisplayStyle.None;
+            _skeeballModePickerBackdrop.pickingMode = UITK.PickingMode.Position;
+            _skeeballModePickerBackdrop.RegisterCallback<UITK.PointerUpEvent>(_ => HideSkeeballModePickerModal());
+
+            _skeeballModePickerPanel = new UITK.VisualElement { name = "OWP_SkeeballModePickerPanel" };
+            _skeeballModePickerPanel.style.position = UITK.Position.Absolute;
+            _skeeballModePickerPanel.style.left = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _skeeballModePickerPanel.style.top  = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _skeeballModePickerPanel.style.translate = new UITK.Translate(
+                new UITK.Length(-50, UITK.LengthUnit.Percent),
+                new UITK.Length(-50, UITK.LengthUnit.Percent), 0f);
+            _skeeballModePickerPanel.style.width = 380;
+            _skeeballModePickerPanel.style.paddingLeft = 18; _skeeballModePickerPanel.style.paddingRight = 18;
+            _skeeballModePickerPanel.style.paddingTop  = 16; _skeeballModePickerPanel.style.paddingBottom = 14;
+            _skeeballModePickerPanel.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _skeeballModePickerPanel.style.borderTopLeftRadius = 10; _skeeballModePickerPanel.style.borderTopRightRadius = 10;
+            _skeeballModePickerPanel.style.borderBottomLeftRadius = 10; _skeeballModePickerPanel.style.borderBottomRightRadius = 10;
+            SetBorderColor(_skeeballModePickerPanel, Accent);
+            SetBorderWidth(_skeeballModePickerPanel, 1f);
+            _skeeballModePickerPanel.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+            var title = new UITK.Label("SKEEBALL MODE");
+            title.style.fontSize = 13;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 3;
+            title.style.marginBottom = 4;
+            ForceUIFont(title);
+            _skeeballModePickerPanel.Add(title);
+
+            var blurb = new UITK.Label("Pick how multi-player runs. Solo always plays time-based regardless.");
+            blurb.style.fontSize = 11;
+            blurb.style.color = TextMuted;
+            blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
+            blurb.style.marginBottom = 12;
+            ForceUIFont(blurb);
+            _skeeballModePickerPanel.Add(blurb);
+
+            _skeeballModePickerPanel.Add(BuildSkeeballModeButton(
+                "PVP",
+                "Turn-based round-robin. 10s shot clock per turn. Off-turn pucks don't score. Highest individual total wins.",
+                "/skeeball host pvp", Accent, AccentDim));
+            _skeeballModePickerPanel.Add(BuildSkeeballModeButton(
+                "CO-OP",
+                "Everyone throws together. Scores combine into one team total. No win / lose — just chase the best run.",
+                "/skeeball host coop",
+                new Color32(120, 200, 200, 255),
+                new Color32(30, 80, 80, 255)));
+
+            var cancelRow = new UITK.VisualElement();
+            cancelRow.style.flexDirection = UITK.FlexDirection.Row;
+            cancelRow.style.justifyContent = UITK.Justify.Center;
+            cancelRow.style.marginTop = 8;
+            var cancelBtn = MakePopupButton("CANCEL", new Color(0.7f, 0.7f, 0.75f, 1f), ButtonBg);
+            cancelBtn.style.minWidth = 120; cancelBtn.style.maxWidth = 120;
+            cancelBtn.clicked += () => HideSkeeballModePickerModal();
+            cancelRow.Add(cancelBtn);
+            _skeeballModePickerPanel.Add(cancelRow);
+
+            _skeeballModePickerBackdrop.Add(_skeeballModePickerPanel);
+            root.Add(_skeeballModePickerBackdrop);
+        }
+
+        private UITK.VisualElement BuildSkeeballModeButton(
+            string label, string sublabel, string command, Color borderColor, Color bg)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 6;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 12; row.style.paddingRight = 8;
+            row.style.paddingTop = 8; row.style.paddingBottom = 8;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 10;
+
+            var sub = new UITK.Label(sublabel);
+            sub.style.fontSize = 11; sub.style.color = TextMuted;
+            sub.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(sub);
+            textCol.Add(sub);
+            row.Add(textCol);
+
+            var btn = MakePopupButton(label, borderColor, bg);
+            btn.style.flexGrow = 0; btn.style.flexShrink = 0;
+            btn.style.minWidth = 110; btn.style.maxWidth = 110;
+            btn.clicked += () =>
+            {
+                try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Skeeball mode send failed: " + ex.Message); }
+                // Same close-and-defer-to-queue-prompt pattern the darts /
+                // time-trial modal use — see the matching comment in the
+                // TimeTrial mode-picker button.
+                HideSkeeballModePickerModal();
+                if (_isVisible) ExpandLobbyPanel();
+            };
+            row.Add(btn);
+            return row;
+        }
+
+        // True when any picker modal is currently displayed.  Used by
+        // the Update loop's ESC handler so the key closes the topmost
+        // picker first (instead of falling through to HideUI and
+        // closing the whole F1 panel — which leaves the modal
+        // orphaned visually).
+        private bool IsAnyPickerModalVisible
+        {
+            get
+            {
+                if (_targetPickerBackdrop      != null && _targetPickerBackdrop.style.display      == UITK.DisplayStyle.Flex) return true;
+                if (_dartsModePickerBackdrop   != null && _dartsModePickerBackdrop.style.display   == UITK.DisplayStyle.Flex) return true;
+                if (_timeTrialModePickerBackdrop != null && _timeTrialModePickerBackdrop.style.display == UITK.DisplayStyle.Flex) return true;
+                if (_skeeballModePickerBackdrop != null && _skeeballModePickerBackdrop.style.display == UITK.DisplayStyle.Flex) return true;
+                return false;
+            }
+        }
+
+        // Close whichever picker modal is currently up.  ESC handler
+        // calls this before falling through to HideUI.  No-op if none
+        // is visible.
+        private void HideAnyPickerModal()
+        {
+            if (_targetPickerBackdrop != null && _targetPickerBackdrop.style.display == UITK.DisplayStyle.Flex)
+                HideTargetDifficultyModal();
+            if (_dartsModePickerBackdrop != null && _dartsModePickerBackdrop.style.display == UITK.DisplayStyle.Flex)
+                HideDartsModePickerModal();
+            if (_timeTrialModePickerBackdrop != null && _timeTrialModePickerBackdrop.style.display == UITK.DisplayStyle.Flex)
+                HideTimeTrialModePickerModal();
+            if (_skeeballModePickerBackdrop != null && _skeeballModePickerBackdrop.style.display == UITK.DisplayStyle.Flex)
+                HideSkeeballModePickerModal();
+        }
+
+        private UITK.VisualElement BuildDartsModeButton(
+            string label, string sublabel, string command, Color borderColor, Color bg)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 6;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 12; row.style.paddingRight = 8;
+            row.style.paddingTop = 8; row.style.paddingBottom = 8;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 10;
+
+            var sub = new UITK.Label(sublabel);
+            sub.style.fontSize = 11; sub.style.color = TextMuted;
+            sub.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(sub);
+            textCol.Add(sub);
+            row.Add(textCol);
+
+            var btn = MakePopupButton(label, borderColor, bg);
+            btn.style.flexGrow = 0; btn.style.flexShrink = 0;
+            btn.style.minWidth = 110; btn.style.maxWidth = 110;
+            btn.clicked += () =>
+            {
+                try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Darts mode send failed: " + ex.Message); }
+                // Just close the modal.  See the matching comment in
+                // the TimeTrial mode-picker button: if F1 was opened
+                // from the side panel, expand the pullout to show the
+                // new lobby; if it was launched from the queue prompt
+                // while skating, leave F1 closed and let the queue
+                // prompt itself reflect the new lobby state.
+                HideDartsModePickerModal();
+                if (_isVisible) ExpandLobbyPanel();
             };
             row.Add(btn);
             return row;
@@ -2820,6 +3408,30 @@ namespace MyPuckMod.UI
 
             row.Add(textCol);
 
+            // Floating records tooltip — only for rows that actually track
+            // a persistent PB / high score.  Wired AFTER row.Add(textCol)
+            // so the row's hit area is fully assembled before we attach
+            // pointer callbacks.  The tooltip element itself lives under
+            // the UIDocument root (built in BuildRecordsTooltip) so it can
+            // float OVER the panel and follow the cursor freely.
+            if (RowTracksRecords(entry.Label))
+            {
+                string rowLbl = entry.Label;
+                row.RegisterCallback<PointerEnterEvent>(e =>
+                {
+                    ShowRecordsTooltipAt(e.position, BuildRecordsTooltipText(rowLbl));
+                });
+                row.RegisterCallback<PointerMoveEvent>(e =>
+                {
+                    if (_recordsTooltip != null && _recordsTooltip.style.display == UITK.DisplayStyle.Flex)
+                        PositionRecordsTooltip(e.position);
+                });
+                row.RegisterCallback<PointerLeaveEvent>(_ =>
+                {
+                    HideRecordsTooltip();
+                });
+            }
+
             // START / STOP pill — same dimensions / colour treatment as the
             // ON toggle pill in BuildToggleRow so the two tabs feel like
             // one design system.  Colour and label flip via StyleActivityPill
@@ -2885,8 +3497,11 @@ namespace MyPuckMod.UI
                 // a lobby of that kind is already open.
                 if (TryGetLobbyKindForOpenSentinel(command, out var openKind))
                 {
-                    SendLobbyAction(0, openKind, 0);
-                    ExpandLobbyPanel();
+                    // Route through RequestLobbyHost so darts /
+                    // time-trial get their mode picker modal at
+                    // HOST time instead of opening the lobby
+                    // immediately with no mode chosen.
+                    RequestLobbyHost(openKind);
                     return;
                 }
 
@@ -2916,6 +3531,204 @@ namespace MyPuckMod.UI
             };
 
             return row;
+        }
+
+        // ── Records tooltip helpers ─────────────────────────────────────
+
+        // One-shot tooltip element.  Built once during F1 panel setup,
+        // parented to the UIDocument root so it can render OVER the panel
+        // surface (it would be clipped if parented to _panel because the
+        // panel uses overflow:Hidden for the scroll region).  PickingMode
+        // is Ignore so the tooltip itself never blocks the underlying
+        // activity row's click handler — the cursor passes straight
+        // through.
+        private void BuildRecordsTooltip(UITK.VisualElement root)
+        {
+            if (_recordsTooltip != null || root == null) return;
+
+            _recordsTooltip = new UITK.VisualElement { name = "OWP_RecordsTooltip" };
+            _recordsTooltip.style.position = UITK.Position.Absolute;
+            _recordsTooltip.style.left = 0; _recordsTooltip.style.top = 0;
+            _recordsTooltip.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _recordsTooltip.style.paddingLeft = 12; _recordsTooltip.style.paddingRight = 12;
+            _recordsTooltip.style.paddingTop  = 7;  _recordsTooltip.style.paddingBottom = 7;
+            _recordsTooltip.style.borderTopLeftRadius = 6; _recordsTooltip.style.borderTopRightRadius = 6;
+            _recordsTooltip.style.borderBottomLeftRadius = 6; _recordsTooltip.style.borderBottomRightRadius = 6;
+            SetBorderColor(_recordsTooltip, PanelBorder);
+            SetBorderWidth(_recordsTooltip, 1f);
+            _recordsTooltip.style.display = UITK.DisplayStyle.None;
+            _recordsTooltip.pickingMode = UITK.PickingMode.Ignore;
+
+            _recordsTooltipLabel = new UITK.Label();
+            _recordsTooltipLabel.style.fontSize = 12;
+            _recordsTooltipLabel.style.color = TextPrimary;
+            _recordsTooltipLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
+            _recordsTooltipLabel.style.letterSpacing = 1;
+            _recordsTooltipLabel.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+            _recordsTooltipLabel.pickingMode = UITK.PickingMode.Ignore;
+            ForceUIFont(_recordsTooltipLabel);
+            _recordsTooltip.Add(_recordsTooltipLabel);
+
+            root.Add(_recordsTooltip);
+            // Bring to front: appending last places it above siblings, but
+            // BringToFront also guarantees it sits above any LATER-added
+            // root children (e.g. the lobby invite popup).
+            _recordsTooltip.BringToFront();
+        }
+
+        private void ShowRecordsTooltipAt(Vector2 panelPos, string text)
+        {
+            if (_recordsTooltip == null || _recordsTooltipLabel == null) return;
+            _recordsTooltipLabel.text = text ?? "";
+            _recordsTooltip.style.display = UITK.DisplayStyle.Flex;
+            _recordsTooltip.BringToFront();
+            PositionRecordsTooltip(panelPos);
+        }
+
+        private void HideRecordsTooltip()
+        {
+            if (_recordsTooltip == null) return;
+            _recordsTooltip.style.display = UITK.DisplayStyle.None;
+        }
+
+        // Position the tooltip near the cursor with a small offset so the
+        // cursor doesn't cover the text.  Clamps against the UIDocument
+        // root's panel bounds (NOT Screen.width/Height) so the tooltip
+        // stays correct even when the runtime panel uses match-resolution
+        // scaling — in that case panel coords are different from screen
+        // pixels and clamping with Screen.* would let the tooltip clip.
+        private void PositionRecordsTooltip(Vector2 panelPos)
+        {
+            if (_recordsTooltip == null) return;
+            const float offsetX = 16f, offsetY = 16f;
+            float x = panelPos.x + offsetX;
+            float y = panelPos.y + offsetY;
+
+            // Tooltip layout is only valid after the first measure.  Use
+            // the resolvedStyle width/height if layout is still NaN /
+            // zero (first show), else use layout.
+            var tipLayout = _recordsTooltip.layout;
+            float w = float.IsNaN(tipLayout.width)  ? 0f : tipLayout.width;
+            float h = float.IsNaN(tipLayout.height) ? 0f : tipLayout.height;
+
+            // Panel-space bounds come from the document root's layout.
+            // Falls back to Screen.* if the root isn't measured yet — same
+            //1:1 assumption that's true for unscaled runtime panels.
+            float panelW = Screen.width;
+            float panelH = Screen.height;
+            if (_doc != null && _doc.rootVisualElement != null)
+            {
+                var rootLayout = _doc.rootVisualElement.layout;
+                if (!float.IsNaN(rootLayout.width)  && rootLayout.width  > 0f) panelW = rootLayout.width;
+                if (!float.IsNaN(rootLayout.height) && rootLayout.height > 0f) panelH = rootLayout.height;
+            }
+
+            float maxX = panelW - w - 4f;
+            float maxY = panelH - h - 4f;
+            if (x > maxX) x = maxX;
+            if (y > maxY) y = maxY;
+            if (x < 4f) x = 4f;
+            if (y < 4f) y = 4f;
+
+            _recordsTooltip.style.left = x;
+            _recordsTooltip.style.top  = y;
+        }
+
+        // Which Activities-tab rows have a persistent PB / high-score?
+        // Anything not listed here skips the hover-tooltip wiring entirely.
+        private static bool RowTracksRecords(string rowLabel)
+        {
+            return rowLabel == "START TARGET"
+                || rowLabel == "DARTS DUEL"
+                || rowLabel == "SKEEBALL DUEL"
+                || rowLabel == "TIME TRIAL";
+        }
+
+        // Format the inline tooltip text for one activity row.  Composed
+        // of two lines: "YOUR PB · …" from the local-player record cache,
+        // and "LEADER · …" from the server-broadcast leaderboard snapshot.
+        // Either line shows "none yet" when nothing's stored on that side.
+        private static string BuildRecordsTooltipText(string rowLabel)
+        {
+            string yours  = BuildYourPbLine(rowLabel);
+            string leader = BuildLeaderLine(rowLabel);
+            // Two-line tooltip with a Unicode line break so the floating
+            // popup grows downward naturally.
+            return yours + "\n" + leader;
+        }
+
+        private static string BuildYourPbLine(string rowLabel)
+        {
+            var r = Net.ClientPlayerRecords.MyRecord;
+            var parts = new System.Collections.Generic.List<string>();
+            if (r != null)
+            {
+                switch (rowLabel)
+                {
+                    case "START TARGET":
+                        if (r.targetEasyMaxHits > 0) parts.Add("Easy " + r.targetEasyMaxHits);
+                        if (r.targetMaxHits     > 0) parts.Add("Med "  + r.targetMaxHits);
+                        if (r.targetHardMaxHits > 0) parts.Add("Hard " + r.targetHardMaxHits);
+                        break;
+                    case "DARTS DUEL":
+                        if (r.dartsBestDartsDoubleOut > 0) parts.Add("D-Out " + r.dartsBestDartsDoubleOut + "d");
+                        if (r.dartsBestDartsBust      > 0) parts.Add("Bust "  + r.dartsBestDartsBust      + "d");
+                        if (r.dartsBestDartsNoBust    > 0) parts.Add("NoBust " + r.dartsBestDartsNoBust   + "d");
+                        break;
+                    case "SKEEBALL DUEL":
+                        if (r.skeeballHighPvP  > 0) parts.Add("PvP "  + r.skeeballHighPvP);
+                        if (r.skeeballHighCoOp > 0) parts.Add("CoOp " + r.skeeballHighCoOp);
+                        break;
+                    case "TIME TRIAL":
+                        if (r.timeTrialBestNormal > 0f) parts.Add("Normal " + FormatPbTime(r.timeTrialBestNormal));
+                        if (r.timeTrialBestHard   > 0f) parts.Add("Hard "   + FormatPbTime(r.timeTrialBestHard));
+                        break;
+                }
+            }
+            // Two prefixes ("YOUR PB" / "LEADER ") are padded to 7 chars
+            // so the two-line tooltip's columns line up vertically.
+            return parts.Count > 0 ? "YOUR PB · " + string.Join("   ", parts) : "YOUR PB · none yet";
+        }
+
+        private static string BuildLeaderLine(string rowLabel)
+        {
+            var lb = Net.ClientLeaderboard.Snapshot;
+            var parts = new System.Collections.Generic.List<string>();
+            if (lb != null)
+            {
+                switch (rowLabel)
+                {
+                    case "START TARGET":
+                        if (lb.tgEasyHits > 0) parts.Add("Easy " + lb.tgEasyHits + " " + lb.tgEasyName);
+                        if (lb.tgMedHits  > 0) parts.Add("Med "  + lb.tgMedHits  + " " + lb.tgMedName);
+                        if (lb.tgHardHits > 0) parts.Add("Hard " + lb.tgHardHits + " " + lb.tgHardName);
+                        break;
+                    case "DARTS DUEL":
+                        if (lb.dtDoubleOutDarts > 0) parts.Add("D-Out " + lb.dtDoubleOutDarts + "d " + lb.dtDoubleOutName);
+                        if (lb.dtBustDarts      > 0) parts.Add("Bust "  + lb.dtBustDarts      + "d " + lb.dtBustName);
+                        if (lb.dtNoBustDarts    > 0) parts.Add("NoBust " + lb.dtNoBustDarts   + "d " + lb.dtNoBustName);
+                        break;
+                    case "SKEEBALL DUEL":
+                        if (lb.skPvPScore  > 0) parts.Add("PvP "  + lb.skPvPScore  + " " + lb.skPvPName);
+                        if (lb.skCoOpScore > 0) parts.Add("CoOp " + lb.skCoOpScore + " " + lb.skCoOpName);
+                        break;
+                    case "TIME TRIAL":
+                        if (lb.ttNormalSec > 0f) parts.Add("Normal " + FormatPbTime(lb.ttNormalSec) + " " + lb.ttNormalName);
+                        if (lb.ttHardSec   > 0f) parts.Add("Hard "   + FormatPbTime(lb.ttHardSec)   + " " + lb.ttHardName);
+                        break;
+                }
+            }
+            return parts.Count > 0 ? "LEADER  · " + string.Join("   ", parts) : "LEADER  · none yet";
+        }
+
+        private static string FormatPbTime(float seconds)
+        {
+            if (seconds >= 60f)
+            {
+                int total = Mathf.FloorToInt(seconds);
+                return (total / 60) + ":" + (total % 60).ToString("D2");
+            }
+            return seconds.ToString("0.0") + "s";
         }
 
         // When the user (or a sibling row's stop) sends /clearobjects, the

@@ -94,7 +94,7 @@ namespace MyPuckMod
                 var board = DartBoardServerObj;
                 if (board == null)
                 {
-                    SendOwpFeedback("No dartboard spawned — /worldreturn first.", clientId);
+                    SendOwpFeedback("No dartboard spawned. /worldreturn first.", clientId);
                     return;
                 }
 
@@ -135,6 +135,69 @@ namespace MyPuckMod
             {
                 HandleDartsCommand(command, clientId);
                 return;
+            }
+
+            // /timetrial host <mode>  — fired by the time-trial
+            // lobby's HOST-time mode picker modal.  Opens the trial
+            // lobby with the chosen difficulty locked in.
+            if (command.StartsWith("/timetrial", StringComparison.OrdinalIgnoreCase))
+            {
+                string ttTrimmed = command.Trim();
+                int ttSp = ttTrimmed.IndexOf(' ');
+                string ttArgs = ttSp > 0 ? ttTrimmed.Substring(ttSp + 1).Trim() : "";
+                if (ttArgs.StartsWith("host ", StringComparison.OrdinalIgnoreCase))
+                {
+                    string ttModeArg = ttArgs.Substring("host ".Length).Trim().ToLowerInvariant();
+                    TimeTrialMode ttMode;
+                    switch (ttModeArg)
+                    {
+                        case "normal": ttMode = TimeTrialMode.Normal; break;
+                        case "hard":   ttMode = TimeTrialMode.Hard;   break;
+                        default:
+                            SendOwpFeedback("Unknown TimeTrial mode '" + ttModeArg
+                                + "'. Expected normal / hard.", clientId);
+                            return;
+                    }
+                    MyPuckMod.Lobby.ActivityLobby.OpenWithMode(
+                        MyPuckMod.Lobby.LobbyKind.TimeTrial, clientId, (byte)ttMode);
+                    return;
+                }
+            }
+
+            // /skeeball host <mode>  — fired by the skeeball lobby's
+            // HOST-time mode picker modal.  Opens the lobby with the
+            // chosen rule set (pvp / coop) locked in.  Mirrored the
+            // /darts and /timetrial parsing shape.
+            //
+            // Matched on "/skeeball" before the longer "/owp_skeeball"
+            // check below, with an explicit length+separator guard so
+            // it doesn't shadow "/owp_skeeball" (whose path needs its
+            // own prefix to keep working).
+            if (command.StartsWith("/skeeball", StringComparison.OrdinalIgnoreCase)
+                && !command.StartsWith("/owp_skeeball", StringComparison.OrdinalIgnoreCase))
+            {
+                string sbTrimmed = command.Trim();
+                int sbSp = sbTrimmed.IndexOf(' ');
+                string sbArgs = sbSp > 0 ? sbTrimmed.Substring(sbSp + 1).Trim() : "";
+                if (sbArgs.StartsWith("host ", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sbModeArg = sbArgs.Substring("host ".Length).Trim().ToLowerInvariant();
+                    SkeeballGameMode sbMode;
+                    switch (sbModeArg)
+                    {
+                        case "pvp":  sbMode = SkeeballGameMode.PvP;  break;
+                        case "coop":
+                        case "co-op":
+                        case "co_op": sbMode = SkeeballGameMode.CoOp; break;
+                        default:
+                            SendOwpFeedback("Unknown Skeeball mode '" + sbModeArg
+                                + "'. Expected pvp / coop.", clientId);
+                            return;
+                    }
+                    MyPuckMod.Lobby.ActivityLobby.OpenWithMode(
+                        MyPuckMod.Lobby.LobbyKind.SkeeballDuel, clientId, (byte)sbMode);
+                    return;
+                }
             }
 
             // /owp_skeeball <player>  — teleport caller + opponent to
@@ -404,7 +467,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                     break;
                 case "/owp_tp_tinyriver":
                     ActivityTeleporter.TeleportTo(player, ActivityKind.TinyRiver);
-                    feedback = "Teleported to Tiny River";
+                    feedback = "Teleported to Little Creek";
                     break;
                 case "/owp_tp_rapids":
                     ActivityTeleporter.TeleportTo(player, ActivityKind.Rapids);
@@ -417,6 +480,10 @@ CTRL+CapsLock - Teleport to Spawn Point
                 case "/owp_tp_minigames":
                     ActivityTeleporter.TeleportTo(player, ActivityKind.Minigames);
                     feedback = "Teleported to Minigames";
+                    break;
+                case "/owp_tp_cave":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.Cave);
+                    feedback = "Teleported to Cave";
                     break;
 
                 // ── Time Trial control ────────────────────────────
@@ -432,6 +499,12 @@ CTRL+CapsLock - Teleport to Spawn Point
                 }
                 case "/owp_timetrial_cancel":
                     TimeTrial.Cancel(clientId);
+                    break;
+                case "/owp_skeeball_cancel":
+                    // Same shape as the time-trial cancel — participant
+                    // or admin can stop an in-flight skeeball duel
+                    // (otherwise it just times out at DurationSeconds).
+                    SkeeballDuel.Cancel(clientId);
                     break;
                 case "/owp_timetrial_diag":
                     // Dumps current gate world positions, collider bounds,
@@ -477,7 +550,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                     if (!PerPlayerConfigManager.TryTeleportToSpawnPoint(player))
                     {
                         Debug.Log("[OWP] No spawn point set for client " + clientId);
-                        feedback = "No spawn point set — use SET SPAWN POINT first";
+                        feedback = "No spawn point set. Use SET SPAWN POINT first";
                     }
                     else
                     {
@@ -677,6 +750,38 @@ CTRL+CapsLock - Teleport to Spawn Point
             if (args.Equals("accept",  StringComparison.OrdinalIgnoreCase)) { DartsDuel.Accept(clientId);  return; }
             if (args.Equals("decline", StringComparison.OrdinalIgnoreCase)) { DartsDuel.Decline(clientId); return; }
 
+            // /darts host <mode>  — fired by the lobby's HOST-time
+            // mode picker modal.  Opens the darts lobby with the
+            // chosen rule set locked in so anyone joining sees what
+            // they're queueing for.  Chat users typing the raw
+            // command also get this.
+            if (args.StartsWith("host ", StringComparison.OrdinalIgnoreCase))
+            {
+                string modeArg = args.Substring("host ".Length).Trim().ToLowerInvariant();
+                DartsGameMode mode;
+                switch (modeArg)
+                {
+                    case "dout":
+                    case "doubleout":
+                    case "double-out":
+                    case "double_out":
+                        mode = DartsGameMode.DoubleOut; break;
+                    case "bust":
+                        mode = DartsGameMode.Bust; break;
+                    case "nobust":
+                    case "no-bust":
+                    case "no_bust":
+                        mode = DartsGameMode.NoBust; break;
+                    default:
+                        SendOwpFeedback("Unknown mode '" + modeArg
+                            + "'. Expected dout / bust / nobust.", clientId);
+                        return;
+                }
+                MyPuckMod.Lobby.ActivityLobby.OpenWithMode(
+                    MyPuckMod.Lobby.LobbyKind.DartsDuel, clientId, (byte)mode);
+                return;
+            }
+
             // Invite form: /darts <player> challenges that player.
             // They get an accept-popup top-right; on accept both
             // teleport to the hardcoded throw spots.
@@ -720,7 +825,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                 count++;
             }
             if (count == 0) { errReason = "no connected player matches '" + fragment + "'."; return false; }
-            if (count > 1)  { errReason = "'" + fragment + "' is ambiguous — be more specific."; return false; }
+            if (count > 1)  { errReason = "'" + fragment + "' is ambiguous. Be more specific."; return false; }
             return true;
         }
 

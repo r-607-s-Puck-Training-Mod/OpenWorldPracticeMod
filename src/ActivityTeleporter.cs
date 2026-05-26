@@ -16,6 +16,7 @@ namespace MyPuckMod
         Rapids,
         TargetPractice,
         Minigames,
+        Cave,
     }
 
     /// <summary>
@@ -54,13 +55,14 @@ namespace MyPuckMod
         {
             { ActivityKind.Skeeball,       new[] { ActivityTeleports.Skeeball_Body } },
             { ActivityKind.Curling,        new[] { ActivityTeleports.CurlingA_Body,    ActivityTeleports.CurlingB_Body } },
-            { ActivityKind.TimeTrials,     new[] { ActivityTeleports.TimeTrialsA_Body, ActivityTeleports.TimeTrialsB_Body, ActivityTeleports.TimeTrialsC_Body } },
+            { ActivityKind.TimeTrials,     new[] { ActivityTeleports.TimeTrialsA_Body, ActivityTeleports.TimeTrialsB_Body, ActivityTeleports.TimeTrialsC_Body, ActivityTeleports.TimeTrialsD_Body } },
             { ActivityKind.Theatre,        new[] { ActivityTeleports.TheatreA_Body,    ActivityTeleports.TheatreB_Body } },
             { ActivityKind.Waterfall,      new[] { ActivityTeleports.Waterfall_Body } },
             { ActivityKind.TinyRiver,      new[] { ActivityTeleports.TinyRiver_Body } },
             { ActivityKind.Rapids,         new[] { ActivityTeleports.Rapids_Body } },
             { ActivityKind.TargetPractice, new[] { ActivityTeleports.TargetPractice_Body } },
             { ActivityKind.Minigames,      new[] { ActivityTeleports.Minigames_Body } },
+            { ActivityKind.Cave,           new[] { ActivityTeleports.Cave_Body } },
         };
 
         /// <summary>

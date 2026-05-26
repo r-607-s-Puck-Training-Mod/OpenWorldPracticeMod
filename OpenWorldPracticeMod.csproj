@@ -23,6 +23,8 @@
     <ModAssets Include="OpenworldAssets\puckobjects" />
     <ModAssets Include="OpenworldAssets\welcome.png" />
     <ModAssets Include="OpenworldAssets\MiniMap.png" />
+    <ModAssets Include="OpenworldAssets\outline.png" />
+    <ModAssets Include="OpenworldAssets\poi_overlay.png" />
     <ModAssets Include="OpenworldAssets\open world showcase v1.mp4" />
   </ItemGroup>
 

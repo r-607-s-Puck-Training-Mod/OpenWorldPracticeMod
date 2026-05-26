@@ -13,13 +13,18 @@ namespace MyPuckMod.UI
     /// (every server tick update), so a per-frame override here wins the
     /// race for everything except that one event's window.  Writes go via
     /// reflected FieldInfo against the UIGameState's private Label fields
-    /// — and DIRECTLY to label.text (not SetTick) so we can show "--:--"
-    /// when idle instead of the SetTick formatter's forced "MM:SS".
+    /// — and DIRECTLY to label.text (not SetTick) so we can show
+    /// time-of-day when idle instead of the SetTick formatter's forced
+    /// "MM:SS".
     ///
     /// States:
-    ///   Idle      — phase = "Spawn", time = "--:--"
-    ///   Countdown — phase = "3" / "2" / "1" / "GO!"  (1 s each)
-    ///   Active    — phase = label (e.g. "Target"), time = MM:SS countdown
+    ///   Idle (spectator)  — phase = "SPECTATING",  time = local clock
+    ///   Idle (in-world)   — phase = area name + " · PB X" suffix,
+    ///                       time = local clock
+    ///   Countdown         — phase = "3" / "2" / "1" / "GO!"  (1 s each),
+    ///                       time = "--:--"
+    ///   Active            — phase = label (e.g. "Target"),
+    ///                       time = MM:SS countdown
     ///
     /// Use BeginActivity / EndActivity from anywhere (server-side for
     /// host, CMM handler for remote clients).
@@ -138,7 +143,30 @@ namespace MyPuckMod.UI
             // mode.  Belt and braces — _scoreMode short-circuits anyway.
             _countdownEndsAt = 0f;
             _activeEndsAt    = 0f;
+            // Force the phase / time labels visible.  Vanilla hides them
+            // outside a real period (warmup / P1-P3 / overtime); in
+            // open-world mode the GameManager never enters those states
+            // so the labels stay collapsed and our text writes go to
+            // an invisible element.  We resolve them lazily in
+            // LateUpdate, so resolve now (or no-op if already cached)
+            // and set display=Flex unconditionally.
+            EnsureLabelsVisible();
             if (!wasActive) FireStateChanged();
+        }
+
+        // Resolve phase + time labels via reflection (same path as
+        // LateUpdate's TryResolveLabels) and set them to visible.
+        // Safe to call repeatedly; cached _phaseLabel / _timeLabel are
+        // reused.  No-op if UIGameState isn't in the scene yet — the
+        // LateUpdate path will retry next frame.
+        private void EnsureLabelsVisible()
+        {
+            if (_phaseLabel == null || _timeLabel == null)
+            {
+                if (!TryResolveLabels()) return;
+            }
+            if (_phaseLabel != null) _phaseLabel.style.display = DisplayStyle.Flex;
+            if (_timeLabel  != null) _timeLabel.style.display  = DisplayStyle.Flex;
         }
 
         public void EndActivity()
@@ -180,16 +208,20 @@ namespace MyPuckMod.UI
 
             if (_activeLabel == null)
             {
-                // Idle: "Spawn" / "--:--"
-                _phaseLabel.text = "Spawn";
-                _timeLabel.text  = "--:--";
+                ApplyIdleLabels();
                 return;
             }
 
             // Score-display mode: write the supplied strings verbatim,
-            // bypass the countdown + MM:SS logic entirely.
+            // bypass the countdown + MM:SS logic entirely.  Re-force
+            // visibility every frame — vanilla's GameState event handler
+            // can collapse phaseLabel between server ticks (e.g. when
+            // the period state resets), and a one-shot show in
+            // BeginScoreActivity isn't enough.
             if (_scoreMode)
             {
+                _phaseLabel.style.display = DisplayStyle.Flex;
+                _timeLabel.style.display  = DisplayStyle.Flex;
                 _phaseLabel.text = _activeLabel;
                 _timeLabel.text  = _scoreTimeText ?? "";
                 return;
@@ -219,10 +251,12 @@ namespace MyPuckMod.UI
             if (remaining <= 0f)
             {
                 // Activity ended client-side — server should have sent an
-                // EndActivity by now but as a safety go back to idle.
+                // EndActivity by now but as a safety go back to idle.  Apply
+                // the idle labels inline so the one frame between this
+                // safety teardown and the next LateUpdate's idle path
+                // doesn't flash a bare area name + "--:--" pair.
                 EndActivity();
-                _phaseLabel.text = "Spawn";
-                _timeLabel.text  = "--:--";
+                ApplyIdleLabels();
                 return;
             }
             int totalSec = Mathf.CeilToInt(remaining);
@@ -274,6 +308,86 @@ namespace MyPuckMod.UI
             if (_redScoreLabel  != null) _redScoreLabel.style.display  = DisplayStyle.None;
 
             return _phaseLabel != null && _timeLabel != null;
+        }
+
+        // Writes the idle-state phase + time labels.  Centralised so the
+        // active-end safety fallback and the regular idle branch render
+        // identically — no one-frame flash of bare area name + "--:--"
+        // between the safety teardown and the next LateUpdate.
+        //
+        //   Spectator → "SPECTATING" + local clock.
+        //   In-world  → area name + " · PB X" suffix + local clock.
+        //
+        // "t" = ShortTimePattern from the OS regional settings (e.g.
+        // "HH:mm" in DE, "h:mm tt" in US).
+        private void ApplyIdleLabels()
+        {
+            if (_phaseLabel == null || _timeLabel == null) return;
+            if (IsLocalSpectator())
+            {
+                _phaseLabel.text = "SPECTATING";
+            }
+            else
+            {
+                string area = ResolveIdleLabel();
+                _phaseLabel.text = area + Net.ClientPlayerRecords.SuffixForArea(area);
+            }
+            _timeLabel.text = System.DateTime.Now.ToString("t");
+        }
+
+        // Idle-state location label.  Asks AreaRegistry which named
+        // AreaIndicator centre the local player is closest to (XZ
+        // Voronoi lookup; see AreaRegistry).  Returns "Spawn" when
+        // nothing is registered (e.g. before /openworld) so the HUD
+        // stays sensible.
+        private static string ResolveIdleLabel()
+        {
+            try
+            {
+                var p = ResolveLocalPlayer();
+                if (p != null && p.PlayerBody != null)
+                {
+                    Vector3 pos = p.PlayerBody.transform.position;
+                    if (AreaRegistry.TryFindClosest(pos, out var name))
+                        return name;
+                }
+            }
+            catch { /* never let HUD polling tear down the frame */ }
+            return "Spawn";
+        }
+
+        // True when the local player is spectating or hasn't yet picked a
+        // team.  Covers three cases:
+        //   • Team == None — pre-team-select window, or the brief slot
+        //     between leaving a team and entering spectator mode.
+        //   • IsSpectatorCameraSpawned — actively flying the spectator
+        //     camera.  Team stays Blue/Red after picking Spectator from
+        //     the team menu, so this is the only reliable signal.
+        //   • No PlayerBody while not on team None — between PositionSelect
+        //     and Play (no character to be "at" a location).
+        // False when the player isn't resolvable yet (very early in scene
+        // load) so the HUD doesn't blink to empty during join.
+        private static bool IsLocalSpectator()
+        {
+            try
+            {
+                var p = ResolveLocalPlayer();
+                if (p == null) return false;
+                if (p.Team == PlayerTeam.None) return true;
+                if (p.IsSpectatorCameraSpawned) return true;
+                if (p.PlayerBody == null) return true;
+                return false;
+            }
+            catch { return false; }
+        }
+
+        private static Player ResolveLocalPlayer()
+        {
+            var nm = Unity.Netcode.NetworkManager.Singleton;
+            if (nm == null) return null;
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) return null;
+            return pm.GetPlayerByClientId(nm.LocalClientId);
         }
     }
 }

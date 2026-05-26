@@ -27,17 +27,17 @@ namespace MyPuckMod
         public static readonly Vector3 CurlingB_Body         = new Vector3(-102.550f, 0.338f, -61.391f);
         public static readonly Vector3 CurlingB_Blade        = new Vector3(-105.146f, 1.146f, -62.690f);
 
-        // ── Time Trials — three start positions ──
-        // Re-captured 2026-05-25 — old A/B (-120, ..., -74 / -80) didn't
-        // line up with the queue gate; the new three sit on the start
-        // line itself.  Trial caps at 4 players; the 4th lands beside
-        // slot 0 via ActivityTeleporter's stack-offset.
-        public static readonly Vector3 TimeTrialsA_Body      = new Vector3(-127.221f, 0.054f, -68.739f);
-        public static readonly Vector3 TimeTrialsA_Blade     = new Vector3(-130.072f, 1.063f, -68.801f);
-        public static readonly Vector3 TimeTrialsB_Body      = new Vector3(-126.091f, 0.054f, -76.878f);
-        public static readonly Vector3 TimeTrialsB_Blade     = new Vector3(-128.929f, 1.060f, -77.172f);
-        public static readonly Vector3 TimeTrialsC_Body      = new Vector3(-125.553f, 0.054f, -85.878f);
-        public static readonly Vector3 TimeTrialsC_Blade     = new Vector3(-127.416f, 1.063f, -83.719f);
+        // ── Time Trials — four start positions ──
+        // Re-captured 2026-05-25 — authored Transforms supplied by level
+        // designer; cap is 4 players, one per slot, no stack offset.
+        public static readonly Vector3 TimeTrialsA_Body      = new Vector3(-144.150f, 1.000f, -75.32224f);
+        public static readonly Vector3 TimeTrialsA_Blade     = new Vector3(-147.000f, 2.000f, -75.32224f);
+        public static readonly Vector3 TimeTrialsB_Body      = new Vector3(-139.3148f, 1.000f, -78.19302f);
+        public static readonly Vector3 TimeTrialsB_Blade     = new Vector3(-142.1648f, 2.000f, -78.19302f);
+        public static readonly Vector3 TimeTrialsC_Body      = new Vector3(-135.3873f, 1.000f, -82.21743f);
+        public static readonly Vector3 TimeTrialsC_Blade     = new Vector3(-138.2373f, 2.000f, -82.21743f);
+        public static readonly Vector3 TimeTrialsD_Body      = new Vector3(-132.635f, 1.000f, -87.1212f);
+        public static readonly Vector3 TimeTrialsD_Blade     = new Vector3(-135.485f, 2.000f, -87.1212f);
 
         // ── Theatre — two seats ──
         public static readonly Vector3 TheatreA_Body         = new Vector3(-57.078f,  0.054f, -123.288f);
@@ -64,5 +64,9 @@ namespace MyPuckMod
         // ── Minigames hub (darts platform area) ──
         public static readonly Vector3 Minigames_Body        = new Vector3( -85.798f, 0.054f, -82.896f);
         public static readonly Vector3 Minigames_Blade       = new Vector3( -86.057f, 1.320f, -80.102f);
+
+        // ── Cave ──
+        public static readonly Vector3 Cave_Body             = new Vector3( 131.249f, 0.054f, -49.663f);
+        public static readonly Vector3 Cave_Blade            = new Vector3( 132.477f, 1.468f, -47.099f);
     }
 }

@@ -312,8 +312,9 @@ namespace MyPuckMod.Net
 
             try
             {
-                // Header (1 byte type + 2 bytes count) + N * (2 + 1 + 1 + 2) = 6 per entry.
-                int est = 3 + ChunkRegistry.Count * 6 + 64;
+                // Header (1 byte type + 2 bytes count) + up to N * 2 * 6 per
+                // entry (slots with a future pending switch take two entries).
+                int est = 3 + ChunkRegistry.Count * 12 + 64;
                 var writer = new FastBufferWriter(est, Allocator.Temp, est * 4);
                 try
                 {
@@ -321,23 +322,65 @@ namespace MyPuckMod.Net
                     // against the same moment — the same tick the next
                     // outgoing position packet will be encoded under.
                     ushort tickNow = GetCurrentTickId();
-                    writer.WriteValueSafe((byte)1); // bulk marker
-                    writer.WriteValueSafe((ushort)ChunkRegistry.Count);
+
+                    // Count entries first so the wire-format count is exact.
+                    // Slots whose Pending tick is still in the future at
+                    // tickNow need TWO entries: an instant-apply for Current
+                    // and a regular switch announce for Pending.  Without the
+                    // second entry the late joiner only ever installs Current;
+                    // when the server flips its encode offset at the pending
+                    // tick the joiner's decode keeps using Current, the
+                    // visual lands one chunk off, and it stays off until the
+                    // next hysteresis trip on that id emits a fresh announce
+                    // (which may be never if the object stops moving).
+                    ushort entryCount = 0;
                     foreach (var kvp in ChunkRegistry.Snapshot())
                     {
-                        // Send the slot's RESOLVED chunk at the current
-                        // server tick — not raw Current.  A slot whose
-                        // Pending tick has already elapsed encodes positions
-                        // with Pending while its structural Current still
-                        // points at the previous chunk; sending Current
-                        // would install the wrong offset on the late joiner
-                        // and produce a persistent 1-chunk visual offset
-                        // until the next hysteresis trip on that id.
-                        ChunkCoord resolved = kvp.Value.ResolveAt(tickNow);
-                        writer.WriteValueSafe(kvp.Key);
-                        writer.WriteValueSafe(resolved.X);
-                        writer.WriteValueSafe(resolved.Z);
-                        writer.WriteValueSafe(ChunkRegistry.NoSwitchTickId);
+                        var slot = kvp.Value;
+                        bool futurePending = slot.HasPending && !TickGE(tickNow, slot.PendingTickId);
+                        entryCount += (ushort)(futurePending ? 2 : 1);
+                    }
+
+                    writer.WriteValueSafe((byte)1); // bulk marker
+                    writer.WriteValueSafe(entryCount);
+
+                    foreach (var kvp in ChunkRegistry.Snapshot())
+                    {
+                        var slot = kvp.Value;
+                        bool futurePending = slot.HasPending && !TickGE(tickNow, slot.PendingTickId);
+
+                        if (futurePending)
+                        {
+                            // Instant Current first — the slot is brand new
+                            // on the joiner, so this just seeds it.  Then a
+                            // switch announce with the real PendingTickId
+                            // installs Pending so the joiner's decode flips
+                            // at the same tick as the server's encode.
+                            writer.WriteValueSafe(kvp.Key);
+                            writer.WriteValueSafe(slot.Current.X);
+                            writer.WriteValueSafe(slot.Current.Z);
+                            writer.WriteValueSafe(ChunkRegistry.NoSwitchTickId);
+
+                            writer.WriteValueSafe(kvp.Key);
+                            writer.WriteValueSafe(slot.Pending.X);
+                            writer.WriteValueSafe(slot.Pending.Z);
+                            writer.WriteValueSafe(slot.PendingTickId);
+                        }
+                        else
+                        {
+                            // No pending, or pending tick has already elapsed:
+                            // ResolveAt returns the chunk the server's encoder
+                            // is using right now.  Sending Current in the
+                            // already-elapsed case would install the wrong
+                            // offset on the joiner and produce a persistent
+                            // 1-chunk visual offset until the next hysteresis
+                            // trip on that id.
+                            ChunkCoord resolved = slot.ResolveAt(tickNow);
+                            writer.WriteValueSafe(kvp.Key);
+                            writer.WriteValueSafe(resolved.X);
+                            writer.WriteValueSafe(resolved.Z);
+                            writer.WriteValueSafe(ChunkRegistry.NoSwitchTickId);
+                        }
                     }
                     cmm.SendNamedMessage(CmmName, clientId, writer, NetworkDelivery.Reliable);
                 }

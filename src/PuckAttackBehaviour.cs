@@ -31,6 +31,13 @@ namespace MyPuckMod
         GameObject platformsPrefab;
         GameObject platformTPrefab;
         GameObject theatreVideoScreenPrefab;
+        // Standalone "WorkingSpeakers" prefab — the artist authors one or
+        // more speaker GameObjects under a single root and places it inside
+        // the minigames area in Unity.  Spawned client-side preserving the
+        // authored transform; WorkingSpeakers.AttachAll then walks the spawn
+        // (plus the rest of the open world) and turns every speaker into a
+        // quiet 3D-spatial re-emitter of the theatre's video audio.
+        GameObject workingSpeakersPrefab;
         // Dartboard minigame.  Used to live inside the platform prefab so it
         // spawned automatically with the rest of the world geometry; asset
         // dev split it out (May 2026) so we load and instantiate it
@@ -62,6 +69,16 @@ namespace MyPuckMod
         public static GameObject CheckPointServerObj;
         public static GameObject FinishLineServerObj;
 
+        // Per-activity queue-area volumes — authored as trigger prefabs
+        // in the bundle (under "queue areas/").  Standing inside one of
+        // these client-side surfaces a host/join/launch UI prompt for
+        // the corresponding activity.  Spawned client-side only; the
+        // server has nothing to do with them (presence is detected
+        // locally by the UI via bounds checks).
+        GameObject dartsQueueAreaPrefab;
+        GameObject skeeballQueueAreaPrefab;
+        GameObject curlingQueueAreaPrefab;
+
         // Optional "Lights.prefab" from the bundle — when present,
         // ApplyOpenWorldClientSide instantiates it instead of running
         // SpawnSunLight, so the user can author lighting in Unity
@@ -69,6 +86,14 @@ namespace MyPuckMod
         // without touching code.  Absent ⇒ fall back to the hardcoded
         // warm directional sun.
         GameObject lightsPrefab;
+
+        // AreaIndicators prefab — root whose direct children are named
+        // per-area trigger volumes (CaveAI, DownstreamAI, TimeTrialAI, …).
+        // Spawned client-side only; each child is registered with
+        // AreaRegistry, which ActivityHud polls to drive the idle-state
+        // location label.  Renderers are stripped on spawn — the volumes
+        // are pure Bounds.Contains math.
+        GameObject areaIndicatorsPrefab;
 
         // ── Open world tracking ────────────────────────────────────────
         private GameObject sunLightObject;
@@ -374,6 +399,69 @@ namespace MyPuckMod
         // suspenders that costs nothing.
         private float _nextMinimapCheck;
 
+        // Next wall-clock at which TickSpectatorChecks will scan participants.
+        // Throttled to ~2 Hz — team / spectator changes don't need
+        // every-frame response, and the check iterates every connected
+        // client * each activity-disconnect handler.
+        private float _nextSpectatorCheckAbs;
+
+        /// <summary>
+        /// True when a client should be treated as if they had disconnected
+        /// for activity-participation purposes:
+        ///   • Player is gone (null)
+        ///   • Team is None (un-assigned / switched to spectator team)
+        ///   • Spectator camera is spawned (actively flying spectator)
+        ///   • No PlayerBody (between PositionSelect and Play)
+        /// Mirrors the conditions <see cref="UI.ActivityHud.IsLocalSpectator"/>
+        /// uses for the HUD label, so a player who shows blank on their own
+        /// HUD is also treated as out-of-game by every activity controller.
+        /// </summary>
+        public static bool IsPlayerEffectivelyDisconnected(ulong clientId)
+        {
+            try
+            {
+                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                if (pm == null) return false;   // can't resolve — don't kick on a transient lookup miss
+                var p = pm.GetPlayerByClientId(clientId);
+                if (p == null) return true;
+                if (p.Team == PlayerTeam.None) return true;
+                if (p.IsSpectatorCameraSpawned) return true;
+                if (p.PlayerBody == null) return true;
+                return false;
+            }
+            catch { return false; }
+        }
+
+        // Iterate every connected client and forward any that have become
+        // spectator-equivalent to each activity / lobby disconnect handler.
+        // The handlers are idempotent (each early-returns when the client
+        // isn't a participant), so calling them on already-removed entries
+        // costs only a dictionary lookup.  Throttled because team/spectator
+        // changes are user-driven (menu pick), not per-frame.
+        private void TickSpectatorChecks()
+        {
+            if (!Net.NetworkRoles.IsServer) return;
+            float now = Time.unscaledTime;
+            if (now < _nextSpectatorCheckAbs) return;
+            _nextSpectatorCheckAbs = now + 0.5f;
+
+            var nm = Unity.Netcode.NetworkManager.Singleton;
+            if (nm == null) return;
+            var clients = nm.ConnectedClientsIds;
+            if (clients == null) return;
+
+            for (int i = 0; i < clients.Count; i++)
+            {
+                ulong cid = clients[i];
+                if (!IsPlayerEffectivelyDisconnected(cid)) continue;
+
+                try { DartsDuel.OnClientDisconnect(cid); } catch { }
+                try { SkeeballDuel.OnClientDisconnect(cid); } catch { }
+                try { TimeTrial.OnClientDisconnect(cid); } catch { }
+                try { MyPuckMod.Lobby.ActivityLobby.OnClientDisconnect(cid); } catch { }
+            }
+        }
+
         void Update()
         {
             // CMM may not be available until NetworkManager is up — keep
@@ -384,7 +472,27 @@ namespace MyPuckMod
             // timer, lost-puck per-participant, and broadcasts the HUD
             // at HudBroadcastInterval cadence.  Server-only; no-op when
             // no trial is running.
-            if (Net.NetworkRoles.IsServer) TimeTrial.Update_Server();
+            if (Net.NetworkRoles.IsServer)
+            {
+                TimeTrial.Update_Server();
+                // Same shape for skeeball: round timer, results linger,
+                // throttled HUD push.  Server-only; no-op when idle.
+                SkeeballDuel.Update_Server();
+                // Darts duel ticks the HUD throttle + the post-WIN
+                // results-linger that fires FinalizeDuel.  No-op while
+                // Idle / PendingChallenge.
+                DartsDuel.Update_Server();
+                // Periodic theatre-screen video sync so every viewer's
+                // VideoPlayer converges on the same timestamp.  Cheap
+                // throttle; no-op while ServerOpenWorldActive is false.
+                OpenWorldNetworkSync.TickTheatreSyncBroadcast();
+                // Treat any team-None / spectator-cam / no-body player
+                // as if they had disconnected — they can't meaningfully
+                // participate in a duel / trial anyway, and leaving them
+                // in the rotation just stalls the activity waiting for
+                // input they can't produce.  Throttled to ~2 Hz.
+                TickSpectatorChecks();
+            }
 
             // Drive the post-spawn retry window for the theatre video screen,
             // in case another mod / base-game subsystem creates the screen
@@ -494,6 +602,23 @@ namespace MyPuckMod
             {
                 var s = OpenWorldNetworkSync.PendingConfigPresets.Dequeue();
                 PerPlayerConfigManager.ApplyClientConfigPreset(s.PuckId, s.Preset, s.PuckScale);
+            }
+
+            // Theatre-screen sync from server.  Apply on main thread so
+            // VideoPlayer.time writes happen on the rendering thread.
+            // Only the most recent sync matters — drop older ones if a
+            // burst arrived.
+            if (OpenWorldNetworkSync.PendingTheatreSyncs.Count > 0)
+            {
+                OpenWorldNetworkSync.PendingTheatreSync latest = default;
+                bool any = false;
+                while (OpenWorldNetworkSync.PendingTheatreSyncs.Count > 0)
+                {
+                    latest = OpenWorldNetworkSync.PendingTheatreSyncs.Dequeue();
+                    any = true;
+                }
+                if (any)
+                    TheatreVideoScreen.ApplyServerSync(latest.ServerElapsedSec, latest.LocalReceivedAt);
             }
 
             // Periodic minimap re-assert.  Cheap (~2 calls/sec, each is a

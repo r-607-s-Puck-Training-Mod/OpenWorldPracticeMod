@@ -30,10 +30,19 @@ namespace MyPuckMod
         // the dll by the build's PostBuild target.
         private const string DEFAULT_VIDEO_FILENAME = "open world showcase v1.mp4";
 
-        // 3D-spatial audio defaults — present-but-not-intrusive.
-        private const float AUDIO_VOLUME = 0.4f;
-        private const float AUDIO_MIN_DISTANCE = 5f;
-        private const float AUDIO_MAX_DISTANCE = 60f;
+        // 3D-spatial audio at the screen position.  The AudioSource MUST
+        // live on the screen GameObject so Unity keeps it within audible
+        // range of the listener — pushing it to a hidden GO far below
+        // the world made Unity cull the source, which silenced OAFR and
+        // therefore silenced every downstream WorkingSpeaker (and broke
+        // MOTD's WebView proximity-volume curve, which assumes the OWP
+        // audio pipeline is alive whenever its speakers are present).
+        // The screen surface emits a moderate 3D-spatial copy of the
+        // showcase audio; speakers around the minigames area replay the
+        // same buffer at a quieter, more localised volume.
+        private const float AUDIO_VOLUME = 0.2f;
+        private const float AUDIO_MIN_DISTANCE = 2.5f;
+        private const float AUDIO_MAX_DISTANCE = 50f;
 
         // Retry window for late-spawning screens (another mod / base-game
         // subsystem creating the GameObject a few frames after open-world spawn).
@@ -127,6 +136,8 @@ namespace MyPuckMod
 
             // If the claimant tore out the components we own, rebuild them.
             // Unity overrides == for destroyed objects, so == null catches that case.
+            // SetupVideoPlayer's inline loop will re-run PrepareMaterial across
+            // every renderer so the material reset is folded into the rebuild.
             if (Screen != null && (_player == null || _audio == null || ScreenRenderer == null))
             {
                 try
@@ -139,10 +150,25 @@ namespace MyPuckMod
                     Debug.LogError("[OWP/Theatre] Rebuild on release failed: " + ex);
                 }
             }
+            else
+            {
+                // Fast path: components survived but the claimant may have
+                // mutated material state (commonly a Y-flip in _BaseMap_ST
+                // for top-down WebView frames).  Reset every screen-subtree
+                // material so the showcase video doesn't come back
+                // upside-down on the next Play.
+                try { ResetScreenMaterials(); }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[OWP/Theatre] ResetScreenMaterials on release failed: " + ex.Message);
+                }
+            }
 
             StartDefaultVideo();
             RaiseClaimChanged(null);
         }
+
+
 
         // ── Internal hooks (called from PuckAttackBehaviour) ──────────
 
@@ -154,6 +180,26 @@ namespace MyPuckMod
         private static GameObject[] _retryRoots;
         private static float _retryDeadline;
         private static float _nextRetryAt;
+
+        // Server-driven sync state.  The server tells us "the showcase
+        // video should be at X seconds right now (from my perspective at
+        // the moment I sent this)".  We seek the local VideoPlayer to
+        // that position on prepare (so a late joiner doesn't restart
+        // from zero) and re-seek if a new sync reveals drift > the
+        // tolerance below.  Without this, every client plays the same
+        // file but at independent timestamps, so two players standing
+        // in the theatre area see different frames.
+        //
+        // Tolerance picked above one-frame jitter (a 30 fps video stalls
+        // ≈33 ms; loop wrap timing varies more) but small enough to
+        // catch real drift.  Re-seeking too often produces visible
+        // hitches.
+        private const float SYNC_DRIFT_TOLERANCE_SEC = 0.75f;
+
+        private static bool  _haveSync;
+        private static float _lastSyncElapsed;      // server elapsed at message send
+        private static float _lastSyncReceivedAt;   // local Time.realtimeSinceStartup at receive
+        private static bool  _syncAppliedOnPrepare; // gate so we only seek once per Prepare cycle
 
         /// <summary>
         /// Searches the given roots (and every loaded scene as a fallback) for
@@ -406,7 +452,15 @@ namespace MyPuckMod
             _audio.clip = null;
 
             _player.audioOutputMode = VideoAudioOutputMode.AudioSource;
+            // Explicit audio-track setup.  Per Unity docs,
+            // controlledAudioTrackCount must be >0 for the VideoPlayer to
+            // own audio routing, and EnableAudioTrack(0, true) must be
+            // called BEFORE Play() or the track stays muted.
+            _player.controlledAudioTrackCount = 1;
+            _player.EnableAudioTrack(0, true);
             _player.SetTargetAudioSource(0, _audio);
+            _player.SetDirectAudioMute(0, false);
+            _player.SetDirectAudioVolume(0, 1f);
         }
 
         private static void StartDefaultVideo()
@@ -425,6 +479,10 @@ namespace MyPuckMod
             _player.prepareCompleted -= OnVideoPrepared;
             _player.prepareCompleted += OnVideoPrepared;
 
+            // Fresh prepare cycle — re-arm the one-shot seek so the
+            // latest sync (if any) gets applied before Play().
+            _syncAppliedOnPrepare = false;
+
             _player.url = url;
             _player.Prepare();
         }
@@ -442,7 +500,95 @@ namespace MyPuckMod
 
         private static void OnVideoPrepared(VideoPlayer source)
         {
+            // Late joiners get the in-progress timestamp from the
+            // server so two players in the theatre see the same frame.
+            // Skip if no sync has arrived yet (e.g. offline / vanilla
+            // server / pre-handshake) — play from the start, matching
+            // pre-sync behaviour.
+            TrySeekToSync(source, isFreshPrepare: true);
             source.Play();
+        }
+
+        // ── Server-driven sync (used on dedicated servers) ─────────────
+
+        /// <summary>
+        /// Called when the server tells us the showcase video should be
+        /// at <paramref name="serverElapsedSec"/> seconds (from the
+        /// server's perspective at message send).  We seek the local
+        /// VideoPlayer to (elapsed + (now - receivedAt)) % length so
+        /// every viewer converges on the same timestamp.
+        ///
+        /// No-ops while another mod holds an exclusive claim
+        /// (<see cref="CurrentOwner"/> != null) — they own the surface.
+        /// Safe to call from the network thread: we only mutate fields;
+        /// the actual seek happens here only if we're already on the
+        /// main thread, otherwise it's deferred to the next
+        /// prepareCompleted / Tick.
+        /// </summary>
+        public static void ApplyServerSync(float serverElapsedSec, float localReceivedAt)
+        {
+            // Keep the latest sync stored even while a claim is held — the
+            // SEEK is what's claim-gated, not the bookkeeping.  Without
+            // this, releasing the claim mid-session leaves _haveSync false
+            // and the next StartDefaultVideo's prepareCompleted plays from
+            // t=0 until the next periodic broadcast (up to ~30s of drift).
+            // Detach still clears these via DetachInternal so a long-lived
+            // stale sync can't compound across a disconnect.
+            _haveSync = true;
+            _lastSyncElapsed = serverElapsedSec;
+            _lastSyncReceivedAt = localReceivedAt;
+
+            // Skip the live drift-correction seek while another mod owns
+            // the surface — they're driving their own content; seeking our
+            // (stopped) VideoPlayer is wasted work.
+            if (CurrentOwner != null) return;
+
+            // If the player is already prepared and playing, apply
+            // immediately when drift exceeds the tolerance.  Skipping
+            // the prepare-only gate here means periodic re-syncs keep
+            // long-lived sessions aligned even after the initial seek.
+            if (_player != null && _player.isPrepared)
+                TrySeekToSync(_player, isFreshPrepare: false);
+        }
+
+        private static void TrySeekToSync(VideoPlayer source, bool isFreshPrepare)
+        {
+            if (!_haveSync) return;
+            if (source == null) return;
+            if (CurrentOwner != null) return;
+
+            double length = source.length;
+            if (length <= 0.0) return;  // unprepared / failed open — let the next prepareCompleted try again
+
+            double target = _lastSyncElapsed + (Time.realtimeSinceStartup - _lastSyncReceivedAt);
+            // Modulo length, keeping the result in [0, length).
+            target %= length;
+            if (target < 0.0) target += length;
+
+            if (isFreshPrepare)
+            {
+                // One-shot seek before the very first Play() of this
+                // prepare cycle.  Guard against being called twice in
+                // case prepareCompleted fires more than once (Unity
+                // occasionally double-raises this).
+                if (_syncAppliedOnPrepare) return;
+                _syncAppliedOnPrepare = true;
+                source.time = target;
+                return;
+            }
+
+            // Live-drift correction.  Only re-seek if the gap is large
+            // enough to be perceptible — small jitter would produce
+            // visible micro-stalls if we corrected every tick.  Compare
+            // modulo length so a wrap from end → 0 doesn't read as a
+            // full-length drift.
+            double current = source.time;
+            double diff = target - current;
+            if (diff >  length / 2.0) diff -= length;
+            if (diff < -length / 2.0) diff += length;
+            if (Math.Abs(diff) < SYNC_DRIFT_TOLERANCE_SEC) return;
+
+            source.time = target;
         }
 
         private static string ResolveDefaultVideoUrl()
@@ -507,6 +653,45 @@ namespace MyPuckMod
             mat.DisableKeyword("_ALPHAPREMULTIPLY_ON");
             mat.DisableKeyword("_ALPHATEST_ON");
             mat.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Geometry;
+
+            // Reset texture tiling/offset to identity.  Claimants that
+            // drove the screen with a DX-origin texture (WebsiteMOTD's
+            // WebView frames are top-down; Unity samples bottom-up) set
+            // _BaseMap_ST = (1, -1, 0, 1) to Y-flip the content.  That
+            // vector persists on the material instance after Release —
+            // without resetting it here, our showcase video comes back
+            // upside-down on the next Play.  Identity tiling matches
+            // the mesh UVs the artist authored.
+            mat.mainTextureScale  = Vector2.one;
+            mat.mainTextureOffset = Vector2.zero;
+            if (mat.HasProperty("_BaseMap_ST"))       mat.SetVector("_BaseMap_ST",       new Vector4(1f, 1f, 0f, 0f));
+            if (mat.HasProperty("_MainTex_ST"))       mat.SetVector("_MainTex_ST",       new Vector4(1f, 1f, 0f, 0f));
+            if (mat.HasProperty("_BaseColorMap_ST"))  mat.SetVector("_BaseColorMap_ST",  new Vector4(1f, 1f, 0f, 0f));
+            if (mat.HasProperty("_UnlitColorMap_ST")) mat.SetVector("_UnlitColorMap_ST", new Vector4(1f, 1f, 0f, 0f));
+        }
+
+        /// <summary>
+        /// Re-run <see cref="PrepareMaterial"/> across every material on
+        /// the screen subtree.  Used by <see cref="Release"/> to clear
+        /// any state the claimant left on the material (shader swap,
+        /// blend, texture tiling — particularly the Y-flip vector that
+        /// makes our showcase come back upside-down after a WebsiteMOTD
+        /// queue item).  SetupVideoPlayer already does this inline on
+        /// the rebuild path, so this only matters when the claimant
+        /// left our VideoPlayer / AudioSource intact.
+        /// </summary>
+        private static void ResetScreenMaterials()
+        {
+            if (Screen == null) return;
+            var allRenderers = Screen.GetComponentsInChildren<Renderer>(true);
+            foreach (var r in allRenderers)
+            {
+                if (r == null) continue;
+                Material[] mats = r.materials;
+                for (int i = 0; i < mats.Length; i++)
+                    PrepareMaterial(mats[i]);
+                r.materials = mats;
+            }
         }
 
         private static void DetachInternal()
@@ -527,6 +712,15 @@ namespace MyPuckMod
             _materialInstance = null;
             Screen = null;
             ScreenRenderer = null;
+
+            // Drop any cached server sync — a re-attach in a fresh
+            // session will get a new one from BroadcastTheatreSync on
+            // its next interval / Enter chain.  Aging a stale sync
+            // across a long disconnect would compound clock drift.
+            _haveSync = false;
+            _lastSyncElapsed = 0f;
+            _lastSyncReceivedAt = 0f;
+            _syncAppliedOnPrepare = false;
         }
 
         private static void RaiseClaimChanged(string newOwner)

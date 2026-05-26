@@ -35,7 +35,12 @@ namespace MyPuckMod.Net
             // CMM round-trip the host never sends to itself.  Dedicated
             // servers have no UI to care about this.
             if (NetworkRoles.IsServer)
+            {
                 OpenWorldNetworkSync.SetLocalAdmin(true);
+                // Server-only: load the persistent activity-records file so
+                // PBs survive across restarts.  No-op on pure clients.
+                PlayerRecords.EnsureLoaded();
+            }
 
             MinimapToggle.Enable();
             // Per-player HUD overlay (period/timer labels show activity
@@ -105,6 +110,14 @@ namespace MyPuckMod.Net
             // back at "not admin" until the new server says otherwise.  Host
             // re-Activate re-grants instantly via IsServer.
             OpenWorldNetworkSync.SetLocalAdmin(false);
+            // Drop the cached own-record so the HUD doesn't show last
+            // server's PB on the next (possibly different) server.  Each
+            // server keeps its own records file — the new server will push
+            // ours on connect via SyncToClientOnConnect.
+            ClientPlayerRecords.Clear();
+            // Same for the global leaderboard snapshot — leaders belong
+            // to the server that produced them, so wipe on disconnect.
+            ClientLeaderboard.Clear();
 
             MinimapToggle.Restore();
             // Tear down the HUD overlay so the vanilla scoreboard's

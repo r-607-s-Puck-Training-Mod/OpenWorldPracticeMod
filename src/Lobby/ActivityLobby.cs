@@ -38,6 +38,14 @@ namespace MyPuckMod.Lobby
             public List<ulong>  Members     = new List<ulong>();
             public List<string> MemberNames = new List<string>();
             public bool IsOpen => HostId != NoHost;
+            // Activity-specific game mode picked by the host at lobby
+            // open.  Generic byte so the same field serves Darts (0/1/2
+            // = DoubleOut/Bust/NoBust) and TimeTrial (0/1 = Normal/Hard).
+            // Set on Open / OpenWithMode; broadcast in the snapshot so
+            // members can see what they're joining.  Ignored by kinds
+            // that have no mode (CurlingDuel, SkeeballDuel — those
+            // currently leave it at 0 which is harmless).
+            public byte Mode;
         }
 
         // One slot per kind.  Length matches the enum count; index by (int)kind.
@@ -80,7 +88,18 @@ namespace MyPuckMod.Lobby
                     return;
                 }
                 Feedback(hostId, kind.DisplayName() + " lobby is already hosted by "
-                                 + (s.HostName ?? "another player") + " — Join instead.");
+                                 + (s.HostName ?? "another player") + ". Join instead.");
+                return;
+            }
+
+            // Block opens while ANY activity is running.  No point queuing
+            // a second activity when the first is still in flight — its
+            // Start() would reject the launch anyway, leaving a stuck-open
+            // lobby on everyone's side panel.
+            string runningName = ResolveRunningActivityName();
+            if (runningName != null)
+            {
+                Feedback(hostId, runningName + " is currently in progress. Wait for it to finish.");
                 return;
             }
 
@@ -88,14 +107,98 @@ namespace MyPuckMod.Lobby
             // so they can't be in two queues at once.
             LeaveAllExcept(hostId, kind);
 
+            // One-lobby-at-a-time rule across the whole server.  After
+            // LeaveAllExcept the caller is out of every other kind's
+            // lobby, but a DIFFERENT host's lobby may still be open —
+            // reject so the side panel never shows two competing lobbies.
+            foreach (var other in _lobbies)
+            {
+                if (other == null || other == s) continue;
+                if (!other.IsOpen) continue;
+                Feedback(hostId, "A " + other.Kind.DisplayName() + " lobby is already open"
+                                 + (other.HostName != null ? " (host: " + other.HostName + ")" : "")
+                                 + ".  Only one lobby at a time.");
+                return;
+            }
+
             string name = ResolveName(hostId);
             s.HostId = hostId;
             s.HostName = name;
+            s.Mode    = 0;   // default — kinds with a mode picker will set it via OpenWithMode
             s.Members.Clear(); s.MemberNames.Clear();
             s.Members.Add(hostId); s.MemberNames.Add(name);
 
             Feedback(hostId, kind.DisplayName() + " lobby opened. Invite players or wait for joins.");
             Broadcast();
+        }
+
+        /// <summary>
+        /// Host-with-mode entry path — called by `/darts host &lt;mode&gt;`
+        /// / `/timetrial host &lt;mode&gt;` from the lobby's HOST-time
+        /// mode picker.  Opens the lobby with the chosen mode locked
+        /// in so members joining later see what they're signing up
+        /// for (mode broadcasts in the lobby snapshot).
+        /// </summary>
+        public static void OpenWithMode(LobbyKind kind, ulong hostId, byte mode)
+        {
+            if (!NetworkRoles.IsServer) return;
+            Open(kind, hostId);
+            var s = Get(kind);
+            // Open() may have rejected (another lobby already up, etc.);
+            // only stamp the mode if WE actually became the host.
+            if (s != null && s.IsOpen && s.HostId == hostId)
+            {
+                s.Mode = mode;
+                Feedback(hostId, kind.DisplayName() + " mode: " + DescribeMode(kind, mode));
+                Broadcast();
+            }
+        }
+
+        /// <summary>User-facing description of a mode byte for the
+        /// given lobby kind.  Used in chat announcements + the lobby
+        /// UI subtitle.  Returns null for kinds with no mode.</summary>
+        public static string DescribeMode(LobbyKind kind, byte mode)
+        {
+            switch (kind)
+            {
+                case LobbyKind.DartsDuel:
+                    switch ((DartsGameMode)mode)
+                    {
+                        case DartsGameMode.DoubleOut: return "Double Out";
+                        case DartsGameMode.Bust:      return "Bust";
+                        case DartsGameMode.NoBust:    return "No Bust";
+                    }
+                    break;
+                case LobbyKind.TimeTrial:
+                    switch ((TimeTrialMode)mode)
+                    {
+                        case TimeTrialMode.Normal: return "Normal";
+                        case TimeTrialMode.Hard:   return "Hard (no respawn)";
+                    }
+                    break;
+                case LobbyKind.SkeeballDuel:
+                    // Solo (1-player) ignores the mode — fall through
+                    // so the side panel doesn't lie about "PvP" when
+                    // there's nobody to PvP against.
+                    switch ((SkeeballGameMode)mode)
+                    {
+                        case SkeeballGameMode.PvP:  return "PvP (turn-based)";
+                        case SkeeballGameMode.CoOp: return "Co-op (team score)";
+                    }
+                    break;
+            }
+            return null;
+        }
+
+        // Display name of any currently-running activity, or null when
+        // the server is idle.  Used to gate Open() so a lobby can't be
+        // staged while a duel / trial is still in flight.
+        private static string ResolveRunningActivityName()
+        {
+            if (TimeTrial.IsActive)    return "Time Trial";
+            if (SkeeballDuel.IsActive) return "Skeeball Duel";
+            if (DartsDuel.IsActive)    return "Darts Duel";
+            return null;
         }
 
         public static void Join(LobbyKind kind, ulong clientId)
@@ -248,22 +351,25 @@ namespace MyPuckMod.Lobby
             // Close the lobby BEFORE launching so a launch failure can't
             // strand the lobby in a half-started state.
             var snapshot = new List<ulong>(s.Members);
+            // Snapshot the mode BEFORE CloseInternal wipes the State —
+            // we need it to pass to the darts / time-trial launcher.
+            byte modeByte = s.Mode;
             CloseInternal(s, null);
             Broadcast();
 
             switch (kind)
             {
                 case LobbyKind.DartsDuel:
-                    LaunchDartsDuel(snapshot);
+                    LaunchDartsDuelWithMode(snapshot, (DartsGameMode)modeByte);
                     break;
                 case LobbyKind.SkeeballDuel:
-                    LaunchActivityTeleport(snapshot, ActivityKind.Skeeball, "Skeeball duel started.");
+                    SkeeballDuel.Start(snapshot, (SkeeballGameMode)modeByte);
                     break;
                 case LobbyKind.CurlingDuel:
                     LaunchActivityTeleport(snapshot, ActivityKind.Curling,  "Curling duel started.");
                     break;
                 case LobbyKind.TimeTrial:
-                    TimeTrial.Start(snapshot);
+                    TimeTrial.Start(snapshot, (TimeTrialMode)modeByte);
                     break;
             }
         }
@@ -277,7 +383,7 @@ namespace MyPuckMod.Lobby
                 if (!s.IsOpen) continue;
                 if (s.HostId == clientId)
                 {
-                    CloseInternal(s, "Host disconnected — " + s.Kind.DisplayName() + " lobby closed.");
+                    CloseInternal(s, "Host disconnected. " + s.Kind.DisplayName() + " lobby closed.");
                     any = true;
                     continue;
                 }
@@ -295,31 +401,22 @@ namespace MyPuckMod.Lobby
 
         // ── Launchers ────────────────────────────────────────────────
 
-        private static void LaunchDartsDuel(List<ulong> members)
+        private static void LaunchDartsDuelWithMode(List<ulong> members, DartsGameMode mode)
         {
-            if (members.Count != 2)
-            {
-                foreach (var id in members)
-                    Feedback(id, "Darts duel requires exactly 2 players.");
-                return;
-            }
+            Debug.Log("[OWP] LaunchDartsDuel members=" + (members?.Count ?? 0) + " mode=" + mode);
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
-            Player a = pm?.GetPlayerByClientId(members[0]);
-            Player b = pm?.GetPlayerByClientId(members[1]);
-            if (a == null || b == null)
+            if (members == null || members.Count == 0) return;
+
+            var participants = new List<(ulong, string)>(members.Count);
+            foreach (var id in members)
             {
-                foreach (var id in members) Feedback(id, "Couldn't resolve both duellists.");
-                return;
+                var p = pm?.GetPlayerByClientId(id);
+                string pname = (p != null && p.Username != null)
+                    ? p.Username.Value.ToString()
+                    : "Player";
+                participants.Add((id, pname));
             }
-
-            string an = a.Username != null ? a.Username.Value.ToString() : "Player A";
-            string bn = b.Username != null ? b.Username.Value.ToString() : "Player B";
-
-            // Re-use the existing DartsDuel state machine.  Challenge
-            // -> Accept skips the popup roundtrip when both sides
-            // already opted in via the lobby.
-            DartsDuel.Challenge(a.OwnerClientId, an, b.OwnerClientId, bn);
-            DartsDuel.Accept(b.OwnerClientId);
+            DartsDuel.LaunchMulti(participants, mode);
         }
 
         private static void LaunchActivityTeleport(List<ulong> members, ActivityKind kind, string startMsg)

@@ -36,6 +36,41 @@ namespace MyPuckMod.UI
         private UITK.Label         _lobbyInviteLabel;
         private LobbyKind          _lobbyInviteKind;
 
+        // ── Queue-area prompt (floating popup shown while the local
+        //    player is standing inside an activity's QueueArea OR is
+        //    currently a member/host of any open lobby).  Mirrors the
+        //    lobby-invite popup styling but lives at bottom-center.
+        //    Buttons rebuild on every state change.
+        private UITK.VisualElement _queuePromptPanel;
+        private UITK.Label         _queuePromptTitle;
+        private UITK.Label         _queuePromptStatus;
+        private UITK.VisualElement _queuePromptButtonRow;
+        private UITK.Label         _queuePromptHint;
+        // Which activity's queue volume the local player is currently
+        // inside, if any.  null when outside every authored area.
+        private LobbyKind?         _queuePromptCurrentKind;
+        // The kind currently being rendered in the popup.  May be set
+        // even when _queuePromptCurrentKind is null — e.g. when the
+        // player has joined a lobby and walked away from the queue
+        // area, the popup still shows that lobby's info so they can
+        // launch / leave from anywhere.  Hotkey handling reads this.
+        private LobbyKind?         _queuePromptShownKind;
+        // User-dismissed-via-× state.  The dismissal sticks until the
+        // underlying (kind, lobby state) signature changes, at which
+        // point the popup re-appears so the player notices state
+        // transitions (someone joined, host launched, etc.).
+        private bool               _queuePromptDismissed;
+        private string             _queuePromptDismissedSig;
+        // Tracks what action each hotkey currently maps to — set by
+        // RefreshQueuePrompt and consumed by Update's keyboard handler.
+        public bool QueuePromptHostAvailable    { get; private set; }
+        public bool QueuePromptJoinAvailable    { get; private set; }
+        public bool QueuePromptLaunchAvailable  { get; private set; }
+        public bool QueuePromptLeaveAvailable   { get; private set; }
+        public bool QueuePromptCancelAvailable  { get; private set; }
+        public bool QueuePromptVisible => _queuePromptPanel != null
+                                           && _queuePromptPanel.style.display == UITK.DisplayStyle.Flex;
+
         // ── Invite-picker modal (host clicks INVITE → picks a player) ─
         // Reuses the existing duel-picker overlay (BuildDuelPickerRow
         // etc.) by routing through OpenLobbyInvitePicker.
@@ -43,6 +78,7 @@ namespace MyPuckMod.UI
         private void BuildLobbySideUI(UITK.VisualElement root)
         {
             BuildLobbyInvitePopup(root);
+            BuildQueuePromptPanel(root);
             BuildLobbySidePanel(root);
 
             // Subscribe to server snapshots — fires every time someone
@@ -51,7 +87,18 @@ namespace MyPuckMod.UI
             // pile up handlers (re-binds happen on scene change).
             OpenWorldNetworkSync.OnLobbySnapshotChanged -= RefreshLobbyUI;
             OpenWorldNetworkSync.OnLobbySnapshotChanged += RefreshLobbyUI;
+            OpenWorldNetworkSync.OnLobbySnapshotChanged -= RefreshQueuePrompt;
+            OpenWorldNetworkSync.OnLobbySnapshotChanged += RefreshQueuePrompt;
+
+            // Active-activity state — drives the "RUNNING — Cancel" row
+            // and suppresses the queue prompt during a live trial.
+            OpenWorldNetworkSync.OnActiveActivityChanged -= RefreshLobbyUI;
+            OpenWorldNetworkSync.OnActiveActivityChanged += RefreshLobbyUI;
+            OpenWorldNetworkSync.OnActiveActivityChanged -= RefreshQueuePrompt;
+            OpenWorldNetworkSync.OnActiveActivityChanged += RefreshQueuePrompt;
+
             RefreshLobbyUI();
+            RefreshQueuePrompt();
         }
 
         // ─────────────────────────────────────────────────────────────
@@ -190,6 +237,13 @@ namespace MyPuckMod.UI
                 _lobbyTab?.BringToFront();
                 _lobbyPanel?.BringToFront();
             }
+            // F1-visibility flip changes the queue prompt's suppression
+            // gate.  The per-frame PollQueueAreaPresence early-returns
+            // when the player's queue-area kind hasn't changed, so
+            // without an explicit refresh here the prompt would stay
+            // visible through an F1 open (or invisible through a close)
+            // until the next state mutation or area transition.
+            RefreshQueuePrompt();
         }
 
         /// <summary>
@@ -241,11 +295,21 @@ namespace MyPuckMod.UI
 
             var snaps = OpenWorldNetworkSync.LobbySnapshots;
             int openCount = snaps != null ? snaps.Length : 0;
+            bool anyRunning = OpenWorldNetworkSync.ActiveActivityKind != OpenWorldNetworkSync.ActiveActivityNone;
 
             if (_lobbyTabLabel != null)
-                _lobbyTabLabel.text = openCount > 0 ? ("LOBBY " + openCount) : "LOBBIES";
+                _lobbyTabLabel.text = anyRunning ? "LIVE"
+                    : (openCount > 0 ? ("LOBBY " + openCount) : "LOBBIES");
 
-            if (openCount == 0)
+            // Live-trial row goes at the top so the CANCEL button is
+            // the most prominent thing in the panel while something is
+            // actually running.
+            if (anyRunning)
+            {
+                _lobbyList.Add(BuildRunningActivityRow(OpenWorldNetworkSync.ActiveActivityKind));
+            }
+
+            if (openCount == 0 && !anyRunning)
             {
                 var empty = new UITK.Label("No lobbies open.");
                 empty.style.fontSize = 11;
@@ -262,6 +326,88 @@ namespace MyPuckMod.UI
             for (int i = 0; i < snaps.Length; i++)
             {
                 _lobbyList.Add(BuildLobbyRow(snaps[i], selfId));
+            }
+        }
+
+        // Top-of-list card shown while an activity is RUNNING.  Anyone
+        // can click CANCEL — the server gates the cancel to participants
+        // / admins (TimeTrial.Cancel does the check itself).
+        private UITK.VisualElement BuildRunningActivityRow(byte kindByte)
+        {
+            LobbyKind kind = (LobbyKind)kindByte;
+
+            var card = new UITK.VisualElement();
+            card.style.marginBottom = 8;
+            card.style.backgroundColor = new UITK.StyleColor(RowBg);
+            card.style.paddingLeft = 10; card.style.paddingRight = 10;
+            card.style.paddingTop  = 8;  card.style.paddingBottom = 8;
+            card.style.borderTopLeftRadius = 8; card.style.borderTopRightRadius = 8;
+            card.style.borderBottomLeftRadius = 8; card.style.borderBottomRightRadius = 8;
+            SetBorderColor(card, Accent);
+            SetBorderWidth(card, 1f);
+
+            var headerRow = new UITK.VisualElement();
+            headerRow.style.flexDirection = UITK.FlexDirection.Row;
+            headerRow.style.alignItems = UITK.Align.Center;
+            headerRow.style.marginBottom = 4;
+
+            var live = new UITK.Label("● LIVE");
+            live.style.color = Accent;
+            live.style.fontSize = 11;
+            live.style.unityFontStyleAndWeight = FontStyle.Bold;
+            live.style.letterSpacing = 2;
+            live.style.marginRight = 8;
+            ForceUIFont(live);
+            headerRow.Add(live);
+
+            var title = new UITK.Label(kind.DisplayName().ToUpper() + " IN PROGRESS");
+            title.style.color = TextPrimary;
+            title.style.fontSize = 12;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 2;
+            title.style.flexGrow = 1;
+            ForceUIFont(title);
+            headerRow.Add(title);
+
+            card.Add(headerRow);
+
+            var actionRow = new UITK.VisualElement();
+            actionRow.style.flexDirection = UITK.FlexDirection.Row;
+            actionRow.style.marginTop = 6;
+
+            AddLobbyAction(actionRow, "CANCEL",
+                Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
+                () => CancelRunningActivity(kind));
+
+            card.Add(actionRow);
+            return card;
+        }
+
+        private void CancelRunningActivity(LobbyKind kind)
+        {
+            // Use the existing chat-command paths — each activity's
+            // Cancel(callerId) does the participant / admin check
+            // server-side, so we don't need to gate the button here.
+            try
+            {
+                switch (kind)
+                {
+                    case LobbyKind.TimeTrial:
+                        OpenWorldNetworkSync.SendCommandToServer("/owp_timetrial_cancel");
+                        break;
+                    case LobbyKind.SkeeballDuel:
+                        OpenWorldNetworkSync.SendCommandToServer("/owp_skeeball_cancel");
+                        break;
+                    case LobbyKind.DartsDuel:
+                        OpenWorldNetworkSync.SendCommandToServer("/darts cancel");
+                        break;
+                    // Curling has no state machine — its "duel" is just
+                    // a one-shot teleport, so there's nothing to cancel.
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] CancelRunningActivity failed: " + ex.Message);
             }
         }
 
@@ -306,6 +452,22 @@ namespace MyPuckMod.UI
             headerRow.Add(count);
 
             card.Add(headerRow);
+
+            // Mode badge (Darts / TimeTrial only).  Subtitle line
+            // below the activity name so joiners can see what rule
+            // set they're signing up for.  Empty for kinds with no
+            // mode (Skeeball / Curling).
+            string modeText = ActivityLobby.DescribeMode(kind, snap.Mode);
+            if (!string.IsNullOrEmpty(modeText))
+            {
+                var modeLabel = new UITK.Label("MODE: " + modeText.ToUpper());
+                modeLabel.style.color = Accent;
+                modeLabel.style.fontSize = 10;
+                modeLabel.style.letterSpacing = 2;
+                modeLabel.style.marginBottom = 2;
+                ForceUIFont(modeLabel);
+                card.Add(modeLabel);
+            }
 
             // Member list.  Host highlighted in accent color.
             for (int i = 0; i < snap.Members.Length; i++)
@@ -358,14 +520,7 @@ namespace MyPuckMod.UI
                 AddLobbyAction(actionRow, "LAUNCH",
                     snap.Members.Length >= kind.MinMembers() ? Accent : new Color(0.4f, 0.4f, 0.45f, 1f),
                     AccentDim,
-                    () =>
-                    {
-                        SendLobbyAction(4, kind, 0);
-                        // Close F1 on launch so the player sees the
-                        // countdown / teleport / HUD without the menu
-                        // blocking the view.  Side panel goes away too.
-                        HideUI();
-                    });
+                    () => RequestLobbyLaunch(kind));
                 AddLobbyAction(actionRow, "CANCEL",
                     Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
                     () => SendLobbyAction(3, kind, 0));
@@ -436,6 +591,40 @@ namespace MyPuckMod.UI
         {
             try { OpenWorldNetworkSync.SendLobbyActionToServer(op, (byte)kind, targetId); }
             catch (Exception ex) { Debug.LogWarning("[OWP] Lobby action send failed: " + ex.Message); }
+        }
+
+        /// <summary>
+        /// Central LAUNCH dispatcher.  Mode/difficulty is now picked at
+        /// HOST time (see <see cref="RequestLobbyHost"/>) and stored
+        /// on the server's lobby State, so LAUNCH just dispatches the
+        /// generic op=4 and the server uses the stored mode.
+        /// </summary>
+        private void RequestLobbyLaunch(LobbyKind kind)
+        {
+            SendLobbyAction(4, kind, 0);
+            if (_isVisible) HideUI();
+        }
+
+        /// <summary>
+        /// Central HOST dispatcher.  Activities with a mode picker
+        /// (Darts / TimeTrial) open their modal here; the modal sends
+        /// `/darts host <mode>` / `/timetrial host <mode>` on selection
+        /// which calls <see cref="ActivityLobby.OpenWithMode"/> and the
+        /// mode gets locked in for the lobby.  Anything else uses the
+        /// generic open opcode (0) and expands the lobby pullout.
+        /// </summary>
+        private void RequestLobbyHost(LobbyKind kind)
+        {
+            if (kind == LobbyKind.DartsDuel)    { ShowDartsModePickerModal();    return; }
+            if (kind == LobbyKind.TimeTrial)    { ShowTimeTrialModePickerModal(); return; }
+            if (kind == LobbyKind.SkeeballDuel) { ShowSkeeballModePickerModal();  return; }
+            SendLobbyAction(0, kind, 0);
+            // Only expand the side pullout if F1 is already open.
+            // Hosting from the queue prompt (F1 closed) shouldn't drag
+            // the side panel onto a skating player's screen — the queue
+            // prompt itself updates to "Your lobby" on the server's
+            // snapshot broadcast and provides Launch/Cancel hotkeys.
+            if (_isVisible) ExpandLobbyPanel();
         }
 
         // ─────────────────────────────────────────────────────────────
@@ -535,6 +724,432 @@ namespace MyPuckMod.UI
         }
 
         // ─────────────────────────────────────────────────────────────
+        // Queue-area prompt
+        //
+        // Floating popup shown when the local player is either
+        // (a) physically inside an activity's QueueArea volume, or
+        // (b) a host/member of any open lobby.  In case (b) the popup
+        // follows the player anywhere so they can launch / leave from
+        // the rink, the bench, or across the map.
+        //
+        // Buttons rebuild every refresh so the action reflects the
+        // current lobby state (no lobby → HOST; lobby exists, not in
+        // it → JOIN; in lobby as host → LAUNCH/CANCEL; in lobby as
+        // member → LEAVE).  A × in the top-right dismisses the popup
+        // until the underlying lobby state changes.
+        // ─────────────────────────────────────────────────────────────
+
+        private void BuildQueuePromptPanel(UITK.VisualElement root)
+        {
+            _queuePromptPanel = new UITK.VisualElement { name = "OWP_QueuePromptPanel" };
+            _queuePromptPanel.style.position = UITK.Position.Absolute;
+            // Bottom-center — doesn't collide with the top-right invite
+            // popup or the top-right challenge popup if those are also
+            // up.  Stays out of the way of the F1 menu (centered).
+            _queuePromptPanel.style.left   = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _queuePromptPanel.style.bottom = 140;
+            _queuePromptPanel.style.translate = new UITK.StyleTranslate(
+                new UITK.Translate(new UITK.Length(-50, UITK.LengthUnit.Percent), 0));
+            _queuePromptPanel.style.width  = 360;
+            _queuePromptPanel.style.paddingLeft  = 14; _queuePromptPanel.style.paddingRight  = 14;
+            _queuePromptPanel.style.paddingTop   = 12; _queuePromptPanel.style.paddingBottom = 12;
+            _queuePromptPanel.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _queuePromptPanel.style.borderTopLeftRadius = 10; _queuePromptPanel.style.borderTopRightRadius = 10;
+            _queuePromptPanel.style.borderBottomLeftRadius = 10; _queuePromptPanel.style.borderBottomRightRadius = 10;
+            SetBorderColor(_queuePromptPanel, Accent);
+            SetBorderWidth(_queuePromptPanel, 1f);
+            _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+            _queuePromptPanel.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+            _queuePromptTitle = new UITK.Label("TIME TRIAL");
+            _queuePromptTitle.style.fontSize = 11;
+            _queuePromptTitle.style.color = TextDim;
+            _queuePromptTitle.style.unityFontStyleAndWeight = FontStyle.Bold;
+            _queuePromptTitle.style.letterSpacing = 3;
+            _queuePromptTitle.style.marginBottom = 4;
+            _queuePromptTitle.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(_queuePromptTitle);
+            _queuePromptPanel.Add(_queuePromptTitle);
+
+            _queuePromptStatus = new UITK.Label("No lobby open.");
+            _queuePromptStatus.style.fontSize = 12;
+            _queuePromptStatus.style.color = TextPrimary;
+            _queuePromptStatus.style.whiteSpace = UITK.WhiteSpace.Normal;
+            _queuePromptStatus.style.marginBottom = 8;
+            _queuePromptStatus.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(_queuePromptStatus);
+            _queuePromptPanel.Add(_queuePromptStatus);
+
+            _queuePromptButtonRow = new UITK.VisualElement();
+            _queuePromptButtonRow.style.flexDirection = UITK.FlexDirection.Row;
+            _queuePromptPanel.Add(_queuePromptButtonRow);
+
+            _queuePromptHint = new UITK.Label("Hotkeys work even while skating.");
+            _queuePromptHint.style.fontSize = 10;
+            _queuePromptHint.style.color = TextDim;
+            _queuePromptHint.style.marginTop = 6;
+            _queuePromptHint.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(_queuePromptHint);
+            _queuePromptPanel.Add(_queuePromptHint);
+
+            // Dismiss × — absolutely positioned in the top-right corner.
+            // Sticky until the underlying lobby state changes (see
+            // RefreshQueuePrompt's signature comparison), so it won't
+            // hide indefinitely through someone joining or the host
+            // launching.
+            var dismissBtn = new UITK.Button { text = "×" };
+            dismissBtn.style.position = UITK.Position.Absolute;
+            dismissBtn.style.top = 2; dismissBtn.style.right = 4;
+            dismissBtn.style.width = 22; dismissBtn.style.height = 22;
+            dismissBtn.style.marginLeft = 0; dismissBtn.style.marginRight = 0;
+            dismissBtn.style.marginTop = 0; dismissBtn.style.marginBottom = 0;
+            dismissBtn.style.paddingLeft = 0; dismissBtn.style.paddingRight = 0;
+            dismissBtn.style.paddingTop = 0; dismissBtn.style.paddingBottom = 0;
+            dismissBtn.style.backgroundColor = new UITK.StyleColor(new Color(0, 0, 0, 0));
+            dismissBtn.style.color = TextDim;
+            dismissBtn.style.fontSize = 18;
+            dismissBtn.style.unityFontStyleAndWeight = FontStyle.Bold;
+            dismissBtn.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            SetBorderWidth(dismissBtn, 0f);
+            ForceUIFont(dismissBtn);
+            AddButtonFlash(dismissBtn);
+            dismissBtn.clicked += DismissQueuePrompt;
+            _queuePromptPanel.Add(dismissBtn);
+
+            root.Add(_queuePromptPanel);
+        }
+
+        private void DismissQueuePrompt()
+        {
+            _queuePromptDismissed = true;
+            _queuePromptDismissedSig = BuildQueuePromptSig();
+            if (_queuePromptPanel != null)
+                _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+        }
+
+        // Snapshot of everything that would change the popup's contents.
+        // When this signature differs from the one captured at dismiss,
+        // the popup re-shows on the next refresh.
+        private string BuildQueuePromptSig()
+        {
+            LobbyKind? showKind = FindLocalLobbyKind() ?? _queuePromptCurrentKind;
+            if (!showKind.HasValue) return "none";
+            var kind = showKind.Value;
+            ResolveLobbyView(kind, out var exists, out var selfIsHost, out var selfIsMember,
+                              out int count, out string hostName);
+            return ((int)kind) + "|" + (exists ? 1 : 0) + "|" + (selfIsHost ? 1 : 0)
+                   + "|" + (selfIsMember ? 1 : 0) + "|" + count + "|" + (hostName ?? "");
+        }
+
+        // Walk the current LobbySnapshots and return the kind of any
+        // lobby the local player is a host or member of.  null when
+        // not in any lobby.
+        private static LobbyKind? FindLocalLobbyKind()
+        {
+            var snaps = OpenWorldNetworkSync.LobbySnapshots;
+            if (snaps == null) return null;
+            ulong selfId = ResolveLocalClientId();
+            if (selfId == ulong.MaxValue) return null;
+            for (int i = 0; i < snaps.Length; i++)
+            {
+                if (snaps[i].HostId == selfId) return (LobbyKind)snaps[i].Kind;
+                var members = snaps[i].Members;
+                if (members == null) continue;
+                for (int j = 0; j < members.Length; j++)
+                    if (members[j].ClientId == selfId) return (LobbyKind)snaps[i].Kind;
+            }
+            return null;
+        }
+
+        // Last spectator-status observed by PollQueueAreaPresence.  Tracked
+        // so a team-None / spectator-cam transition while the player stays
+        // inside the same queue area still triggers a prompt refresh — the
+        // visibility check in RefreshQueuePrompt depends on it.
+        private bool _lastPolledSpectator;
+
+        private void OnQueueAreaPresenceChanged(LobbyKind? newKind, bool isSpectator)
+        {
+            if (_queuePromptCurrentKind == newKind && _lastPolledSpectator == isSpectator) return;
+            _queuePromptCurrentKind = newKind;
+            _lastPolledSpectator    = isSpectator;
+            RefreshQueuePrompt();
+        }
+
+        /// <summary>
+        /// Called every frame from <see cref="OWPUI.Update"/>.  Walks
+        /// the <see cref="QueueAreaRegistry"/> to find which (if any)
+        /// authored queue volume the local player is currently inside,
+        /// then drives the prompt-presence transitions.
+        /// </summary>
+        internal void PollQueueAreaPresence()
+        {
+            LobbyKind? insideKind = null;
+            bool isSpectator = false;
+            try
+            {
+                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                ulong selfId = ResolveLocalClientId();
+                if (pm != null && selfId != ulong.MaxValue)
+                {
+                    isSpectator = PuckAttackBehaviour.IsPlayerEffectivelyDisconnected(selfId);
+                    var p = pm.GetPlayerByClientId(selfId);
+                    if (p != null && p.PlayerBody != null)
+                    {
+                        Vector3 pos = p.PlayerBody.transform.position;
+                        if (QueueAreaRegistry.TryFindContaining(pos, out var k))
+                            insideKind = k;
+                    }
+                }
+            }
+            catch { /* never let UI polling tear down the frame */ }
+
+            OnQueueAreaPresenceChanged(insideKind, isSpectator);
+        }
+
+        /// <summary>
+        /// Recomputes the queue prompt's visibility, status text, and
+        /// button row.  Shown when self is in a lobby (anywhere on
+        /// the map) OR standing inside an authored QueueArea volume;
+        /// hidden otherwise, or while an activity is actively running,
+        /// or while the user has dismissed the popup for the current
+        /// lobby state.  Called from BuildLobbySideUI, the queue-area
+        /// presence poller, and both snapshot subscriptions.
+        /// </summary>
+        private void RefreshQueuePrompt()
+        {
+            if (_queuePromptPanel == null) return;
+
+            // Reset availability flags every refresh — Update's hotkey
+            // handler reads them, so stale values would let H/J/L/K
+            // dispatch into nothing.
+            QueuePromptHostAvailable    = false;
+            QueuePromptJoinAvailable    = false;
+            QueuePromptLaunchAvailable  = false;
+            QueuePromptLeaveAvailable   = false;
+            QueuePromptCancelAvailable  = false;
+
+            // Effective kind to display:
+            //   - If self is in a lobby, show that lobby's info (so
+            //     the player can launch / leave / cancel from anywhere
+            //     in the world, not just the queue area).
+            //   - Else if standing inside a queue area, show that
+            //     activity's host/join prompt.
+            //   - Otherwise hide.
+            LobbyKind? showKind = FindLocalLobbyKind() ?? _queuePromptCurrentKind;
+            if (!showKind.HasValue)
+            {
+                _queuePromptShownKind = null;
+                _queuePromptDismissed = false;
+                _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+                return;
+            }
+
+            // Suppress the host/join prompt entirely while ANY activity
+            // is running — participants are racing / playing, and a
+            // non-participant standing in a queue area can't host
+            // either (the server refuses Open while an activity is in
+            // progress).  Cancel for live activities is surfaced via
+            // the F1 side panel, not here.
+            if (OpenWorldNetworkSync.ActiveActivityKind != OpenWorldNetworkSync.ActiveActivityNone)
+            {
+                _queuePromptShownKind = null;
+                _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+                return;
+            }
+
+            // Suppress while the F1 panel is open — the lobby side tab
+            // is already visible there with the same Launch/Cancel/Invite
+            // buttons (plus more), and the prompt is positioned over the
+            // F1 panel's content where it's both redundant and visually
+            // crowded.  The prompt's whole point is "hotkey access while
+            // skating"; once the menu is up, the player can drive the
+            // lobby from the side panel directly.
+            if (_isVisible)
+            {
+                _queuePromptShownKind = null;
+                _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+                return;
+            }
+
+            // Suppress for the local spectator / team-None player.  The
+            // server-side spectator tick would auto-kick them from any
+            // lobby they joined within ~0.5s anyway; offering a HOST /
+            // JOIN button that flickers a lobby in and out is worse UX
+            // than just hiding the prompt while they're between teams.
+            // Mirrors the location-label blank in ActivityHud's idle path.
+            ulong selfId = ResolveLocalClientId();
+            if (selfId != ulong.MaxValue
+                && PuckAttackBehaviour.IsPlayerEffectivelyDisconnected(selfId))
+            {
+                _queuePromptShownKind = null;
+                _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+                return;
+            }
+
+            // Honor user dismissal until the signature changes.  Any
+            // lobby state transition (join, leave, host change, etc.)
+            // re-shows the popup so the player notices.
+            string sig = BuildQueuePromptSig();
+            if (_queuePromptDismissed)
+            {
+                if (sig == _queuePromptDismissedSig)
+                {
+                    _queuePromptShownKind = null;
+                    _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+                    return;
+                }
+                _queuePromptDismissed = false;
+            }
+
+            LobbyKind kind = showKind.Value;
+            _queuePromptShownKind = kind;
+            ResolveLobbyView(kind, out var exists, out var selfIsHost, out var selfIsMember,
+                              out int memberCount, out string hostName);
+
+            _queuePromptButtonRow.Clear();
+            if (_queuePromptTitle != null) _queuePromptTitle.text = kind.DisplayName().ToUpper();
+
+            int max = kind.MaxMembers();
+            int min = kind.MinMembers();
+            Color disabled = new Color(0.4f, 0.4f, 0.45f, 1f);
+            Color dangerBg = new Color(Danger.r * 0.45f, Danger.g * 0.2f, Danger.b * 0.2f, 1f);
+
+            if (!exists)
+            {
+                _queuePromptStatus.text = "No lobby open. Host one to start " + kind.DisplayName() + ".";
+                AddQueuePromptButton("HOST (H)", Accent, AccentDim,
+                    () => RequestLobbyHost(kind));
+                QueuePromptHostAvailable = true;
+            }
+            else if (selfIsHost)
+            {
+                _queuePromptStatus.text = "Your lobby. " + memberCount + "/" + max
+                                          + " ready. Launch when everyone's in.";
+                bool canLaunch = memberCount >= min;
+                AddQueuePromptButton("LAUNCH (L)",
+                    canLaunch ? Accent : disabled, AccentDim,
+                    () =>
+                    {
+                        if (!canLaunch) return;
+                        // Route through RequestLobbyLaunch so darts /
+                        // time-trial get their mode picker modal
+                        // instead of skipping straight to the game.
+                        RequestLobbyLaunch(kind);
+                    });
+                QueuePromptLaunchAvailable = canLaunch;
+                AddQueuePromptButton("CANCEL (K)", Danger, dangerBg,
+                    () => SendLobbyAction(3, kind, 0));
+                QueuePromptCancelAvailable = true;
+            }
+            else if (selfIsMember)
+            {
+                _queuePromptStatus.text = (string.IsNullOrEmpty(hostName) ? "Host" : hostName)
+                                          + "'s lobby. " + memberCount + "/" + max
+                                          + ". Waiting for launch.";
+                AddQueuePromptButton("LEAVE (K)", Danger, dangerBg,
+                    () => SendLobbyAction(2, kind, 0));
+                QueuePromptLeaveAvailable = true;
+            }
+            else if (memberCount < max)
+            {
+                _queuePromptStatus.text = (string.IsNullOrEmpty(hostName) ? "A host" : hostName)
+                                          + " has a lobby open. " + memberCount + "/" + max + ".";
+                AddQueuePromptButton("JOIN (J)", Accent, AccentDim,
+                    () => SendLobbyAction(1, kind, 0));
+                QueuePromptJoinAvailable = true;
+            }
+            else
+            {
+                _queuePromptStatus.text = (string.IsNullOrEmpty(hostName) ? "A host" : hostName)
+                                          + "'s lobby is FULL (" + memberCount + "/" + max + ").";
+                // No buttons — full lobby, nothing for a non-member to do.
+            }
+
+            _queuePromptPanel.style.display = UITK.DisplayStyle.Flex;
+            _queuePromptPanel.BringToFront();
+        }
+
+        private void AddQueuePromptButton(string label, Color borderColor, Color bg, Action onClick)
+        {
+            var b = MakePopupButton(label, borderColor, bg);
+            if (_queuePromptButtonRow.childCount > 0) b.style.marginLeft = 6;
+            b.clicked += onClick;
+            _queuePromptButtonRow.Add(b);
+        }
+
+        // Walk the current LobbySnapshots for the given activity kind.
+        // Returns false-default values when no matching lobby exists.
+        private static void ResolveLobbyView(LobbyKind kind, out bool exists, out bool selfIsHost,
+            out bool selfIsMember, out int memberCount, out string hostName)
+        {
+            exists = false; selfIsHost = false; selfIsMember = false;
+            memberCount = 0; hostName = null;
+
+            var snaps = OpenWorldNetworkSync.LobbySnapshots;
+            if (snaps == null) return;
+            ulong selfId = ResolveLocalClientId();
+            for (int i = 0; i < snaps.Length; i++)
+            {
+                if ((LobbyKind)snaps[i].Kind != kind) continue;
+                exists       = true;
+                hostName     = snaps[i].HostName;
+                memberCount  = snaps[i].Members != null ? snaps[i].Members.Length : 0;
+                selfIsHost   = snaps[i].HostId == selfId;
+                if (snaps[i].Members != null)
+                {
+                    for (int j = 0; j < snaps[i].Members.Length; j++)
+                    {
+                        if (snaps[i].Members[j].ClientId == selfId) { selfIsMember = true; break; }
+                    }
+                }
+                return;
+            }
+        }
+
+        /// <summary>
+        /// Dispatch a queue-prompt hotkey.  Returns true if the key
+        /// fired an action (so Update can early-return).  Mapping:
+        ///   H → Host, J → Join, L → Launch, K → Leave OR Cancel.
+        /// Only the action currently shown on the prompt fires, and
+        /// the action targets the activity currently rendered on the
+        /// popup — that's the queue area when standing inside one, or
+        /// the player's own lobby when they've already joined / hosted.
+        /// </summary>
+        public bool TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key key)
+        {
+            if (!QueuePromptVisible) return false;
+            // _queuePromptShownKind reflects what's currently rendered
+            // (which may be a lobby the player is in even when they're
+            // outside the queue area), so hotkeys keep working from
+            // anywhere they can see the popup.
+            if (!_queuePromptShownKind.HasValue) return false;
+            LobbyKind kind = _queuePromptShownKind.Value;
+            switch (key)
+            {
+                case UnityEngine.InputSystem.Key.H:
+                    if (!QueuePromptHostAvailable) return false;
+                    RequestLobbyHost(kind);
+                    return true;
+                case UnityEngine.InputSystem.Key.J:
+                    if (!QueuePromptJoinAvailable) return false;
+                    SendLobbyAction(1, kind, 0);
+                    return true;
+                case UnityEngine.InputSystem.Key.L:
+                    if (!QueuePromptLaunchAvailable) return false;
+                    // Route through RequestLobbyLaunch so darts /
+                    // time-trial get their mode picker modal instead
+                    // of skipping straight to the game.
+                    RequestLobbyLaunch(kind);
+                    return true;
+                case UnityEngine.InputSystem.Key.K:
+                    if (QueuePromptCancelAvailable) { SendLobbyAction(3, kind, 0); return true; }
+                    if (QueuePromptLeaveAvailable)  { SendLobbyAction(2, kind, 0); return true; }
+                    return false;
+            }
+            return false;
+        }
+
+        // ─────────────────────────────────────────────────────────────
         // Helpers
         // ─────────────────────────────────────────────────────────────
 
@@ -550,10 +1165,15 @@ namespace MyPuckMod.UI
         }
 
         // Force the side panel open (called from the ACTIVITIES START
-        // click).  Idempotent.
+        // click).  Idempotent.  Refuses when F1 isn't open — the side
+        // tab/panel only makes sense alongside the F1 menu (tab
+        // visibility is gated on F1 via SetLobbySideUIVisible), and
+        // showing the panel without it would leave a floating widget
+        // on a skating player's screen.
         internal void ExpandLobbyPanel()
         {
             if (_lobbyPanel == null) return;
+            if (!_isVisible) return;
             _lobbyPanelExpanded = true;
             _lobbyPanel.style.display = UITK.DisplayStyle.Flex;
             UpdateLobbyTranslate();

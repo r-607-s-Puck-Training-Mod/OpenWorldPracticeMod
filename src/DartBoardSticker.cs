@@ -23,12 +23,20 @@ namespace MyPuckMod
     /// handles owned pucks, so sticking an un-owned puck would glue it
     /// to the board with no way out until /clearobjects.
     ///
-    /// Scoring is currently STRIPPED — the prefab ships with a single
-    /// "DartBoardObject(Clone)" collider so there are no named segments
-    /// to score against, and the position-based polar lookup wasn't
-    /// reliable.  The puck-stick + marker behaviour stays so the
-    /// minigame is still visually meaningful; scoring will be re-added
-    /// once we have a workable approach.
+    /// Scoring uses the per-segment material naming convention authored
+    /// in the bundle:
+    ///   "1".."20"       single (white/black main pie slice)
+    ///   "1a".."40a"     double (outer ring) — numeric prefix IS the
+    ///                   doubled value (e.g. "40a" = double 20)
+    ///   "1b".."60b"     triple (inner ring) — numeric prefix is the
+    ///                   tripled value (e.g. "60b" = triple 20)
+    ///   "25c"           outer bull (green centre ring)
+    ///   "50c"           bullseye (red centre dot)
+    /// Any other / unrecognised name (e.g. board frame, miss zone) → 0.
+    /// <see cref="ScoreForMaterial"/> just parses the leading-digit
+    /// prefix on the matched collider's renderer.sharedMaterial.name,
+    /// so there's no per-segment registration table to drift out of sync
+    /// with the artist's authored names.
     /// </summary>
     public class DartBoardSticker : MonoBehaviour
     {
@@ -56,11 +64,33 @@ namespace MyPuckMod
         private static readonly Dictionary<PlayerTeam, int> _hitsByTeam
             = new Dictionary<PlayerTeam, int>();
 
-        // Per-DUEL marker list — used while DartsDuel is active.
-        // Cleared by ClearDuelMarkers on duel cancel / disconnect.
-        // Independent of _markersByTeam, which sits dormant for the
-        // duration of the duel.
-        private static readonly List<ushort> _duelMarkers = new List<ushort>();
+        // Per-DUEL marker tracking, keyed by THROWING CLIENT ID.
+        // Each player gets their own rolling batch of up to
+        // MaxMarkersPerBatch markers.  Once their batch reaches the
+        // cap, the snapshot is handed off to a delayed-despawn
+        // coroutine (so the player can see their 3-dart cluster for
+        // BatchLingerSec) and the player's batch slot is wiped so the
+        // next dart they throw starts a fresh batch.
+        //
+        // Why per-player instead of per-team or one flat list:
+        //   - Per-team would lump duellists on the same team together
+        //     (1v1 duels are 1v1, but the rest of the mod tolerates
+        //     same-team play).
+        //   - One flat list (the old behaviour) made an opponent's
+        //     throw count toward your batch cap.
+        // Cleared wholesale by ClearDuelMarkers on duel cancel /
+        // disconnect; _markersByTeam sits dormant during the duel.
+        private const int   MaxMarkersPerBatch = 3;
+        private const float BatchLingerSec     = 5f;
+        private static readonly Dictionary<ulong, List<ushort>> _duelMarkersByPlayer
+            = new Dictionary<ulong, List<ushort>>();
+        // Every live marker propId currently on the board, regardless
+        // of whether it's still in a pending per-player batch or it's
+        // been snapshotted and is mid-linger waiting for its coroutine
+        // to despawn it.  Used by ClearAllMarkersImmediate at the start
+        // of every new duel so a recently-cancelled duel's lingering
+        // cluster can't bleed into the next game.
+        private static readonly HashSet<ushort> _allLiveMarkers = new HashSet<ushort>();
 
         void OnCollisionEnter(Collision collision)
         {
@@ -93,9 +123,25 @@ namespace MyPuckMod
             var stuckMarker = puck.gameObject.AddComponent<StuckPuckMarker>();
             stuckMarker.Captured(wasKinematic);
 
+            // ── Score lookup from the hit triangle's submesh material ──
+            // The dartboard is authored as a SINGLE mesh with one
+            // submesh per scoring zone (one material per submesh, named
+            // after the score — "20" / "40a" / "60b" / "50c" / etc.).
+            // OnCollisionEnter doesn't give us the triangleIndex
+            // directly, so raycast back along the contact normal to
+            // recover it.  Returns 0 (= no score) if the raycast misses
+            // or the mesh isn't readable.  Falls back to the renderer's
+            // first-material name when the raycast can't resolve a
+            // submesh, which handles the single-collider-per-segment
+            // authoring case too.
+            DartScore hitScore = ScoreForContact(collision.collider, contact, normal,
+                                                  GetComponent<Renderer>());
+            int points = hitScore.Points;
+            bool isDouble = hitScore.IsDouble;
+
             // ── Decide whether this hit places a marker ───────────────
             // During an active duel, ONLY the active-turn duellist's
-            // hits leave markers.  Outside a duel, the per-team
+            // hits leave markers AND score.  Outside a duel, the per-team
             // rolling-cap-of-3 logic applies.
             bool inDuel = DartsDuel.IsActive;
             bool placeMarker = inDuel ? DartsDuel.IsThrowersTurn(ownerId) : true;
@@ -111,11 +157,41 @@ namespace MyPuckMod
 
             if (inDuel)
             {
-                _duelMarkers.Add(propId);
+                // Append to THIS thrower's current batch.  At the cap
+                // (3rd dart), snapshot the batch, schedule its delayed
+                // despawn, and reset the player's slot so the next
+                // dart begins a fresh batch.  Per-player isolation
+                // means an opponent's throws don't count toward your
+                // 3-dart cap.
+                _allLiveMarkers.Add(propId);
+                if (!_duelMarkersByPlayer.TryGetValue(ownerId, out var batch))
+                {
+                    batch = new List<ushort>(MaxMarkersPerBatch);
+                    _duelMarkersByPlayer[ownerId] = batch;
+                }
+                batch.Add(propId);
+
+                if (batch.Count >= MaxMarkersPerBatch)
+                {
+                    var snapshot = new List<ushort>(batch);
+                    batch.Clear();
+                    ScheduleDespawn(snapshot, BatchLingerSec);
+                }
+
+                // Hand the parsed score + double flag to the duel
+                // state machine.  IsDouble is needed for tournament
+                // double-out finish detection (must land the last
+                // dart on a double or bullseye).
+                try { DartsDuel.OnScoringHit(ownerId, points, isDouble); } catch (System.Exception ex)
+                { Debug.LogWarning("[OWP] DartsDuel.OnScoringHit threw: " + ex.Message); }
                 return;
             }
 
-            // Non-duel: rolling-cap-of-3 per-team.
+            // Non-duel: rolling-cap-of-3 per-team.  Track in the
+            // global _allLiveMarkers set too so ClearAllMarkersImmediate
+            // (fired at the start of every new duel) can wipe these
+            // casual-practice markers along with the duel batches.
+            _allLiveMarkers.Add(propId);
             PlayerTeam team = ResolveTeam(ownerId);
             if (!_markersByTeam.TryGetValue(team, out var list))
             {
@@ -141,6 +217,357 @@ namespace MyPuckMod
                 list.Add(keep);
                 _hitsByTeam[team] = 1;
             }
+        }
+
+        /// <summary>
+        /// Result of resolving a dartboard hit to a points value.
+        /// Carries the IsDouble flag separately because real darts
+        /// double-out rules need to know whether the FINISHING dart
+        /// landed on a double — and "60" (triple 20) vs "40" (double
+        /// 20) is otherwise indistinguishable from the points alone.
+        /// IsDouble is true for both:
+        ///   - the outer double ring (material suffix "a")
+        ///   - the bullseye (material "50c"), which counts as
+        ///     "double bull" in tournament double-out rules
+        /// IsDouble is false for singles, triples, outer bull (25),
+        /// and misses (Points == 0).
+        /// </summary>
+        public struct DartScore
+        {
+            public int  Points;
+            public bool IsDouble;
+            public static DartScore Miss => new DartScore { Points = 0, IsDouble = false };
+            public static DartScore Of(int points, bool isDouble)
+                => new DartScore { Points = points, IsDouble = isDouble };
+        }
+
+        /// <summary>
+        /// Parse a dartboard segment material name into a point value.
+        /// Convention (artist-authored):
+        ///   "1".."20"     → that number (single segment)
+        ///   "Na" (1..40)  → N (double ring — numeric prefix already
+        ///                   reflects the doubled value, e.g. "40a" = 40)
+        ///   "Nb" (1..60)  → N (triple ring — same idea, e.g. "60b" = 60)
+        ///   "25c"         → 25 (outer bull)
+        ///   "50c"         → 50 (bullseye)
+        ///   anything else → 0
+        /// Case-insensitive; strips Unity's runtime "(Instance)" suffix.
+        /// </summary>
+        public static int ScoreForMaterial(string matName)
+        {
+            ScoreForMaterialInternal(matName, out int p, out _);
+            return p;
+        }
+
+        // Internal form that also tells us whether the matched material
+        // is a DOUBLE — used for double-out finish detection.  "a"
+        // suffix = double ring, "50c" = bullseye (double bull).  Triple
+        // ("b") and outer bull ("25c") are NOT doubles.
+        private static void ScoreForMaterialInternal(string matName, out int points, out bool isDouble)
+        {
+            points = 0; isDouble = false;
+            if (string.IsNullOrEmpty(matName)) return;
+            string n = matName.Trim().ToLowerInvariant();
+            if (n.EndsWith(" (instance)"))
+                n = n.Substring(0, n.Length - 11).TrimEnd();
+
+            int end = 0;
+            while (end < n.Length && n[end] >= '0' && n[end] <= '9') end++;
+            if (end == 0) return;
+
+            char suf = '\0';
+            if (end < n.Length)
+            {
+                if (end + 1 != n.Length) return;
+                suf = n[end];
+                if (suf != 'a' && suf != 'b' && suf != 'c') return;
+            }
+
+            if (!int.TryParse(n.Substring(0, end), out int val)) return;
+            points = val;
+            // "a" = double ring.  "50c" = bullseye (double bull in
+            // double-out tournament rules).  Everything else (single,
+            // triple, outer bull 25c) is not a double.
+            isDouble = (suf == 'a') || (suf == 'c' && val == 50);
+        }
+
+        /// <summary>
+        /// Resolve the score value for a specific contact point on a
+        /// dartboard collider.  Three-step lookup so it works across
+        /// the various ways the artist might author the dartboard:
+        ///
+        ///   1. <b>Per-segment renderer</b> — if the collider's own
+        ///      GameObject has a renderer with EXACTLY ONE named
+        ///      material, use that (each segment is its own GO).
+        ///
+        ///   2. <b>Submesh raycast</b> — single mesh with one submesh
+        ///      per scoring zone.  Raycast back along the contact normal,
+        ///      get triangleIndex, map to submesh, read the matching
+        ///      material name.  Requires the mesh to be Read/Write
+        ///      enabled in import settings AND the MeshCollider to be
+        ///      non-convex.
+        ///
+        ///   3. <b>Polar lookup (geometric)</b> — fallback when the
+        ///      mesh isn't readable / the collider is convex / the
+        ///      raycast misses.  Project the contact onto the board's
+        ///      face plane (relative to <see cref="PuckAttackBehaviour.DartBoardServerObj"/>),
+        ///      convert to polar coords, and map angle → segment
+        ///      number + radius → ring (single / double / triple /
+        ///      outer-bull / bullseye) using the standard dartboard
+        ///      layout.  Doesn't need the mesh to be readable.
+        /// </summary>
+        private static DartScore ScoreForContact(Collider hitCollider, Vector3 contact, Vector3 normal,
+                                                  Renderer renderer)
+        {
+            // Step 1: per-segment.  Only trust this when there's
+            // exactly ONE named material — otherwise we're in the
+            // multi-submesh case and need the spatial lookup.
+            DartScore singleMat = ScoreFromSingleMaterial(renderer);
+            if (singleMat.Points > 0)
+            {
+                Debug.Log("[OWP] DartBoardSticker: single-material score=" + singleMat.Points
+                          + (singleMat.IsDouble ? " (DOUBLE)" : ""));
+                return singleMat;
+            }
+
+            // Step 2: submesh raycast — true material-based lookup.
+            // Requires the dartboard mesh to be Read/Write enabled in
+            // Unity import settings; logs once on first failure.
+            DartScore submesh = ScoreFromSubmeshRaycast(hitCollider, contact, normal, renderer);
+            if (submesh.Points > 0)
+            {
+                Debug.Log("[OWP] DartBoardSticker: submesh-raycast score=" + submesh.Points
+                          + (submesh.IsDouble ? " (DOUBLE)" : ""));
+                return submesh;
+            }
+
+            // Step 3: polar lookup (geometric fallback) — guesses
+            // segment + ring from the contact point's polar coords on
+            // the dartboard face.  Doesn't read any materials, so the
+            // IsDouble flag is derived from the ring instead.
+            DartScore polar = ScoreFromPolarLookup(contact, normal);
+            Debug.Log("[OWP] DartBoardSticker: polar-lookup score=" + polar.Points
+                      + (polar.IsDouble ? " (DOUBLE)" : "")
+                      + " (contact=" + contact + " normal=" + normal + ")");
+            return polar;
+        }
+
+        // Returns the score+isDouble if the renderer has exactly ONE
+        // scoring material (per-segment authoring); Miss otherwise.
+        // Two-material setups (e.g. "20" + "black" base) are still
+        // allowed — we just need exactly one to PARSE to a scoring value.
+        private static DartScore ScoreFromSingleMaterial(Renderer r)
+        {
+            if (r == null) return DartScore.Miss;
+            var mats = r.sharedMaterials;
+            if (mats == null) return DartScore.Miss;
+            int hits = 0, onlyPts = 0; bool onlyDbl = false;
+            for (int i = 0; i < mats.Length; i++)
+            {
+                if (mats[i] == null) continue;
+                ScoreForMaterialInternal(mats[i].name, out int p, out bool d);
+                if (p > 0)
+                {
+                    hits++;
+                    onlyPts = p; onlyDbl = d;
+                    if (hits > 1) return DartScore.Miss;
+                }
+            }
+            return hits == 1 ? DartScore.Of(onlyPts, onlyDbl) : DartScore.Miss;
+        }
+
+        // Step 1: raycast at the contact to find the triangle index,
+        // map to submesh, look up that submesh's material name.  Returns
+        // 0 if the raycast misses, the mesh isn't readable, or the
+        // resolved material name doesn't parse to a scoring value.
+        // One-shot log gate so the "mesh not readable" warning doesn't
+        // spam every hit.  Reset by ClearAllMarkerTracking on world
+        // tear-down so the next session re-warns if the bundle is
+        // still unreadable.
+        private static bool _warnedMeshNotReadable;
+
+        private static DartScore ScoreFromSubmeshRaycast(Collider hitCollider, Vector3 contact, Vector3 normal,
+                                                          Renderer renderer)
+        {
+            var meshCol = hitCollider as MeshCollider;
+            if (meshCol == null || meshCol.sharedMesh == null) return DartScore.Miss;
+            if (renderer == null) return DartScore.Miss;
+            if (!meshCol.sharedMesh.isReadable)
+            {
+                if (!_warnedMeshNotReadable)
+                {
+                    _warnedMeshNotReadable = true;
+                    Debug.LogWarning("[OWP] DartBoardSticker: dartboard mesh '"
+                        + meshCol.sharedMesh.name + "' is NOT Read/Write enabled — "
+                        + "submesh-raycast scoring disabled, falling back to geometric polar lookup.  "
+                        + "Enable Read/Write on the mesh in Unity import settings + re-bundle to "
+                        + "score from material names instead of the standard-dartboard layout guess.");
+                }
+                return DartScore.Miss;
+            }
+
+            Vector3 origin = contact + normal * 0.05f;
+            Ray ray = new Ray(origin, -normal);
+
+            var hits = Physics.RaycastAll(ray, 0.2f, ~0, QueryTriggerInteraction.Collide);
+            for (int i = 0; i < hits.Length; i++)
+            {
+                if (hits[i].collider != hitCollider) continue;
+                int triIdx = hits[i].triangleIndex;
+                if (triIdx < 0) return DartScore.Miss;
+                int submeshIdx = SubmeshIndexForTriangle(meshCol.sharedMesh, triIdx);
+                if (submeshIdx < 0) return DartScore.Miss;
+                var mats = renderer.sharedMaterials;
+                if (mats == null || submeshIdx >= mats.Length || mats[submeshIdx] == null) return DartScore.Miss;
+                ScoreForMaterialInternal(mats[submeshIdx].name, out int p, out bool d);
+                return DartScore.Of(p, d);
+            }
+            return DartScore.Miss;
+        }
+
+        // Walk the mesh's submesh descriptors and find which submesh
+        // owns the given triangle.  Returns -1 if no submesh range
+        // contains the triangle (shouldn't happen on a well-formed mesh).
+        private static int SubmeshIndexForTriangle(Mesh mesh, int triangleIndex)
+        {
+            int triStartAbs = triangleIndex * 3;
+            int count = mesh.subMeshCount;
+            for (int i = 0; i < count; i++)
+            {
+                var sm = mesh.GetSubMesh(i);
+                if (triStartAbs >= sm.indexStart && triStartAbs < sm.indexStart + sm.indexCount)
+                    return i;
+            }
+            return -1;
+        }
+
+        // ── Polar lookup (geometric fallback) ─────────────────────────
+        //
+        // Standard 20-segment dartboard layout, going CLOCKWISE from the
+        // top (12 o'clock position).  Index 0 is the segment at the top.
+        // Order: 20 at top, then 1, 18, 4, 13, 6, 10, 15, 2, 17 around
+        // to the bottom, then 3, 19, 7, 16, 8, 11, 14, 9, 12, 5 back up.
+        private static readonly int[] SegmentOrderClockwiseFromTop = new int[]
+        {
+            20, 1, 18, 4, 13, 6, 10, 15, 2, 17,
+             3, 19,  7, 16,  8, 11, 14,  9, 12,  5
+        };
+
+        // Radii are expressed as FRACTIONS of the dartboard's visible
+        // half-extent (from board centre to outer rim).  We derive the
+        // half-extent at runtime from the DartBoardServerObj bounds —
+        // works regardless of how big the artist scaled the prefab.
+        private const float BullseyeRadiusFrac    = 0.04f;   // inside bullseye (50c)
+        private const float OuterBullRadiusFrac   = 0.10f;   // inside outer bull (25c)
+        private const float TripleInnerRadiusFrac = 0.58f;   // single → triple
+        private const float TripleOuterRadiusFrac = 0.66f;   // triple → single
+        private const float DoubleInnerRadiusFrac = 0.94f;   // single → double
+        // > 1.0 is off the board (score 0).
+
+        private static DartScore ScoreFromPolarLookup(Vector3 contact, Vector3 normal)
+        {
+            // World-space lookup — much more robust than local-space.
+            // We don't depend on the prefab's local axes; the contact
+            // normal IS the "out of face" direction, and we build the
+            // face's up + right axes from it via cross products against
+            // world up.
+            //
+            // Board centre: use the dartboard root renderer's world
+            // bounds.  More accurate than transform.position (the
+            // prefab origin can be anywhere — leg base, root pivot, etc).
+            var board = PuckAttackBehaviour.DartBoardServerObj;
+            if (board == null) return DartScore.Miss;
+
+            // Find the renderer with the most submeshes (= the actual
+            // face mesh with all the segment materials, vs the leg /
+            // stand renderers).  Its world bounds give us the face's
+            // centre and rim radius.
+            Renderer faceRend = FindFaceRenderer(board);
+            if (faceRend == null) return DartScore.Miss;
+
+            Bounds wb = faceRend.bounds;
+            Vector3 boardCenter = wb.center;
+
+            // Build face-plane basis from the normal.  faceRight is
+            // `cross(faceUp, n)` not `cross(n, faceUp)` — the latter
+            // gives the LEFT side of the board (from the thrower's POV)
+            // because `cross(+Z, +Y) = -X` for a board facing +Z, which
+            // is the player's left.  The thrower's right is +X for that
+            // same board, and `cross(+Y, +Z) = +X`.  Using the wrong
+            // direction here mirrors every segment lookup across the
+            // vertical axis: hits to the right of centre get scored as
+            // their opposite-side segment (e.g. 17 reads as 19, 5 as 1).
+            Vector3 n = normal.normalized;
+            Vector3 faceUp = Vector3.up - Vector3.Dot(Vector3.up, n) * n;
+            if (faceUp.sqrMagnitude < 0.0001f) faceUp = Vector3.forward;   // edge case: board face is horizontal
+            faceUp.Normalize();
+            Vector3 faceRight = Vector3.Cross(faceUp, n).normalized;
+
+            // Project the contact (relative to board centre) onto the
+            // face plane and decompose along faceUp / faceRight.
+            Vector3 rel = contact - boardCenter;
+            rel = rel - Vector3.Dot(rel, n) * n;
+            float yOnFace = Vector3.Dot(rel, faceUp);
+            float xOnFace = Vector3.Dot(rel, faceRight);
+
+            // Half-extent on the face: project the world AABB extents
+            // onto each face axis and take the max.  This works for
+            // any prefab orientation.
+            Vector3 ext = wb.extents;
+            float halfExtentRight = Mathf.Abs(faceRight.x) * ext.x
+                                  + Mathf.Abs(faceRight.y) * ext.y
+                                  + Mathf.Abs(faceRight.z) * ext.z;
+            float halfExtentUp    = Mathf.Abs(faceUp.x)    * ext.x
+                                  + Mathf.Abs(faceUp.y)    * ext.y
+                                  + Mathf.Abs(faceUp.z)    * ext.z;
+            float halfExtent = Mathf.Max(halfExtentRight, halfExtentUp);
+            if (halfExtent <= 0.0001f) return DartScore.Miss;
+
+            float r = Mathf.Sqrt(xOnFace * xOnFace + yOnFace * yOnFace) / halfExtent;
+
+            Debug.Log("[OWP] PolarLookup contact=" + contact
+                      + " boardCenter=" + boardCenter
+                      + " faceUp=" + faceUp + " faceRight=" + faceRight
+                      + " xOnFace=" + xOnFace.ToString("F2") + " yOnFace=" + yOnFace.ToString("F2")
+                      + " halfExtent=" + halfExtent.ToString("F2")
+                      + " (right=" + halfExtentRight.ToString("F2") + " up=" + halfExtentUp.ToString("F2") + ")"
+                      + " r=" + r.ToString("F2"));
+
+            if (r >= 1.00f) return DartScore.Miss;
+
+            // Bull / outer bull short-circuit (radius-only).
+            // Bullseye counts as a DOUBLE under tournament double-out
+            // rules; outer bull (25) does not.
+            if (r <= BullseyeRadiusFrac)   return DartScore.Of(50, true);
+            if (r <= OuterBullRadiusFrac)  return DartScore.Of(25, false);
+
+            float angleDeg = Mathf.Atan2(xOnFace, yOnFace) * Mathf.Rad2Deg;
+            if (angleDeg < 0f) angleDeg += 360f;
+
+            int segIdx = ((int)((angleDeg + 9f) / 18f)) % 20;
+            int segNum = SegmentOrderClockwiseFromTop[segIdx];
+
+            // Ring lookup.  Double rings count as doubles for finish.
+            if (r >= DoubleInnerRadiusFrac && r < 1.00f)                 return DartScore.Of(segNum * 2, true);
+            if (r >= TripleInnerRadiusFrac && r < TripleOuterRadiusFrac) return DartScore.Of(segNum * 3, false);
+            return DartScore.Of(segNum, false);   // single
+        }
+
+        // Picks the renderer most likely to be the dartboard's circular
+        // face: highest submesh count (the segment materials each
+        // occupy one submesh).  Falls back to the first renderer found
+        // when nothing has multiple submeshes.
+        private static Renderer FindFaceRenderer(GameObject root)
+        {
+            Renderer best = null;
+            int bestCount = -1;
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                int cnt = r.sharedMaterials != null ? r.sharedMaterials.Length : 0;
+                if (cnt > bestCount) { best = r; bestCount = cnt; }
+            }
+            return best;
         }
 
         private static PlayerTeam ResolveTeam(ulong clientId)
@@ -171,40 +598,80 @@ namespace MyPuckMod
         {
             _markersByTeam.Clear();
             _hitsByTeam.Clear();
-            _duelMarkers.Clear();
+            _duelMarkersByPlayer.Clear();
+            _allLiveMarkers.Clear();
+            _warnedMeshNotReadable = false;
         }
 
-        // Linger time between turn-end (or duel cancel) and the actual
-        // marker despawn so the previous thrower's cluster stays
-        // visible briefly before wiping.
-        private const float DuelMarkerLingerSeconds = 2.5f;
+        /// <summary>
+        /// Wipe every live marker on the board IMMEDIATELY (no linger),
+        /// regardless of which player placed it or whether it's still
+        /// in a pending per-player batch or already mid-linger from a
+        /// previously-completed batch.  Called by <see cref="DartsDuel"/>
+        /// at the start of every new duel so a recently-cancelled duel's
+        /// cluster (which can be in its 5-second linger) doesn't bleed
+        /// into the new game.
+        /// </summary>
+        public static void ClearAllMarkersImmediate()
+        {
+            // Wipe ALL tracking dictionaries so the next duel starts
+            // from a clean slate — both the duel batches AND the
+            // casual non-duel rolling state.  Without resetting
+            // _markersByTeam, the next duel's first hits could
+            // immediately trigger the per-team rolling cap from
+            // stale counters carried over from casual practice.
+            _duelMarkersByPlayer.Clear();
+            _markersByTeam.Clear();
+            _hitsByTeam.Clear();
 
+            if (_allLiveMarkers.Count == 0) return;
+            var snapshot = new List<ushort>(_allLiveMarkers);
+            _allLiveMarkers.Clear();
+            DespawnMarkerSnapshot(snapshot);
+        }
+
+        // Called from DartsDuel on cancel / disconnect / win.  Wipes
+        // EVERY player's lingering markers with a brief delay so the
+        // final dart cluster is still visible for a beat before the
+        // board clears.
         public static void ClearDuelMarkers()
         {
-            if (_duelMarkers.Count == 0) return;
-            var idsCopy = new List<ushort>(_duelMarkers);
-            _duelMarkers.Clear();
+            if (_duelMarkersByPlayer.Count == 0) return;
+            var all = new List<ushort>();
+            foreach (var kvp in _duelMarkersByPlayer)
+                if (kvp.Value != null) all.AddRange(kvp.Value);
+            _duelMarkersByPlayer.Clear();
+            if (all.Count == 0) return;
+            ScheduleDespawn(all, BatchLingerSec);
+        }
 
+        // Schedule a snapshot of marker propIds for delayed despawn.
+        // Falls back to synchronous despawn if PuckAttackBehaviour
+        // isn't around to host the coroutine (mid-teardown / pre-init).
+        private static void ScheduleDespawn(List<ushort> ids, float delay)
+        {
+            if (ids == null || ids.Count == 0) return;
             var inst = PuckAttackBehaviour.Instance;
             if (inst == null || !inst.isActiveAndEnabled)
             {
-                DespawnDuelMarkerSnapshot(idsCopy);
+                DespawnMarkerSnapshot(ids);
                 return;
             }
-            inst.StartCoroutine(DelayedDespawnDuelMarkers(idsCopy, DuelMarkerLingerSeconds));
+            inst.StartCoroutine(DelayedDespawnCoroutine(ids, delay));
         }
 
-        private static System.Collections.IEnumerator DelayedDespawnDuelMarkers(List<ushort> ids, float delay)
+        private static System.Collections.IEnumerator DelayedDespawnCoroutine(List<ushort> ids, float delay)
         {
             yield return new UnityEngine.WaitForSeconds(delay);
-            DespawnDuelMarkerSnapshot(ids);
+            DespawnMarkerSnapshot(ids);
         }
 
-        private static void DespawnDuelMarkerSnapshot(List<ushort> ids)
+        private static void DespawnMarkerSnapshot(List<ushort> ids)
         {
             var inst = PuckAttackBehaviour.Instance;
             foreach (ushort propId in ids)
             {
+                _allLiveMarkers.Remove(propId);
                 if (inst != null) inst.ApplyPropDespawnClientSide(propId);
                 Net.OpenWorldNetworkSync.BroadcastPropDespawn(propId);
             }

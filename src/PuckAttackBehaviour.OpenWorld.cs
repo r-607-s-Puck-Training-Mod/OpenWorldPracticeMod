@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Generic;
 using MyPuckMod.Net;
 using UnityEngine;
 
@@ -111,6 +112,7 @@ namespace MyPuckMod
             {
                 OpenWorldNetworkSync.ServerOpenWorldActive = true;
                 OpenWorldNetworkSync.BroadcastEnter();
+                OpenWorldNetworkSync.BroadcastTheatreSync();
                 Debug.Log("[OWP] Server open world already up — re-broadcasting Enter for new clients.");
                 return;
             }
@@ -152,6 +154,11 @@ namespace MyPuckMod
             CheckPointServerObj = SpawnTimeTrialGate(checkPointPrefab, TimeTrialTrigger.GateType.CheckPoint);
             FinishLineServerObj = SpawnTimeTrialGate(finishLinePrefab, TimeTrialTrigger.GateType.FinishLine);
 
+            // Skeeball scoring zones live inside platformnc (the
+            // non-collision dressing prefab — see SpawnSkeeballZonesServer
+            // for why we need a server-side hidden copy of it).
+            SpawnSkeeballZonesServer();
+
             // Diagnostic: server-side anchors vs. player teleport targets.
             // If the prefab transforms don't land near TimeTrialsA/B_Body,
             // players will teleport into empty world and the gates won't be
@@ -183,8 +190,13 @@ namespace MyPuckMod
 
             _openWorldSpawnedServer = true;
             OpenWorldNetworkSync.ServerOpenWorldActive = true;
+            // First activation this process — start the showcase video
+            // timeline.  StartShowcaseEpochIfNeeded is idempotent so a
+            // re-broadcast path doesn't reset the epoch.
+            OpenWorldNetworkSync.StartShowcaseEpochIfNeeded();
 
             OpenWorldNetworkSync.BroadcastEnter();
+            OpenWorldNetworkSync.BroadcastTheatreSync();
             Debug.Log("[OWP] Open world colliders spawned + Enter broadcast (server side).");
         }
 
@@ -346,6 +358,395 @@ namespace MyPuckMod
         }
 
         /// <summary>
+        /// Skeeball scoring zones live inside the platformnc prefab
+        /// (the "non-collision dressing" asset) — three meshes whose
+        /// authored material name encodes the point value
+        /// (pink = 1000, blue = 5000, green = 10000; also accepts the
+        /// raw point-named materials "1000" / "5000" / "10000").  Since
+        /// platformnc is intentionally NOT spawned server-side (so it
+        /// doesn't interfere with body / stick / puck physics), the
+        /// zones don't exist on the server by default — there'd be no
+        /// trigger callbacks to score against.
+        ///
+        /// Fix: instantiate a hidden server-side copy of platformnc,
+        /// keep it inert (renderers disabled, rigidbodies stripped),
+        /// and add a convex trigger MeshCollider + SkeeballZone
+        /// component to any GameObject whose material name maps to a
+        /// point value.  Every non-zone GameObject in the instance
+        /// stays untouched — platformnc has no colliders by design, so
+        /// it adds no physics noise.
+        /// </summary>
+        private void SpawnSkeeballZonesServer()
+        {
+            if (platformNCPrefab == null)
+            {
+                Debug.LogWarning("[OWP] Skeeball: platformnc prefab missing — no scoring zones spawned.");
+                return;
+            }
+
+            GameObject obj = Instantiate(platformNCPrefab, Vector3.zero, Quaternion.identity);
+            obj.name = "SkeeballZonesServer";
+            openWorldServerObjects.Add(obj);
+
+            // Strip every Renderer — server doesn't draw.  Strip every
+            // Rigidbody so neighbours can't become physics actors
+            // (zones are pure triggers).  Strip every PRE-EXISTING
+            // Collider too — platformnc is the "non-collision dressing"
+            // prefab so it shouldn't have any, but if one was authored
+            // by accident we don't want a solid wall intercepting puck
+            // throws on the otherwise-invisible server copy.  Our own
+            // scoring triggers get added AFTER this strip so they
+            // survive.
+            foreach (var r in obj.GetComponentsInChildren<Renderer>(true))
+                if (r != null) r.enabled = false;
+            foreach (var rb in obj.GetComponentsInChildren<Rigidbody>(true))
+                if (rb != null) Destroy(rb);
+            int strippedColliders = 0;
+            foreach (var col in obj.GetComponentsInChildren<Collider>(true))
+            {
+                if (col == null) continue;
+                Destroy(col);
+                strippedColliders++;
+            }
+            if (strippedColliders > 0)
+                Debug.Log("[OWP] Skeeball: stripped " + strippedColliders
+                          + " pre-existing collider(s) from server-side platformnc copy.");
+
+            // Walk all candidates first (we want to log even mesh-less
+            // ones so the user can spot misauthored zones), then apply
+            // the trigger setup.  Enumerating Renderers twice is cheap
+            // for a hierarchy this small.
+            //
+            // Matching policy:
+            //   1. GameObject name (PRIMARY) — most reliable signal
+            //      because the user owns the hierarchy.  A board parent
+            //      called "ScoringBoard" with children "Pink", "Blue",
+            //      "Green" Just Works.
+            //   2. ALL sharedMaterials of the Renderer (FALLBACK) — for
+            //      hierarchies that name everything generically but
+            //      use named materials.  Multi-material meshes are
+            //      common, so we check the whole list rather than just
+            //      sharedMaterial[0] which previously caused "all zones
+            //      score 10000" when a parent Renderer's first material
+            //      happened to be the green one.
+            //   3. Bounds-size cap — skip any Renderer whose mesh extends
+            //      beyond 8 m on a horizontal axis.  Stops a board-wide
+            //      "Painted" parent Renderer from being wired as a giant
+            //      single zone that swallows every puck entry.
+            int zonesWired = 0;
+            int candidates = 0;
+            int iceLayer = LayerMask.NameToLayer("Ice");
+            // One trigger per scoring colour, server-wide.  Prevents
+            // a duplicate (e.g. an unrelated decorative mesh elsewhere
+            // in platformnc that happens to use the pink material)
+            // from wiring a second 1000-point trigger and silently
+            // doubling the score for hits in that area.
+            var wiredPoints = new HashSet<int>();
+            foreach (var rend in obj.GetComponentsInChildren<Renderer>(true))
+            {
+                if (rend == null) continue;
+
+                // 1) GameObject-name match wins (most reliable signal
+                //    because the user names the hierarchy).
+                int points = SkeeballZone.PointsForName(rend.gameObject.name);
+
+                // 2) Fall back to scanning all the renderer's materials.
+                //    When the material list contains MORE THAN ONE
+                //    matching scoring material, the renderer is a
+                //    multi-material parent (the whole board mesh with
+                //    [pink, blue, green] sub-materials).  Rather than
+                //    skip it (which would leave no zones at all when
+                //    the artist authored a single combined mesh —
+                //    confirmed by user's "skeeball logic" Renderer in
+                //    the log), split it into per-submesh triggers via
+                //    ExtractAndWireSubmeshZones below.
+                if (points == 0)
+                {
+                    var mats = rend.sharedMaterials;
+                    if (mats == null) continue;
+                    int matchingMats = 0;
+                    for (int i = 0; i < mats.Length; i++)
+                    {
+                        if (mats[i] == null) continue;
+                        int p = SkeeballZone.PointsForName(mats[i].name);
+                        if (p == 0) continue;
+                        matchingMats++;
+                        if (points == 0) points = p;
+                    }
+                    if (matchingMats > 1)
+                    {
+                        int extracted = ExtractAndWireSubmeshZones(rend, mats, iceLayer, wiredPoints);
+                        zonesWired += extracted;
+                        candidates += matchingMats;
+                        if (extracted == 0)
+                        {
+                            Debug.LogWarning("[OWP] Skeeball: multi-material parent '"
+                                             + rend.name + "' had " + matchingMats
+                                             + " scoring materials but no submeshes could be extracted "
+                                             + "(submesh count mismatch or mesh not readable?).");
+                        }
+                        continue;
+                    }
+                }
+                if (points == 0) continue;
+                if (!wiredPoints.Add(points))
+                {
+                    Debug.LogWarning("[OWP] Skeeball: ignoring extra " + points
+                                     + "-point Renderer '" + rend.name
+                                     + "' — that colour was already wired by an earlier match.");
+                    continue;
+                }
+
+                // 3) Reject oversized parent renderers — a real scoring
+                //    zone is a small disc / patch, not the whole board.
+                Vector3 size = rend.bounds.size;
+                if (size.x > 8f || size.z > 8f)
+                {
+                    Debug.LogWarning("[OWP] Skeeball: skipping oversized Renderer '"
+                                     + rend.name + "' (size " + size + ") that matched "
+                                     + points + " — probably a board parent, not a zone.");
+                    continue;
+                }
+                candidates++;
+
+                var mf = rend.GetComponent<MeshFilter>();
+                if (mf == null || mf.sharedMesh == null)
+                {
+                    Debug.LogWarning("[OWP] Skeeball zone '" + rend.sharedMaterial.name
+                                     + "' on '" + rend.name + "' has no MeshFilter / mesh — skipped.");
+                    continue;
+                }
+
+                // Replace any pre-existing collider with a convex
+                // trigger MeshCollider sourced from the same mesh.
+                // Convex is mandatory: Unity disallows non-convex
+                // MeshCollider triggers.
+                foreach (var existing in rend.GetComponents<Collider>())
+                    if (existing != null) Destroy(existing);
+                var mc = rend.gameObject.AddComponent<MeshCollider>();
+                try
+                {
+                    mc.convex     = true;
+                    mc.sharedMesh = mf.sharedMesh;
+                    mc.isTrigger  = true;
+                }
+                catch (System.Exception ex)
+                {
+                    Debug.LogWarning("[OWP] Skeeball zone '" + rend.sharedMaterial.name
+                                     + "' MeshCollider setup failed: " + ex.Message);
+                    continue;
+                }
+
+                // Force the zone's GameObject onto the "Ice" layer.  The
+                // collision matrix between the zone's authored layer and
+                // the Puck layer may exclude trigger callbacks, which
+                // silently swallows OnTriggerEnter.  Ice is known to
+                // interact with the puck (it skates on it).  This is the
+                // same workaround SpawnTimeTrialGate's auto-trigger uses.
+                if (iceLayer >= 0) rend.gameObject.layer = iceLayer;
+
+                var zone = rend.gameObject.AddComponent<SkeeballZone>();
+                zone.Points = points;
+                zonesWired++;
+
+                string matName = rend.sharedMaterial != null ? rend.sharedMaterial.name : "(null)";
+                Debug.Log("[OWP] Skeeball zone wired — points=" + points
+                          + " go='" + rend.name + "'"
+                          + " material='" + matName + "'"
+                          + " worldPos=" + rend.transform.position
+                          + " bounds=" + mc.bounds.size
+                          + " layer=" + LayerMask.LayerToName(rend.gameObject.layer));
+            }
+
+            if (candidates == 0)
+            {
+                Debug.LogWarning("[OWP] Skeeball: no Renderer in platformnc had a name OR material "
+                                 + "matching pink / blue / green / 1000 / 5000 / 10000 — no zones wired.  "
+                                 + "Walked " + obj.GetComponentsInChildren<Renderer>(true).Length
+                                 + " renderers.");
+            }
+            else
+            {
+                Debug.Log("[OWP] Skeeball server: " + zonesWired + "/" + candidates
+                          + " scoring zone(s) wired in platformnc.");
+            }
+        }
+
+        /// <summary>
+        /// Split a multi-material parent Renderer (one mesh with several
+        /// submeshes, each painted with a different scoring-zone
+        /// material) into one trigger collider per matching submesh.
+        ///
+        /// Two collider paths, tried in order per submesh:
+        ///   1. CONVEX HULL (precise) — needs the mesh to be Read/Write
+        ///      enabled in its import settings.  Pulls the submesh
+        ///      triangles + only the vertices they reference into a
+        ///      fresh Mesh and gives it to a convex trigger MeshCollider.
+        ///   2. AABB BoxCollider (fallback) — uses Mesh.GetSubMesh(i)
+        ///      .bounds, which Unity populates at import time and
+        ///      exposes regardless of Read/Write.  Slightly overshoots
+        ///      a round zone (square vs. inscribed circle) but works
+        ///      without re-exporting the mesh asset.
+        ///
+        /// Returns the number of submeshes successfully wired.
+        /// </summary>
+        private int ExtractAndWireSubmeshZones(Renderer rend, Material[] mats, int iceLayer,
+                                               HashSet<int> wiredPoints)
+        {
+            var mf = rend.GetComponent<MeshFilter>();
+            if (mf == null || mf.sharedMesh == null) return 0;
+            Mesh source = mf.sharedMesh;
+            if (source.subMeshCount != mats.Length)
+            {
+                Debug.LogWarning("[OWP] Skeeball: '" + rend.name
+                                 + "' subMeshCount=" + source.subMeshCount
+                                 + " ≠ materials=" + mats.Length
+                                 + " — can't reliably match submeshes to colours.");
+                return 0;
+            }
+
+            bool readable = source.isReadable;
+            Vector3[] srcVerts = readable ? source.vertices : null;
+            int wired = 0;
+            for (int i = 0; i < mats.Length; i++)
+            {
+                if (mats[i] == null) continue;
+                int points = SkeeballZone.PointsForName(mats[i].name);
+                if (points == 0) continue;
+                if (!wiredPoints.Add(points))
+                {
+                    Debug.LogWarning("[OWP] Skeeball: ignoring extra " + points
+                                     + "-point submesh " + i + " of '" + rend.name
+                                     + "' — that colour was already wired by an earlier match.");
+                    continue;
+                }
+
+                // Spawn the trigger as a child of the parent renderer so
+                // it inherits the parent's world transform — submesh
+                // geometry (verts or bounds) is in the parent's LOCAL
+                // space, so the child needs identity local transform.
+                var zoneGo = new GameObject(rend.name + "_zone_" + points);
+                zoneGo.transform.SetParent(rend.transform, worldPositionStays: false);
+                zoneGo.transform.localPosition = Vector3.zero;
+                zoneGo.transform.localRotation = Quaternion.identity;
+                zoneGo.transform.localScale    = Vector3.one;
+                if (iceLayer >= 0) zoneGo.layer = iceLayer;
+
+                string colliderKind = null;
+                Vector3 colliderSize = Vector3.zero;
+
+                // 1) Convex hull path — only if the mesh asset has
+                //    Read/Write enabled.
+                if (readable)
+                {
+                    int[] subTris = source.GetTriangles(i);
+                    if (subTris != null && subTris.Length >= 3)
+                    {
+                        var remap = new Dictionary<int, int>();
+                        var newVerts = new List<Vector3>();
+                        int[] newTris = new int[subTris.Length];
+                        for (int t = 0; t < subTris.Length; t++)
+                        {
+                            int oldIdx = subTris[t];
+                            if (!remap.TryGetValue(oldIdx, out int newIdx))
+                            {
+                                newIdx = newVerts.Count;
+                                remap[oldIdx] = newIdx;
+                                newVerts.Add(srcVerts[oldIdx]);
+                            }
+                            newTris[t] = newIdx;
+                        }
+
+                        var subMesh = new Mesh { name = source.name + "_sub" + i };
+                        subMesh.vertices  = newVerts.ToArray();
+                        subMesh.triangles = newTris;
+                        subMesh.RecalculateBounds();
+
+                        var mc = zoneGo.AddComponent<MeshCollider>();
+                        try
+                        {
+                            mc.convex     = true;
+                            mc.sharedMesh = subMesh;
+                            mc.isTrigger  = true;
+                            colliderKind  = "convex-hull";
+                            colliderSize  = mc.bounds.size;
+                        }
+                        catch (System.Exception ex)
+                        {
+                            Debug.LogWarning("[OWP] Skeeball submesh MeshCollider for points="
+                                             + points + " failed: " + ex.Message);
+                            Destroy(mc);
+                        }
+                    }
+                }
+
+                // 2) AABB BoxCollider fallback — Mesh.GetSubMesh().bounds
+                //    is import-time metadata; works without Read/Write.
+                if (colliderKind == null)
+                {
+                    var sub = source.GetSubMesh(i);
+                    Bounds b = sub.bounds;
+                    if (b.size.sqrMagnitude > 1e-6f)
+                    {
+                        var bc = zoneGo.AddComponent<BoxCollider>();
+                        bc.center    = b.center;
+                        bc.size      = b.size;
+                        bc.isTrigger = true;
+                        colliderKind = "aabb-box";
+                        colliderSize = b.size;
+                    }
+                }
+
+                if (colliderKind == null)
+                {
+                    Debug.LogWarning("[OWP] Skeeball: submesh " + i + " of '" + rend.name
+                                     + "' had no usable geometry — skipped.");
+                    // Also free our reservation in the per-colour cap so a
+                    // subsequent valid renderer of the same colour can still
+                    // wire.
+                    wiredPoints.Remove(points);
+                    Destroy(zoneGo);
+                    continue;
+                }
+
+                // Real scoring zones (pink/blue/green discs on a skeeball
+                // board) are roughly 0.3–2 m across.  If the resulting
+                // trigger is wildly bigger than that on either horizontal
+                // axis, the submesh almost certainly contains MULTIPLE
+                // disconnected pieces sharing one material (e.g. both
+                // green corner discs in one mesh).  AABB of that combined
+                // submesh covers everything between the pieces — the
+                // trigger would score the puck across the whole gap
+                // instead of just inside the visible disc.  Loud warning
+                // so the user knows to either author one mesh per disc
+                // OR enable Read/Write so we could split into connected
+                // components in code (not yet implemented).
+                const float ZoneMaxAxis = 3f;
+                if (colliderSize.x > ZoneMaxAxis || colliderSize.z > ZoneMaxAxis)
+                {
+                    Debug.LogWarning("[OWP] Skeeball: submesh " + i + " ('" + rend.name
+                                     + "') extracted trigger is " + colliderSize
+                                     + " — larger than expected for one disc.  The submesh likely "
+                                     + "contains multiple disconnected pieces; either split each "
+                                     + "disc into its own mesh OR enable Read/Write on the source "
+                                     + "mesh so the convex-hull path can isolate each piece.");
+                }
+
+                var zone = zoneGo.AddComponent<SkeeballZone>();
+                zone.Points = points;
+                wired++;
+
+                Debug.Log("[OWP] Skeeball submesh wired — points=" + points
+                          + " parent='" + rend.name + "'"
+                          + " submesh=" + i
+                          + " kind=" + colliderKind
+                          + " size=" + colliderSize
+                          + " layer=" + LayerMask.LayerToName(zoneGo.layer));
+            }
+            return wired;
+        }
+
+        /// <summary>
         /// Compute the world-space AABB of every Renderer and MeshFilter
         /// under <paramref name="root"/>.  Used by the time-trial gate
         /// fallback when the prefab carries no collider but does carry
@@ -419,6 +820,151 @@ namespace MyPuckMod
         }
 
         /// <summary>
+        /// Spawn an activity's queue-area prefab on the client at its
+        /// authored transform (visual only — renderers stripped) and
+        /// register with the <see cref="QueueAreaRegistry"/> using the
+        /// activity's slot centroid + radius from
+        /// <see cref="ResolveSlotFallback"/>.  The prefab carries no
+        /// colliders; the slot-centroid distance check is what fires
+        /// the UI prompt.  Returns null if the prefab is missing.
+        /// </summary>
+        private GameObject SpawnQueueAreaClient(GameObject prefab, MyPuckMod.Lobby.LobbyKind kind)
+        {
+            if (prefab == null)
+            {
+                Debug.LogWarning("[OWP] Queue area for '" + kind + "' has no prefab — UI prompt will never fire here.");
+                return null;
+            }
+            GameObject obj = Instantiate(prefab);
+            openWorldClientObjects.Add(obj);
+
+            foreach (var rb in obj.GetComponentsInChildren<Rigidbody>(true))
+                if (rb != null) Destroy(rb);
+            foreach (var r in obj.GetComponentsInChildren<Renderer>(true))
+                if (r != null) r.enabled = false;
+
+            Vector3 center; float radius;
+            ResolveSlotFallback(kind, out center, out radius);
+            QueueAreaRegistry.Register(kind, obj, fallbackCenter: center, fallbackRadius: radius);
+            return obj;
+        }
+
+        // Activity → (centroid, radius) used as the queue-area detection
+        // volume.  Hardcoded from the activity's authored slot positions
+        // so detection is independent of whatever AABB the visual prefab
+        // happens to span.  Radius is the spread of the slots themselves
+        // plus a small buffer, picked once per activity:
+        //   * Single-spot activities (Skeeball) and 2-spot duels
+        //     (Darts, Curling) — 6 m is enough to cover the throw zone.
+        //   * TimeTrial has 4 slots strung along a start line — radius
+        //     scales with the spread.
+        private static void ResolveSlotFallback(MyPuckMod.Lobby.LobbyKind kind,
+                                                 out Vector3 center, out float radius)
+        {
+            switch (kind)
+            {
+                case MyPuckMod.Lobby.LobbyKind.DartsDuel:
+                    center = (DartsDuel.ThrowSpotA + DartsDuel.ThrowSpotB) * 0.5f;
+                    radius = 6f;
+                    return;
+                case MyPuckMod.Lobby.LobbyKind.SkeeballDuel:
+                    center = ActivityTeleports.Skeeball_Body;
+                    radius = 6f;
+                    return;
+                case MyPuckMod.Lobby.LobbyKind.CurlingDuel:
+                    center = (ActivityTeleports.CurlingA_Body + ActivityTeleports.CurlingB_Body) * 0.5f;
+                    radius = 6f;
+                    return;
+                case MyPuckMod.Lobby.LobbyKind.TimeTrial:
+                {
+                    Vector3 a = ActivityTeleports.TimeTrialsA_Body;
+                    Vector3 b = ActivityTeleports.TimeTrialsB_Body;
+                    Vector3 c = ActivityTeleports.TimeTrialsC_Body;
+                    Vector3 d = ActivityTeleports.TimeTrialsD_Body;
+                    Vector3 centroid = (a + b + c + d) * 0.25f;
+                    float maxR2 = 0f;
+                    foreach (var v in new[] { a, b, c, d })
+                    {
+                        Vector3 dv = v - centroid;
+                        dv.y = 0f;
+                        if (dv.sqrMagnitude > maxR2) maxR2 = dv.sqrMagnitude;
+                    }
+                    center = centroid;
+                    radius = Mathf.Sqrt(maxR2) + 4f;
+                    return;
+                }
+                default:
+                    center = Vector3.zero;
+                    radius = 0f;
+                    return;
+            }
+        }
+
+        /// <summary>
+        /// Spawn the AreaIndicators prefab and register each direct
+        /// child as a named area marker with <see cref="AreaRegistry"/>.
+        /// Child names are formatted via <see cref="AreaRegistry.FormatAreaName"/>
+        /// — e.g. "TimeTrialAI" → "TIME TRIAL".
+        ///
+        /// Each child contributes ONE representative XZ point — the
+        /// renderer-bounds centre (or <see cref="Transform.position"/>
+        /// when the child has no renderers).  Detection is closest-centre
+        /// lookup; see the doc-comment on <see cref="AreaRegistry"/> for
+        /// why bounds-contains failed.  Colliders are stripped (unused)
+        /// and renderers disabled (markers are invisible at runtime).
+        /// </summary>
+        private void SpawnAreaIndicatorsClient()
+        {
+            if (areaIndicatorsPrefab == null)
+            {
+                Debug.LogWarning("[OWP] AreaIndicators prefab not loaded — location HUD will stay on 'Spawn'.");
+                return;
+            }
+
+            AreaRegistry.Clear();
+
+            GameObject root = Instantiate(areaIndicatorsPrefab);
+            openWorldClientObjects.Add(root);
+
+            foreach (var rb in root.GetComponentsInChildren<Rigidbody>(true))
+                if (rb != null) Destroy(rb);
+            // Detection is closest-centre (see AreaRegistry doc-comment);
+            // the colliders the FBX ships with are unused, so drop them
+            // entirely instead of carrying inert triggers.
+            foreach (var col in root.GetComponentsInChildren<Collider>(true))
+                if (col != null) Destroy(col);
+
+            int registered = 0;
+            for (int i = 0; i < root.transform.childCount; i++)
+            {
+                Transform child = root.transform.GetChild(i);
+                if (child == null) continue;
+
+                GameObject childGo = child.gameObject;
+
+                // Prefer the renderer-bounds centre — the artist's box
+                // meshes encode where each area sits in world space even
+                // when the child Transform itself is at the prefab root.
+                // Fall back to Transform.position when no renderers exist.
+                // Computed BEFORE we disable renderers so Renderer.bounds
+                // is still valid.
+                Vector3 center;
+                Bounds? geomBounds = ComputeGeometryBounds(childGo);
+                if (geomBounds != null) center = geomBounds.Value.center;
+                else                    center = child.position;
+
+                string label = AreaRegistry.FormatAreaName(child.name);
+                AreaRegistry.Register(label, childGo, center);
+                registered++;
+            }
+
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+                if (r != null) r.enabled = false;
+
+            Debug.Log("[OWP] AreaIndicators spawned with " + registered + " area(s).");
+        }
+
+        /// <summary>
         /// Server-side diagnostic: walk every loaded time-trial gate and
         /// compare its world transform / collider bounds against the
         /// hardcoded TimeTrials A/B body coords players teleport to.  Helps
@@ -478,6 +1024,174 @@ namespace MyPuckMod
                 attached++;
             }
             Debug.Log("[OWP] DartBoardSticker attached to " + attached + " collider(s).");
+        }
+
+        /// <summary>
+        /// Client-side post-spawn fixup for the dartboard prefab.  The
+        /// authored prefab can ship with the per-segment number meshes
+        /// either disabled (artist left them off for an editor preview
+        /// pass) or pointing at a shader that wasn't packed into the
+        /// AssetBundle (URP/Lit fallback) — both manifest as "the
+        /// numbers don't show in-game" even though the dartboard body
+        /// renders fine.
+        ///
+        /// This walks the dartboard's hierarchy and:
+        ///   1. Force-activates every disabled GameObject.
+        ///   2. Force-enables every disabled Renderer.
+        ///   3. Swaps any material whose shader resolved to the magenta
+        ///      <c>Hidden/InternalErrorShader</c> onto a sensible URP
+        ///      fallback: URP/Unlit for materials that look text-like
+        ///      (the number meshes use a flat solid colour), URP/Lit
+        ///      otherwise.
+        ///
+        /// Diagnostic: logs the counts so it's obvious from a single
+        /// log line whether the fix did anything on a given spawn.
+        /// No-op if <paramref name="root"/> is null.
+        /// </summary>
+        private static void FixDartBoardVisuals(GameObject root)
+        {
+            if (root == null) return;
+
+            Shader urpLit   = Shader.Find("Universal Render Pipeline/Lit");
+            Shader urpUnlit = Shader.Find("Universal Render Pipeline/Unlit");
+
+            int enabledGOs = 0, enabledRenderers = 0, fixedShaders = 0;
+            // Distinct shader names seen on the dartboard prefab —
+            // logged below as a single-line census so we can grep the
+            // session log and see what the artist actually authored
+            // (helps diagnose "numbers don't render" when a stale
+            // built-in shader is present but invisible under URP).
+            var shaderSeen = new System.Collections.Generic.Dictionary<string, int>();
+
+            foreach (var t in root.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == null) continue;
+                if (!t.gameObject.activeSelf)
+                {
+                    t.gameObject.SetActive(true);
+                    enabledGOs++;
+                }
+            }
+
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                if (!r.enabled) { r.enabled = true; enabledRenderers++; }
+
+                // TextMesh 3D text renders via a companion MeshRenderer
+                // whose font material uses "GUI/Text Shader" by default
+                // — works in built-in pipeline but doesn't bind in URP,
+                // so the numbers come out invisible.  Detect either by
+                // component type OR by GameObject name starting with a
+                // digit (the artist's "1".."20" + "Na" / "Nb" / "Nc"
+                // suffix variants).
+                bool isText = r.GetComponent<TextMesh>() != null;
+                string goName = r.gameObject.name ?? "";
+                bool looksLikeNumber = goName.Length > 0
+                                       && goName[0] >= '0' && goName[0] <= '9';
+
+                var mats = r.sharedMaterials;
+                if (mats == null) continue;
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    var mat = mats[i];
+                    if (mat == null) continue;
+
+                    string sname = mat.shader != null ? mat.shader.name : "(null)";
+                    shaderSeen.TryGetValue(sname, out int seen);
+                    shaderSeen[sname] = seen + 1;
+
+                    bool broken = mat.shader == null
+                               || sname == "Hidden/InternalErrorShader";
+
+                    // Legacy / built-in / sprite / text shaders that
+                    // don't render correctly under URP.  Swap them.
+                    bool legacy =
+                           sname == "Standard"
+                        || sname.StartsWith("Legacy Shaders/")
+                        || sname == "Mobile/Diffuse"
+                        || sname == "Diffuse"
+                        || sname == "GUI/Text Shader"
+                        || sname == "Sprites/Default"
+                        || sname == "UI/Default"
+                        || sname.StartsWith("Unlit/");
+
+                    if (!broken && !legacy && !isText && !looksLikeNumber) continue;
+
+                    Shader pick = (looksLikeNumber || isText || sname == "GUI/Text Shader")
+                        ? (urpUnlit ?? urpLit)
+                        : (urpLit ?? urpUnlit);
+                    if (pick != null && mat.shader != pick)
+                    {
+                        mat.shader = pick;
+                        // URP/Unlit + URP/Lit need _BaseColor / _Color
+                        // re-asserted after a shader swap or the
+                        // material can come back fully transparent
+                        // (the previous shader may have left _Color = 0).
+                        if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", Color.white);
+                        if (mat.HasProperty("_Color"))     mat.SetColor("_Color",     Color.white);
+                        fixedShaders++;
+                    }
+                }
+            }
+
+            Debug.Log("[OWP] FixDartBoardVisuals — enabled "
+                      + enabledGOs + " GO(s), "
+                      + enabledRenderers + " renderer(s), fixed "
+                      + fixedShaders + " shader(s).");
+            var sb = new System.Text.StringBuilder("[OWP] Dartboard shader census:");
+            foreach (var kvp in shaderSeen)
+                sb.Append("  ").Append(kvp.Key).Append('×').Append(kvp.Value);
+            Debug.Log(sb.ToString());
+
+            // Texture diagnostic — if the numbers are baked into a
+            // texture overlay on the dartboard segments and that
+            // texture didn't survive the AssetBundle build, we'd see
+            // solid colour fills (which render fine) but no numbers.
+            // Count materials with vs without a main texture so we can
+            // tell from the log which case we're in.
+            int matsWithTex = 0, matsWithoutTex = 0;
+            var missingTexExamples = new System.Collections.Generic.List<string>();
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                var mats = r.sharedMaterials;
+                if (mats == null) continue;
+                foreach (var m in mats)
+                {
+                    if (m == null) continue;
+                    Texture tex = null;
+                    if (m.HasProperty("_BaseMap")) tex = m.GetTexture("_BaseMap");
+                    if (tex == null && m.HasProperty("_MainTex")) tex = m.GetTexture("_MainTex");
+                    if (tex != null) matsWithTex++;
+                    else
+                    {
+                        matsWithoutTex++;
+                        if (missingTexExamples.Count < 8) missingTexExamples.Add(m.name);
+                    }
+                }
+            }
+            string examples = missingTexExamples.Count > 0
+                ? "  examples: " + string.Join(", ", missingTexExamples)
+                : "";
+            Debug.Log("[OWP] Dartboard texture census: with-texture=" + matsWithTex
+                      + " without-texture=" + matsWithoutTex + examples);
+
+            // GameObject census — log the names of every child GO
+            // under the dartboard hierarchy.  If the numbers are
+            // authored as separate text/mesh GameObjects (e.g.
+            // "Num_20"), they'll appear here.  Helps diagnose the
+            // "numbers not showing" case where they're not part of
+            // the main mesh.
+            var goNames = new System.Collections.Generic.List<string>();
+            foreach (var t in root.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == null) continue;
+                if (t == root.transform) continue;
+                goNames.Add(t.name);
+                if (goNames.Count >= 30) break;
+            }
+            Debug.Log("[OWP] Dartboard GO hierarchy (first 30): " + string.Join(", ", goNames));
         }
 
         /// <summary>
@@ -611,7 +1325,14 @@ namespace MyPuckMod
             GameObject platformTObj  = SpawnClientSideObject(platformTPrefab,  spawnPos, spawnRot);
             // Dartboard visual half — preserve the prefab transform so it
             // appears where the artist placed it, not at world origin.
-            SpawnClientSideObjectPreserveTransform(dartBoardPrefab);
+            GameObject dartBoardClientObj = SpawnClientSideObjectPreserveTransform(dartBoardPrefab);
+            // FixDartBoardVisuals re-enables any GameObjects + renderers
+            // the artist authored disabled (the number meshes around the
+            // rim were shipping disabled in v5) and swaps any pink
+            // missing-shader materials onto URP/Lit so the numbers
+            // actually render in-game.  No-op if dartBoardClientObj is
+            // null (bundle missing the prefab).
+            FixDartBoardVisuals(dartBoardClientObj);
 
             // Time-trial gate visuals.  Only the prefab's authored
             // renderers are spawned client-side — no debug tint box.
@@ -619,6 +1340,22 @@ namespace MyPuckMod
             SpawnTimeTrialGateClient(queueAreaPrefab,  TimeTrialTrigger.GateType.QueueArea);
             SpawnTimeTrialGateClient(checkPointPrefab, TimeTrialTrigger.GateType.CheckPoint);
             SpawnTimeTrialGateClient(finishLinePrefab, TimeTrialTrigger.GateType.FinishLine);
+
+            // Per-activity queue volumes — visual prefabs are already
+            // up; register each kind's slot-centroid + radius with the
+            // QueueAreaRegistry so the UI prompt knows where to fire.
+            // TimeTrial is registered with no GameObject because its
+            // visual was already spawned above as a time-trial gate.
+            QueueAreaRegistry.Clear();
+            SpawnQueueAreaClient(dartsQueueAreaPrefab,    MyPuckMod.Lobby.LobbyKind.DartsDuel);
+            SpawnQueueAreaClient(skeeballQueueAreaPrefab, MyPuckMod.Lobby.LobbyKind.SkeeballDuel);
+            SpawnQueueAreaClient(curlingQueueAreaPrefab,  MyPuckMod.Lobby.LobbyKind.CurlingDuel);
+            {
+                Vector3 ttCenter; float ttRadius;
+                ResolveSlotFallback(MyPuckMod.Lobby.LobbyKind.TimeTrial, out ttCenter, out ttRadius);
+                QueueAreaRegistry.Register(MyPuckMod.Lobby.LobbyKind.TimeTrial,
+                    obj: null, fallbackCenter: ttCenter, fallbackRadius: ttRadius);
+            }
             // Standalone screen prefab — preserve the prefab's authored
             // transform (the creator positions it inside the theatre area, so
             // overriding pos/rot would land it flat on the ground at spawn).
@@ -626,6 +1363,20 @@ namespace MyPuckMod
 
             // Drive the "TheatreVideoScreen" GameObject (now its own prefab).
             TheatreVideoScreen.TryAttach(theatreScreenObj, platformObj, platformNCObj, platformsObj, platformTObj);
+
+            // Standalone WorkingSpeakers prefab — the artist places one or
+            // more speaker GameObjects around the minigames area under a
+            // single root.  Preserve the authored transform so each speaker
+            // lands where the artist positioned it.  Visual only; the
+            // audio re-emit pipeline (TheatreAudioBuffer / SpeakerRelay /
+            // WorkingSpeakers.AttachAll) was removed.
+            SpawnClientSideObjectPreserveTransform(workingSpeakersPrefab);
+
+            // AreaIndicators — children are named trigger volumes
+            // (CaveAI, DownstreamAI, TimeTrialAI, …) that drive the
+            // idle-state location label via AreaRegistry.  Pure
+            // collider math; renderers stripped on spawn.
+            SpawnAreaIndicatorsClient();
 
             // Disable existing directional lights so the open-world
             // platform area is lit only by our setup (either the
@@ -960,6 +1711,9 @@ namespace MyPuckMod
                 // Auto-cancel any in-flight time trial so it doesn't
                 // dangle with destroyed gates / disconnected runners.
                 try { TimeTrial.ForceCancel(); } catch { }
+                // Same for skeeball — its zone triggers are inside the
+                // platformnc server-side copy that's about to be destroyed.
+                try { SkeeballDuel.ForceCancel(); } catch { }
 
                 // Re-enable the rink colliders we disabled in
                 // SpawnOpenWorldServerSide (Boards/Ice/Goal layers via
@@ -1013,6 +1767,8 @@ namespace MyPuckMod
                     Destroy(obj);
             }
             openWorldClientObjects.Clear();
+            QueueAreaRegistry.Clear();
+            AreaRegistry.Clear();
 
             if (sunLightObject != null)
             {
@@ -1099,6 +1855,8 @@ namespace MyPuckMod
                 if (obj != null) Destroy(obj);
             }
             openWorldClientObjects.Clear();
+            QueueAreaRegistry.Clear();
+            AreaRegistry.Clear();
 
             Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
             if (scoreboard != null) scoreboard.TurnOn();

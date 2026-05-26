@@ -20,6 +20,7 @@ namespace MyPuckMod
             }
 
             PerPlayerConfigManager.Initialize();
+            Net.PlayerRecords.Initialize();
 
             // Apply WarmupPuckSuppressor immediately on mod-load — earlier
             // than ModPresence.Activate (which only fires after the
@@ -77,6 +78,7 @@ namespace MyPuckMod
             catch (Exception ex) { Debug.LogWarning("[OWP] RestoreAllLiveAvatars failed: " + ex.Message); }
             Net.PlayerConfigPatches.Disable();
             PerPlayerConfigManager.Shutdown();
+            Net.PlayerRecords.Shutdown();
             // ModPresence.Deactivate covers MinimapToggle / WarmupPuckSuppressor /
             // TimerPausePatch / ChatBypassPatch — those four don't need to be
             // unwound again below.  Done before the rest so client-side state

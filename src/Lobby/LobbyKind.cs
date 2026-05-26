@@ -15,29 +15,10 @@ namespace MyPuckMod.Lobby
 
     public static class LobbyKindExtensions
     {
-        public static int MaxMembers(this LobbyKind k)
-        {
-            switch (k)
-            {
-                case LobbyKind.DartsDuel:    return 2;
-                case LobbyKind.SkeeballDuel: return 2;
-                case LobbyKind.CurlingDuel:  return 4;
-                case LobbyKind.TimeTrial:    return 4;
-                default:                     return 2;
-            }
-        }
-
-        public static int MinMembers(this LobbyKind k)
-        {
-            switch (k)
-            {
-                case LobbyKind.DartsDuel:    return 2; // Blue+Red required
-                case LobbyKind.SkeeballDuel: return 1;
-                case LobbyKind.CurlingDuel:  return 2;
-                case LobbyKind.TimeTrial:    return 1;
-                default:                     return 2;
-            }
-        }
+        // Every activity now supports 1-4 players — the user wants to
+        // be able to practice solo OR run a 4-way duel from any lobby.
+        public static int MaxMembers(this LobbyKind k) => 4;
+        public static int MinMembers(this LobbyKind k) => 1;
 
         public static string DisplayName(this LobbyKind k)
         {

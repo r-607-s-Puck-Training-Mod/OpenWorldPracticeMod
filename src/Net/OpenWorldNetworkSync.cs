@@ -103,6 +103,15 @@ namespace MyPuckMod.Net
         //   byte kind (0 = close, 1 = open),
         //   ushort labelLen + utf8 challenger name (open only).
         private const string CMM_DARTS_CHALLENGE   = "OWPMOD/DartsChallengePopup";
+        // Server → clients: "the open-world theatre showcase video should
+        // be at this position right now".  Carries one float (seconds
+        // elapsed since the server captured its showcase epoch, modulo
+        // nothing — the client mods by VideoPlayer.length itself).  Sent
+        // alongside Enter on join and periodically while ServerOpenWorldActive
+        // so late joiners and long-lived sessions converge on the same
+        // timestamp.  Host short-circuits via ApplyTheatreSyncLocally
+        // because CMM doesn't loop back to self.
+        private const string CMM_THEATRE_SYNC      = "OWPMOD/TheatreSync";
         // Server → all clients: full snapshot of every open activity
         // lobby (host, members).  Sent on every state change; UI listens
         // and re-renders.  Compact format, but always full-snapshot
@@ -119,6 +128,24 @@ namespace MyPuckMod.Net
         // back to the right lobby.  Payload: byte open, byte kind,
         // ulong hostId, ushort hostNameLen + utf8.
         private const string CMM_LOBBY_INVITE      = "OWPMOD/LobbyInvite";
+        // Server → all clients: which activity (LobbyKind enum value) is
+        // currently RUNNING, or 0xFF when nothing is.  Sent when
+        // TimeTrial / SkeeballDuel / etc. starts and finalizes.  Lets
+        // the lobby side panel surface a "CANCEL RUNNING TRIAL" button
+        // to anyone, not just participants.  Payload: single byte.
+        private const string CMM_ACTIVE_ACTIVITY   = "OWPMOD/ActiveActivity";
+        // Server → one client: that client's own PlayerRecord (PBs +
+        // high scores), JSON-encoded.  Sent on connect and after each
+        // activity-finish update so the client's HUD can display the
+        // current PB suffix without re-running the activity.  Payload:
+        // ushort length + UTF-8 JSON bytes.
+        private const string CMM_PLAYER_RECORD     = "OWPMOD/PlayerRecord";
+        // Server → all clients: server-wide leaderboard (best entry per
+        // metric).  Pushed on connect for the joining client and
+        // broadcast to everyone after any record update so the LEADER
+        // line in the F1 tooltip stays current.  Payload: ushort length
+        // + UTF-8 JSON bytes (LeaderboardSnapshot).
+        private const string CMM_LEADERBOARD       = "OWPMOD/Leaderboard";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -146,6 +173,63 @@ namespace MyPuckMod.Net
         // Server tracks whether the open world is live, so late-joining
         // clients can be brought up to speed when they connect.
         public static bool ServerOpenWorldActive;
+
+        // Showcase-video epoch: server's Time.realtimeSinceStartup at the
+        // moment we first activated the open world this process.  Clients
+        // receive (now - epoch) and seek their VideoPlayer to that
+        // position modulo the local video length, so every viewer sees
+        // the same timestamp on the theatre screen.
+        //
+        // Sentinel -1f = not captured yet.  Captured on first activation,
+        // not reset until process shutdown — re-activating the open world
+        // (e.g. /openworld toggled off/on) keeps the same continuous
+        // timeline so players who stayed connected don't experience a
+        // jarring reset.
+        private const float NO_SHOWCASE_EPOCH = -1f;
+        private static float _showcaseEpochUnscaled = NO_SHOWCASE_EPOCH;
+        // Throttle for the periodic broadcast pumped from
+        // PuckAttackBehaviour.Update on the server side.
+        private static float _nextTheatreSyncBroadcast;
+        private const float THEATRE_SYNC_INTERVAL_SEC = 30f;
+
+        /// <summary>
+        /// Server: capture <see cref="Time.realtimeSinceStartup"/> as the
+        /// showcase epoch if not already set.  Called from the first
+        /// open-world activation path so the elapsed clock starts
+        /// counting alongside the host's own VideoPlayer.
+        /// </summary>
+        public static void StartShowcaseEpochIfNeeded()
+        {
+            if (_showcaseEpochUnscaled >= 0f) return;
+            _showcaseEpochUnscaled = Time.realtimeSinceStartup;
+            Debug.Log("[OWP] Theatre showcase epoch captured at t=" + _showcaseEpochUnscaled.ToString("0.00") + "s.");
+        }
+
+        /// <summary>
+        /// Seconds elapsed since the server-side showcase epoch.  Returns
+        /// 0 if no epoch has been captured yet (no open world activated
+        /// this process).  Caller mods by their local VideoPlayer length.
+        /// </summary>
+        public static float GetShowcaseElapsedSeconds()
+        {
+            if (_showcaseEpochUnscaled < 0f) return 0f;
+            float dt = Time.realtimeSinceStartup - _showcaseEpochUnscaled;
+            return dt < 0f ? 0f : dt;
+        }
+
+        /// <summary>
+        /// Server-side queued pending: drain on the main thread by
+        /// <c>PuckAttackBehaviour.Update</c>.  Carries the server's
+        /// elapsed time at send and the local time at receive so the
+        /// client can age-correct before seeking.
+        /// </summary>
+        public struct PendingTheatreSync
+        {
+            public float ServerElapsedSec;
+            public float LocalReceivedAt;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingTheatreSync> PendingTheatreSyncs
+            = new System.Collections.Generic.Queue<PendingTheatreSync>();
 
         /// <summary>
         /// Client-side mirror of the server's admin gate for the local player.
@@ -260,9 +344,13 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_CONFIG_PRESET,    OnConfigPresetMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CUSTOM_CONFIG,    OnCustomConfigMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_DARTS_CHALLENGE,  OnDartsChallengePopupMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_THEATRE_SYNC,     OnTheatreSyncMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_LOBBY_SNAP,       OnLobbySnapMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_LOBBY_ACTION,     OnLobbyActionMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_LOBBY_INVITE,     OnLobbyInviteMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_ACTIVE_ACTIVITY,  OnActiveActivityMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_PLAYER_RECORD,    OnPlayerRecordMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_LEADERBOARD,      OnLeaderboardMessage);
                     _registered = true;
                     Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks/AdminStatus/ConfigPreset/CustomConfig/DartsChallenge/Lobby).");
                 }
@@ -300,8 +388,12 @@ namespace MyPuckMod.Net
                             SendHelloToClient(existingId);
                             SendAdminStatusToClient(existingId);
                             PerPlayerConfigManager.SendAllPresetsToClient(existingId);
+                            PlayerRecords.SyncToClientOnConnect(existingId);
                             if (ServerOpenWorldActive)
+                            {
                                 SendEnterToClient(existingId);
+                                SendTheatreSyncToClient(existingId);
+                            }
                         }
                         catch (Exception ex)
                         {
@@ -405,7 +497,29 @@ namespace MyPuckMod.Net
             PendingClientEnter = false;
             PendingClientLeave = false;
             PendingConfigPresets.Clear();
+            PendingTheatreSyncs.Clear();
             ServerOpenWorldActive = false;
+            _showcaseEpochUnscaled = NO_SHOWCASE_EPOCH;
+            _nextTheatreSyncBroadcast = 0f;
+            // Reset client-side mirrors so a disconnect doesn't leave
+            // the next connection's UI carrying the previous session's
+            // active-activity flag (the "LIVE / CANCEL" row) or stale
+            // LobbySnapshots (ghost lobbies in the side panel until the
+            // new server's first BroadcastLobbySnapshot lands).  Fire
+            // the change events so any still-subscribed UI repaints
+            // empty before the next snapshot arrives.
+            if (ActiveActivityKind != ActiveActivityNone)
+            {
+                ActiveActivityKind = ActiveActivityNone;
+                try { OnActiveActivityChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OnActiveActivityChanged (shutdown) threw: " + ex.Message); }
+            }
+            if (LobbySnapshots.Length > 0)
+            {
+                LobbySnapshots = System.Array.Empty<LobbySnapshot>();
+                try { OnLobbySnapshotChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OnLobbySnapshotChanged (shutdown) threw: " + ex.Message); }
+            }
             SetLocalAdmin(false);
         }
 
@@ -428,9 +542,13 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_CONFIG_PRESET);
                 _cmm.UnregisterNamedMessageHandler(CMM_CUSTOM_CONFIG);
                 _cmm.UnregisterNamedMessageHandler(CMM_DARTS_CHALLENGE);
+                _cmm.UnregisterNamedMessageHandler(CMM_THEATRE_SYNC);
                 _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_SNAP);
                 _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_ACTION);
                 _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_INVITE);
+                _cmm.UnregisterNamedMessageHandler(CMM_ACTIVE_ACTIVITY);
+                _cmm.UnregisterNamedMessageHandler(CMM_PLAYER_RECORD);
+                _cmm.UnregisterNamedMessageHandler(CMM_LEADERBOARD);
             }
             catch { }
             _registered = false;
@@ -474,6 +592,8 @@ namespace MyPuckMod.Net
                 catch (Exception ex) { Debug.LogWarning("[OWP] DartsDuel.OnClientDisconnect threw: " + ex.Message); }
                 try { TimeTrial.OnClientDisconnect(clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] TimeTrial.OnClientDisconnect threw: " + ex.Message); }
+                try { SkeeballDuel.OnClientDisconnect(clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] SkeeballDuel.OnClientDisconnect threw: " + ex.Message); }
                 try { MyPuckMod.Lobby.ActivityLobby.OnClientDisconnect(clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] ActivityLobby.OnClientDisconnect threw: " + ex.Message); }
             }
@@ -521,12 +641,54 @@ namespace MyPuckMod.Net
             try { PerPlayerConfigManager.SendAllPresetsToClient(clientId); }
             catch (Exception ex) { Debug.LogWarning("[OWP] SendAllPresetsToClient failed: " + ex.Message); }
 
+            // Push the connecting client their own activity records so the
+            // HUD's idle area label can show their PB suffix immediately.
+            try { PlayerRecords.SyncToClientOnConnect(clientId); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.SyncToClientOnConnect failed: " + ex.Message); }
+
             if (!ServerOpenWorldActive) return;
             // Host's own clientId doesn't need a CMM message — it already
             // spawned visuals locally when /openworld ran.
             if (nm.IsHost && clientId == nm.LocalClientId) return;
 
             SendEnterToClient(clientId);
+            SendTheatreSyncToClient(clientId);
+
+            // Late-join: ship the current active-activity flag so a
+            // joiner sees the "RUNNING — Cancel" row immediately,
+            // without waiting for the next state change to re-broadcast.
+            try
+            {
+                var cmm = nm.CustomMessagingManager;
+                if (cmm != null)
+                {
+                    var w = new FastBufferWriter(1, Allocator.Temp, 1);
+                    try
+                    {
+                        w.WriteValueSafe(ActiveActivityKind);
+                        cmm.SendNamedMessage(CMM_ACTIVE_ACTIVITY, clientId, w);
+                    }
+                    finally { w.Dispose(); }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] Late-join ActiveActivity send failed: " + ex.Message);
+            }
+
+            // Late-join: re-broadcast the current lobby snapshot so the
+            // joiner's side panel + queue-area prompt see existing
+            // lobbies immediately.  Without this, their LobbySnapshots
+            // stays empty until the next host/join/leave mutation, so
+            // walking into a queue area shows "No lobby. HOST one." even
+            // when a lobby IS open — pressing H then gets a confusing
+            // "already hosted, join instead" feedback.  Cheap: one
+            // payload encode, one CMM send.
+            try { BroadcastLobbySnapshot(); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] Late-join lobby snapshot send failed: " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -788,6 +950,129 @@ namespace MyPuckMod.Net
             catch (Exception ex)
             {
                 Debug.LogWarning("[OWP] SendEnterToClient failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server → all clients (and host short-circuit): "the theatre
+        /// showcase video should be at <c>GetShowcaseElapsedSeconds()</c>
+        /// right now".  No-op if the epoch hasn't been captured yet
+        /// (no open world has been activated this process).  Fired on
+        /// every Enter broadcast / per-client Enter send and every
+        /// <see cref="THEATRE_SYNC_INTERVAL_SEC"/> from
+        /// <see cref="PuckAttackBehaviour.Update"/>.
+        /// </summary>
+        public static void BroadcastTheatreSync()
+        {
+            if (_showcaseEpochUnscaled < 0f) return;
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            float elapsed = GetShowcaseElapsedSeconds();
+
+            // Host: apply locally (CMM won't loop back).  Dedicated
+            // server has no VideoPlayer to drive, so skip the local
+            // apply when we're a non-host server.
+            if (nm.IsHost) ApplyTheatreSyncLocally(elapsed);
+
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(8, Allocator.Temp, 16);
+                try
+                {
+                    writer.WriteValueSafe(elapsed);
+                    cmm.SendNamedMessageToAll(CMM_THEATRE_SYNC, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastTheatreSync failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server → single client: same payload as
+        /// <see cref="BroadcastTheatreSync"/>.  Fired alongside
+        /// <see cref="SendEnterToClient"/> so late joiners' VideoPlayer
+        /// seeks to the in-progress timestamp on first prepare instead
+        /// of restarting from zero.
+        /// </summary>
+        public static void SendTheatreSyncToClient(ulong clientId)
+        {
+            if (_showcaseEpochUnscaled < 0f) return;
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+            if (nm.IsHost && clientId == nm.LocalClientId) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(8, Allocator.Temp, 16);
+                try
+                {
+                    writer.WriteValueSafe(GetShowcaseElapsedSeconds());
+                    cmm.SendNamedMessage(CMM_THEATRE_SYNC, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendTheatreSyncToClient failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Pumped from <see cref="PuckAttackBehaviour.Update"/> on the
+        /// server side.  Broadcasts a fresh sync once per
+        /// <see cref="THEATRE_SYNC_INTERVAL_SEC"/> while the open world
+        /// is active, so videos converge after drift across long
+        /// sessions and the host's looping VideoPlayer re-aligns after
+        /// a wrap.
+        /// </summary>
+        internal static void TickTheatreSyncBroadcast()
+        {
+            if (!ServerOpenWorldActive) return;
+            if (_showcaseEpochUnscaled < 0f) return;
+
+            float now = Time.unscaledTime;
+            if (now < _nextTheatreSyncBroadcast) return;
+            _nextTheatreSyncBroadcast = now + THEATRE_SYNC_INTERVAL_SEC;
+            BroadcastTheatreSync();
+        }
+
+        /// <summary>
+        /// Apply a sync timestamp directly to the local
+        /// <see cref="TheatreVideoScreen"/>.  Used by the host
+        /// short-circuit (no CMM self-loopback) and by the client-side
+        /// drain in <c>PuckAttackBehaviour.Update</c>.
+        /// </summary>
+        internal static void ApplyTheatreSyncLocally(float serverElapsedSec)
+        {
+            TheatreVideoScreen.ApplyServerSync(serverElapsedSec, Time.realtimeSinceStartup);
+        }
+
+        private static void OnTheatreSyncMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Host already applied locally via BroadcastTheatreSync's
+            // short-circuit — skip the self-loopback (in practice CMM
+            // already filters this, but the dedicated-server path runs
+            // the handler register code too, and a defensive guard
+            // costs nothing).
+            if (NetworkRoles.IsServer) return;
+
+            try
+            {
+                reader.ReadValueSafe(out float elapsed);
+                PendingTheatreSyncs.Enqueue(new PendingTheatreSync
+                {
+                    ServerElapsedSec = elapsed,
+                    LocalReceivedAt  = Time.realtimeSinceStartup,
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnTheatreSyncMessage decode failed: " + ex.Message);
             }
         }
 
@@ -1094,6 +1379,193 @@ namespace MyPuckMod.Net
         {
             UI.ActivityHud.EnsureCreated();
             UI.ActivityHud.Instance?.BeginScoreActivity(phaseText, timeText);
+        }
+
+        // ── PlayerRecord (server → owning client) ─────────────────────
+
+        /// <summary>
+        /// Server: ship <paramref name="clientId"/> their own PlayerRecord,
+        /// JSON-encoded.  Host short-circuits — the local cache is updated
+        /// directly so no round-trip happens to ourselves.  Payload is one
+        /// ushort length + UTF-8 bytes of the JSON document.
+        /// </summary>
+        public static void SendPlayerRecordToClient(ulong clientId, PlayerRecord rec)
+        {
+            if (rec == null) return;
+            string json;
+            try { json = UnityEngine.JsonUtility.ToJson(rec); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendPlayerRecordToClient: JSON encode failed: " + ex.Message);
+                return;
+            }
+
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
+            {
+                // Host is server + client in one process — write directly
+                // into the local cache instead of looping a message through
+                // the netcode stack.
+                ClientPlayerRecords.ApplyFromWire(json);
+                return;
+            }
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                byte[] bytes = System.Text.Encoding.UTF8.GetBytes(json);
+                if (bytes.Length > ushort.MaxValue)
+                {
+                    Debug.LogWarning("[OWP] SendPlayerRecordToClient: payload too large (" + bytes.Length + " B) — dropping.");
+                    return;
+                }
+                int size = 2 + bytes.Length;
+                var writer = new FastBufferWriter(size, Allocator.Temp, 4096);
+                try
+                {
+                    writer.WriteValueSafe((ushort)bytes.Length);
+                    for (int i = 0; i < bytes.Length; i++)
+                        writer.WriteValueSafe(bytes[i]);
+                    cmm.SendNamedMessage(CMM_PLAYER_RECORD, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendPlayerRecordToClient failed: " + ex.Message);
+            }
+        }
+
+        private static void OnPlayerRecordMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return; // host path uses the direct-apply short-circuit above
+            try
+            {
+                string json = ReadStringFrom(reader);
+                ClientPlayerRecords.ApplyFromWire(json);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnPlayerRecordMessage decode failed: " + ex.Message);
+            }
+        }
+
+        // ── Leaderboard (server → every client) ───────────────────────
+
+        /// <summary>
+        /// Server: broadcast the current leaderboard snapshot to every
+        /// connected client, then apply locally to the host's own client
+        /// cache (so the host doesn't depend on a self-loopback).
+        /// </summary>
+        public static void BroadcastLeaderboard(LeaderboardSnapshot snap)
+        {
+            if (snap == null) return;
+            string json;
+            try { json = UnityEngine.JsonUtility.ToJson(snap); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastLeaderboard: JSON encode failed: " + ex.Message);
+                return;
+            }
+
+            // Host gets the snapshot via the direct-apply path; remote
+            // clients via SendNamedMessageToAll below.
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost)
+                ClientLeaderboard.ApplyFromWire(json);
+
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            try
+            {
+                byte[] bytes = System.Text.Encoding.UTF8.GetBytes(json);
+                if (bytes.Length > ushort.MaxValue)
+                {
+                    Debug.LogWarning("[OWP] BroadcastLeaderboard: payload too large (" + bytes.Length + " B) — dropping.");
+                    return;
+                }
+                int size = 2 + bytes.Length;
+                var writer = new FastBufferWriter(size, Allocator.Temp, 4096);
+                try
+                {
+                    writer.WriteValueSafe((ushort)bytes.Length);
+                    for (int i = 0; i < bytes.Length; i++)
+                        writer.WriteValueSafe(bytes[i]);
+                    cmm.SendNamedMessageToAll(CMM_LEADERBOARD, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastLeaderboard failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server: send the snapshot to one specific client.  Used by the
+        /// connect-time sync so a fresh joiner immediately sees the LEADER
+        /// line without waiting for the next mutation-triggered broadcast.
+        /// </summary>
+        public static void SendLeaderboardToClient(ulong clientId, LeaderboardSnapshot snap)
+        {
+            if (snap == null) return;
+            string json;
+            try { json = UnityEngine.JsonUtility.ToJson(snap); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendLeaderboardToClient: JSON encode failed: " + ex.Message);
+                return;
+            }
+
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
+            {
+                ClientLeaderboard.ApplyFromWire(json);
+                return;
+            }
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                byte[] bytes = System.Text.Encoding.UTF8.GetBytes(json);
+                if (bytes.Length > ushort.MaxValue)
+                {
+                    Debug.LogWarning("[OWP] SendLeaderboardToClient: payload too large (" + bytes.Length + " B) — dropping.");
+                    return;
+                }
+                int size = 2 + bytes.Length;
+                var writer = new FastBufferWriter(size, Allocator.Temp, 4096);
+                try
+                {
+                    writer.WriteValueSafe((ushort)bytes.Length);
+                    for (int i = 0; i < bytes.Length; i++)
+                        writer.WriteValueSafe(bytes[i]);
+                    cmm.SendNamedMessage(CMM_LEADERBOARD, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendLeaderboardToClient failed: " + ex.Message);
+            }
+        }
+
+        private static void OnLeaderboardMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return; // host path uses direct-apply above
+            try
+            {
+                string json = ReadStringFrom(reader);
+                ClientLeaderboard.ApplyFromWire(json);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnLeaderboardMessage decode failed: " + ex.Message);
+            }
         }
 
         /// <summary>Server: tell every client to destroy their visual props.</summary>
@@ -1575,6 +2047,11 @@ namespace MyPuckMod.Net
             public ulong        HostId;
             public string       HostName;
             public LobbyMember[] Members;
+            // Activity-specific mode byte — DartsGameMode for darts
+            // lobbies, TimeTrialMode for time-trial.  0 for kinds
+            // without a mode picker.  Surfaced in the lobby UI so
+            // members joining can see what they're queueing for.
+            public byte         Mode;
         }
         public static LobbySnapshot[] LobbySnapshots = System.Array.Empty<LobbySnapshot>();
         public static event System.Action OnLobbySnapshotChanged;
@@ -1660,6 +2137,7 @@ namespace MyPuckMod.Net
                     ms.WriteByte((byte)s.Kind);
                     WriteUlong(ms, s.HostId);
                     WriteShortString(ms, s.HostName);
+                    ms.WriteByte(s.Mode);   // activity-specific mode byte
                     ms.WriteByte((byte)s.Members.Count);
                     for (int i = 0; i < s.Members.Count; i++)
                     {
@@ -1745,6 +2223,7 @@ namespace MyPuckMod.Net
                         snap.Kind     = (byte)ms.ReadByte();
                         snap.HostId   = ReadUlong(ms);
                         snap.HostName = ReadShortString(ms);
+                        snap.Mode     = (byte)ms.ReadByte();
                         int mc = ms.ReadByte();
                         if (mc < 0) mc = 0;
                         snap.Members = new LobbyMember[mc];
@@ -1912,6 +2391,75 @@ namespace MyPuckMod.Net
             catch (Exception ex)
             {
                 Debug.LogWarning("[OWP] OnLobbyInviteMessage decode failed: " + ex.Message);
+            }
+        }
+
+        // ── Active-activity broadcast ───────────────────────────────────
+        // Server tells every client which activity (LobbyKind enum value)
+        // is currently running, or 0xFF when nothing is.  Drives the
+        // lobby UI's "RUNNING — Time Trial — CANCEL" row and gates the
+        // queue-area prompt (no host/join while a trial is live).
+
+        public const byte ActiveActivityNone = 0xFF;
+        public static byte ActiveActivityKind = ActiveActivityNone;
+        public static event System.Action OnActiveActivityChanged;
+
+        // Late joiners need the current value, so we also re-broadcast
+        // to a specific client on connect.  Cached at module level so
+        // we don't reach back into a per-activity static.
+        public static void BroadcastActiveActivity(byte kind)
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer) return;
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+
+            // Update server-local cache first so a same-tick UI refresh
+            // sees the new value (CMM doesn't loop back to the sender).
+            if (ActiveActivityKind != kind)
+            {
+                ActiveActivityKind = kind;
+                try { OnActiveActivityChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OnActiveActivityChanged threw: " + ex.Message); }
+            }
+
+            try
+            {
+                var clients = nm.ConnectedClientsList;
+                if (clients == null) return;
+                for (int i = 0; i < clients.Count; i++)
+                {
+                    ulong cid = clients[i].ClientId;
+                    if (nm.IsHost && cid == nm.LocalClientId) continue;
+                    var w = new FastBufferWriter(1, Allocator.Temp, 1);
+                    try
+                    {
+                        w.WriteValueSafe(kind);
+                        cmm.SendNamedMessage(CMM_ACTIVE_ACTIVITY, cid, w);
+                    }
+                    finally { w.Dispose(); }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastActiveActivity failed: " + ex.Message);
+            }
+        }
+
+        private static void OnActiveActivityMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return;
+            try
+            {
+                reader.ReadValueSafe(out byte kind);
+                if (ActiveActivityKind == kind) return;
+                ActiveActivityKind = kind;
+                try { OnActiveActivityChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OnActiveActivityChanged (client) threw: " + ex.Message); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnActiveActivityMessage decode failed: " + ex.Message);
             }
         }
     }
