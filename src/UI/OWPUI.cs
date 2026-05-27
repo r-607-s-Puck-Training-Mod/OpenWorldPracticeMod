@@ -23,6 +23,7 @@ namespace MyPuckMod.UI
         private UITK.UIDocument _doc;
         private UITK.VisualElement _panel;
         private UITK.VisualElement _backdrop;
+        private UITK.VisualElement _footerVE;
         private UITK.VisualElement _welcomeSectionVE;
         private UITK.VisualElement _activitiesSectionVE;
         private UITK.VisualElement _bindsSectionVE;
@@ -213,9 +214,9 @@ namespace MyPuckMod.UI
             // snapshot (SyncActivityRowsFromLobby), so the pill flips
             // back to START when someone else cancels or the activity
             // launches.
-            ("DARTS DUEL",        "Open a darts lobby.  1-4 players via the side panel.",                               "__lobby_darts__",    "__lobby_darts_stop__",    null, false),
-            ("SKEEBALL DUEL",     "Open a skeeball lobby. 1-4 players. 3-minute round, pink/blue/green zones score.", "__lobby_skeeball__", "__lobby_skeeball_stop__", null, false),
-            ("CURLING DUEL",      "Open a curling lobby.  1-4 players via the side panel.",                             "__lobby_curling__",  "__lobby_curling_stop__",  null, false),
+            ("DARTS MINIGAME",    "Open a darts lobby.  1-4 players via the side panel.",                               "__lobby_darts__",    "__lobby_darts_stop__",    null, false),
+            ("SKEEBALL MINIGAME", "Open a skeeball lobby. 1-4 players. 3-minute round, pink/blue/green zones score.", "__lobby_skeeball__", "__lobby_skeeball_stop__", null, false),
+            ("CURLING MINIGAME",  "Open a curling lobby.  1-4 players via the side panel.",                             "__lobby_curling__",  "__lobby_curling_stop__",  null, false),
             ("TIME TRIAL",        "Open a time-trial lobby.  1-4 racers via the side panel.",                           "__lobby_timetrial__","__lobby_timetrial_stop__",null, false),
             ("OBSTACLE COURSE",   "Spawns the preset-1 obstacle course around the world.",                        "/p1",          "/clearobjects", null, true),
             ("ZIGZAG DRILL",      "Lays down a row of zigzag gates to weave through.",                            "/spawnzigzag", "/clearobjects", null, true),
@@ -234,15 +235,6 @@ namespace MyPuckMod.UI
         {
             ("SPAWN",           "Return to your team / role spawn point.",            "/owp_tp_spawn"),
             ("MINIGAMES",       "Teleport to the minigames hub (darts platform).",    "/owp_tp_minigames"),
-            ("SKEEBALL",        "Stand at the skeeball lane.",                        "/owp_tp_skeeball"),
-            ("CURLING",         "Take a spot on the curling sheet (2-player).",        "/owp_tp_curling"),
-            ("TIME TRIALS",     "Line up at the time trials course (2-player).",       "/owp_tp_timetrials"),
-            ("THEATRE",         "Sit in the theatre (2-player).",                      "/owp_tp_theatre"),
-            ("WATERFALL",       "Visit the waterfall viewpoint.",                     "/owp_tp_waterfall"),
-            ("LITTLE CREEK",    "Visit the little creek.",                            "/owp_tp_tinyriver"),
-            ("RAPIDS",          "Visit the rapids.",                                  "/owp_tp_rapids"),
-            ("TARGET PRACTICE", "Stand at the target practice area.",                 "/owp_tp_targetpractice"),
-            ("CAVE",            "Visit the cave.",                                    "/owp_tp_cave"),
         };
 
         // Per-row "is currently running" state for toggleable Activities
@@ -593,6 +585,12 @@ namespace MyPuckMod.UI
             LoadRowsFromConfig();
             BuildSettingsSection();
             BuildActivitiesSection();
+            // Re-rendering the welcome section + footer here lets cross-mod
+            // registrations (RegisterFooterButton) that arrived after first
+            // CreateUI still appear on the next open without forcing other
+            // mods to time their registration before our CreateUI.
+            BuildWelcomeSection();
+            BuildFooter();
         }
 
         private void HideUI()
@@ -783,6 +781,15 @@ namespace MyPuckMod.UI
                 if (kb.jKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.J)) return;
                 if (kb.lKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.L)) return;
                 if (kb.kKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.K)) return;
+            }
+
+            // Lobby-invite popup hotkeys — Y accepts, N declines.  Same
+            // gating as the darts-challenge popup: works while skating,
+            // skipped while chat / capture is up.
+            if (LobbyInvitePopupVisible && kb != null && !IsChatOpen() && !_isCapturing)
+            {
+                if (kb.yKey.wasPressedThisFrame && TryHandleLobbyInviteHotkey(UnityEngine.InputSystem.Key.Y)) return;
+                if (kb.nKey.wasPressedThisFrame && TryHandleLobbyInviteHotkey(UnityEngine.InputSystem.Key.N)) return;
             }
 
             // ESC closes the topmost picker modal first, regardless of
@@ -1015,48 +1022,9 @@ namespace MyPuckMod.UI
                 BuildBindsSection();
                 BuildSettingsSection();
 
-                var footer = new UITK.VisualElement();
-                footer.style.flexDirection = UITK.FlexDirection.Row;
-                footer.style.alignItems = UITK.Align.Center;
-                footer.style.marginTop = 8;
-
-                // Left side — Steam Workshop link.  Application.OpenURL on
-                // Windows hands the URL to the default browser via shell
-                // execute; Steam's browser protocol handler would take it from
-                // there too, but the https:// link works without it.
-                var workshop = MakeWorkshopButton("WORKSHOP PAGE", () =>
-                {
-                    try { Application.OpenURL("https://steamcommunity.com/sharedfiles/filedetails/?id=3675882707"); }
-                    catch (Exception ex) { Debug.LogWarning("[OWP] OpenURL failed: " + ex.Message); }
-                });
-                footer.Add(workshop);
-
-                // Flexible spacer pushes the reset/close cluster to the right.
-                var footerSpacer = new UITK.VisualElement();
-                footerSpacer.style.flexGrow = 1;
-                footer.Add(footerSpacer);
-
-                var reset = MakeFooterButton("RESET TO DEFAULT", () =>
-                {
-                    ResetDefaults();
-                    LoadRowsFromConfig();
-                });
-
-                // CONFIRM (was "CLOSE") — same action as before: write
-                // any pending binds back to disk and hide the panel.
-                // Renamed because it's the affirmative "I'm done editing"
-                // action, not just a dismissal.
-                var confirm = MakeFooterButton("CONFIRM", () =>
-                {
-                    if (TryApplyFromPanel())
-                        OWPKeybindManager.SaveConfig();
-                    HideUI();
-                });
-                confirm.style.marginLeft = 8;
-
-                footer.Add(reset);
-                footer.Add(confirm);
-                _panel.Add(footer);
+                _footerVE = new UITK.VisualElement();
+                BuildFooter();
+                _panel.Add(_footerVE);
 
                 ShowTab(UiTab.Welcome);
 
@@ -1204,6 +1172,87 @@ namespace MyPuckMod.UI
             return b;
         }
 
+        /// <summary>
+        /// Populate <see cref="_footerVE"/> with the workshop link, any
+        /// externally-registered link buttons (see
+        /// <see cref="RegisterFooterButton"/>), spacer, RESET, and CONFIRM.
+        /// Called from <see cref="CreateUI"/> on first build and again from
+        /// <see cref="ShowUI"/> on every open so registrations made after
+        /// first build still appear.
+        /// </summary>
+        private void BuildFooter()
+        {
+            if (_footerVE == null) return;
+            _footerVE.Clear();
+            _footerVE.style.flexDirection = UITK.FlexDirection.Row;
+            _footerVE.style.alignItems = UITK.Align.Center;
+            _footerVE.style.marginTop = 8;
+
+            // Left side — Steam Workshop link.  Application.OpenURL on
+            // Windows hands the URL to the default browser via shell
+            // execute; Steam's browser protocol handler would take it from
+            // there too, but the https:// link works without it.
+            var workshop = MakeWorkshopButton("WORKSHOP PAGE", () =>
+            {
+                try { Application.OpenURL("https://steamcommunity.com/sharedfiles/filedetails/?id=3675882707"); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OpenURL failed: " + ex.Message); }
+            });
+            _footerVE.Add(workshop);
+
+            // External link-style buttons from other mods (e.g. MOTD's
+            // welcome-screen entry point).  Reuse the workshop palette
+            // because they're conceptually peers of the workshop link —
+            // "extra info / external surfaces" rather than panel actions.
+            foreach (var ext in SnapshotExternalFooterButtons())
+            {
+                Action capturedClick = ext.OnClick;
+                var btn = MakeWorkshopButton(ext.Text, () =>
+                {
+                    try { capturedClick?.Invoke(); }
+                    catch (Exception ex) { Debug.LogWarning("[OWP] External footer button '" + ext.Text + "' threw: " + ex.Message); }
+                });
+                btn.style.marginLeft = 8;
+                _footerVE.Add(btn);
+            }
+
+            // Flexible spacer pushes the reset/close cluster to the right.
+            var footerSpacer = new UITK.VisualElement();
+            footerSpacer.style.flexGrow = 1;
+            _footerVE.Add(footerSpacer);
+
+            var reset = MakeFooterButton("RESET TO DEFAULT", () =>
+            {
+                ResetDefaults();
+                LoadRowsFromConfig();
+            });
+
+            // CONFIRM (was "CLOSE") — same action as before: write
+            // any pending binds back to disk and hide the panel.
+            // Renamed because it's the affirmative "I'm done editing"
+            // action, not just a dismissal.
+            var confirm = MakeFooterButton("CONFIRM", () =>
+            {
+                if (TryApplyFromPanel())
+                    OWPKeybindManager.SaveConfig();
+                HideUI();
+            });
+            confirm.style.marginLeft = 8;
+
+            _footerVE.Add(reset);
+            _footerVE.Add(confirm);
+        }
+
+        /// <summary>
+        /// Rebuild the footer in-place if it's already attached.  Used by
+        /// <see cref="RegisterFooterButton"/> when a third-party mod
+        /// registers while the panel is currently open, so the button
+        /// shows up immediately rather than only on the next open.
+        /// </summary>
+        private void RebuildFooterIfBuilt()
+        {
+            if (_footerVE != null) BuildFooter();
+        }
+
         private UITK.Button MakeFooterButton(string text, Action onClick)
         {
             var b = new UITK.Button(onClick) { text = text.ToUpperInvariant() };
@@ -1266,6 +1315,7 @@ namespace MyPuckMod.UI
                 });
                 frame.Add(image);
                 _welcomeSectionVE.Add(frame);
+                MaybeAppendExternalDisclaimer();
                 return;
             }
 
@@ -1319,6 +1369,31 @@ namespace MyPuckMod.UI
             Line("Please consider Giving the mod a Thumbs Up on the workshop page.", orange, 0);
 
             _welcomeSectionVE.Add(card);
+            MaybeAppendExternalDisclaimer();
+        }
+
+        /// <summary>
+        /// Append a passive disclaimer line under the welcome content when any
+        /// third-party mod has registered a footer button (e.g. MOTD). The
+        /// wording is intentionally non-modal — closing this UI implies
+        /// acceptance; the button is the way to actually read the rules.
+        /// No-op when no external buttons are registered, so vanilla OWP
+        /// looks identical to before.
+        /// </summary>
+        private void MaybeAppendExternalDisclaimer()
+        {
+            if (!HasExternalFooterButtons) return;
+            var note = new UITK.Label(
+                "By closing this menu you agree to the server's rules. " +
+                "Use the buttons in the footer below to view them.");
+            note.style.color = (Color)new Color32(170, 170, 180, 255);
+            note.style.fontSize = 12;
+            note.style.unityFontStyleAndWeight = FontStyle.Italic;
+            note.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            note.style.marginTop = 10;
+            note.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(note);
+            _welcomeSectionVE.Add(note);
         }
 
         /// <summary>
