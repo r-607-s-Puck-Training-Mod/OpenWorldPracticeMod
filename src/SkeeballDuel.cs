@@ -61,6 +61,13 @@ namespace MyPuckMod
         // Brief window after the LAST shot is taken during which in-flight
         // pucks can still reach a zone and score before the round tallies.
         public const float ShotDrainGraceSec      = 4f;
+        // Tight XZ radius around the lane stand within which the body,
+        // stick blade, AND the puck's spawn position must all sit for
+        // /owp_spawn to drop the puck in front; otherwise it's
+        // repositioned onto the stand.  Must clear the ~2.1 m in-front
+        // spawn offset but stay well under the broad shot-detection
+        // queue.  Tunable.
+        public const float StandSpawnRadius       = 3f;
         // 1-4 player cap matches the rest of the activity lobbies — solo
         // practice or up to a 4-way duel.
         public const int   MaxPlayers            = 4;
@@ -665,8 +672,8 @@ namespace MyPuckMod
             // collision lock.
             PerPlayerConfigManager.DespawnPuckFor(player.OwnerClientId);
 
-            bool inside = PerPlayerConfigManager.IsSpawnFullyInQueue(
-                player, MyPuckMod.Lobby.LobbyKind.SkeeballDuel, overStick);
+            bool inside = PerPlayerConfigManager.IsSpawnNearStand(
+                player, overStick, StandSpawnRadius, ActivityTeleports.Skeeball_Body);
             if (inside) return PerPlayerConfigManager.SpawnInFront(player, overStick);
 
             PerPlayerConfigManager.TeleportPuck(player,

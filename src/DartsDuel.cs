@@ -128,6 +128,13 @@ namespace MyPuckMod
         // ThrowSpotA — no team alignment, no need for separate spots.
         public static readonly Vector3 ThrowSpotA = new Vector3(-86.857f, 0.338f, -71.113f);
         public static readonly Vector3 ThrowSpotB = new Vector3(-89.572f, 1.342f, -71.043f);
+        // Tight XZ radius around a throw stand within which the body,
+        // stick blade, AND the puck's spawn position must all sit for
+        // /owp_spawn to drop the puck in front; otherwise it's
+        // repositioned onto the stand.  Deliberately small (the in-front
+        // spawn sits ~2.1 m out, so this must clear that but stay well
+        // under the ~6 m shot-detection queue).  Tunable.
+        public const float StandSpawnRadius = 3f;
 
         // How far PAST the dartboard (along the throw axis) a puck has
         // to travel before we count the throw as a MISS.  Lowered to
@@ -254,8 +261,8 @@ namespace MyPuckMod
             // repositioning it — a respawn would just despawn the stuck
             // dart, which is blunter.  The lock state / ShotValid reset
             // themselves when the puck re-enters the queue.
-            bool inside = PerPlayerConfigManager.IsSpawnFullyInQueue(
-                player, MyPuckMod.Lobby.LobbyKind.DartsDuel, overStick);
+            bool inside = PerPlayerConfigManager.IsSpawnNearStand(
+                player, overStick, StandSpawnRadius, ThrowSpotA, ThrowSpotB);
             bool spawned;
             if (inside)
             {
@@ -263,10 +270,22 @@ namespace MyPuckMod
             }
             else
             {
-                // Outside the queue — drop the puck at the throw stand so
-                // the next throw is a normal valid attempt.
+                // Outside the queue — drop the puck at the player's
+                // NEAREST throw stand (A or B) so the next throw is a
+                // normal valid attempt.  Nearest, not always A, so the
+                // 1v1 team path's Red (B) player gets their own stand.
+                Vector3 stand = ThrowSpotA;
+                if (player.PlayerBody != null)
+                {
+                    Vector3 bp = player.PlayerBody.transform.position;
+                    float da = (bp.x - ThrowSpotA.x) * (bp.x - ThrowSpotA.x)
+                             + (bp.z - ThrowSpotA.z) * (bp.z - ThrowSpotA.z);
+                    float db = (bp.x - ThrowSpotB.x) * (bp.x - ThrowSpotB.x)
+                             + (bp.z - ThrowSpotB.z) * (bp.z - ThrowSpotB.z);
+                    if (db < da) stand = ThrowSpotB;
+                }
                 PerPlayerConfigManager.TeleportPuck(player,
-                    ThrowSpotA + Vector3.up * 0.5f, Vector3.zero, Vector3.zero);
+                    stand + Vector3.up * 0.5f, Vector3.zero, Vector3.zero);
                 spawned = true;
             }
 

@@ -954,28 +954,44 @@ namespace MyPuckMod
 
         /// <summary>
         /// True only if the player's BODY, their STICK BLADE, and the
-        /// position a puck would actually SPAWN at are ALL inside
-        /// <paramref name="kind"/>'s queue area.  The activity spawn
-        /// handlers use this to decide between spawning the puck in front
-        /// (everything's in the queue) and repositioning it to the throw
-        /// stand (anything pokes outside) — so a player reaching their
-        /// blade out of the queue, or whose spawn would land outside,
-        /// gets a clean stand placement instead of an out-of-bounds puck.
+        /// position a puck would actually SPAWN at are ALL within
+        /// <paramref name="radius"/> (flat XZ) of at least one of
+        /// <paramref name="standCenters"/>.  A deliberately TIGHT
+        /// throw-stand proximity test — NOT the broad ~6 m queue volume
+        /// used for shot detection, which is far larger than the visual
+        /// stand and so never triggered the reposition.  The activity
+        /// spawn handlers use it to decide between spawning in front
+        /// (everything's right at the stand) and repositioning the puck
+        /// onto the stand (the player has reached or stepped away, so an
+        /// in-front spawn would land out past the stand).
         /// </summary>
-        public static bool IsSpawnFullyInQueue(Player player, MyPuckMod.Lobby.LobbyKind kind, bool overStick)
+        public static bool IsSpawnNearStand(Player player, bool overStick, float radius,
+                                            params Vector3[] standCenters)
         {
-            if (player == null || player.PlayerBody == null) return false;
-            if (!QueueAreaRegistry.IsInsideArea(player.PlayerBody.transform.position, kind))
-                return false;
+            if (player == null || player.PlayerBody == null
+                || standCenters == null || standCenters.Length == 0) return false;
+            float r2 = radius * radius;
+
+            if (!WithinAnyXZ(player.PlayerBody.transform.position, standCenters, r2)) return false;
             // Stick blade — where the player's reaching.
             if (player.Stick != null
-                && !QueueAreaRegistry.IsInsideArea(player.Stick.BladeHandlePosition, kind))
-                return false;
+                && !WithinAnyXZ(player.Stick.BladeHandlePosition, standCenters, r2)) return false;
             // The exact position SpawnInFront would drop the puck.
             Vector3 spawnPos = (overStick && player.Stick != null)
                 ? player.Stick.BladeHandlePosition + Vector3.up * 0.5f
                 : ComputeSpawnInFrontPosition(player);
-            return QueueAreaRegistry.IsInsideArea(spawnPos, kind);
+            return WithinAnyXZ(spawnPos, standCenters, r2);
+        }
+
+        private static bool WithinAnyXZ(Vector3 pos, Vector3[] centers, float radiusSq)
+        {
+            for (int i = 0; i < centers.Length; i++)
+            {
+                float dx = pos.x - centers[i].x;
+                float dz = pos.z - centers[i].z;
+                if (dx * dx + dz * dz <= radiusSq) return true;
+            }
+            return false;
         }
 
         public static void GroundPass(Player player, bool fromFront)
