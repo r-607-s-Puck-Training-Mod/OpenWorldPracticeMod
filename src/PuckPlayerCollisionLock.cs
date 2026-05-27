@@ -222,7 +222,17 @@ namespace MyPuckMod
                     continue;
                 }
 
-                // Not locked yet — apply when puck has left the queue.
+                // Not locked yet — apply the moment the puck leaves its
+                // queue area, regardless of speed.  Collision-untouchable
+                // is intentionally DECOUPLED from the scoring gate: a puck
+                // only has to leave the queue to become body-untouchable
+                // (so nobody can bump it once it's away from the stand),
+                // while whether the throw actually COUNTS is decided
+                // separately by the ShotDetector valid-attempt (speed)
+                // check in each duel's scoring path.  A slow dribble out
+                // is therefore untouchable but won't score — which is
+                // fine, and it means even a gentle throw can't be bumped
+                // after release.
                 if (insideQueue) continue;
 
                 ApplyIgnoreCollisionForAllPlayers(puck);

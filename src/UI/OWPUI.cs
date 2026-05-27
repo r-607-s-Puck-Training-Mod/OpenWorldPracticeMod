@@ -588,15 +588,28 @@ namespace MyPuckMod.UI
             // viewing controls what's visible — covers the case where the
             // admin-status CMM message arrived after the panel was first
             // constructed.  Also picks up any persisted-config changes.
-            LoadRowsFromConfig();
-            BuildSettingsSection();
-            BuildActivitiesSection();
+            // Each section is rebuilt under its own guard so a transient
+            // failure in one (e.g. a section reading state mid-update) leaves
+            // the others intact instead of aborting the whole rebuild and
+            // leaving tabs half-built — the "settings tab sometimes doesn't
+            // load" symptom.  Failures are logged, not swallowed silently.
+            SafeRebuild("binds rows",  LoadRowsFromConfig);
+            SafeRebuild("settings",    BuildSettingsSection);
+            SafeRebuild("activities",  BuildActivitiesSection);
             // Re-rendering the welcome section + footer here lets cross-mod
             // registrations (RegisterFooterButton) that arrived after first
             // CreateUI still appear on the next open without forcing other
             // mods to time their registration before our CreateUI.
-            BuildWelcomeSection();
-            BuildFooter();
+            SafeRebuild("welcome",     BuildWelcomeSection);
+            SafeRebuild("footer",      BuildFooter);
+        }
+
+        // Runs one panel-rebuild step, logging (not swallowing) any failure so
+        // a single section's exception can't cascade into a blank/partial menu.
+        private static void SafeRebuild(string section, Action build)
+        {
+            try { build(); }
+            catch (Exception e) { Debug.LogError("[OWP] UI rebuild '" + section + "' failed: " + e); }
         }
 
         private void HideUI()

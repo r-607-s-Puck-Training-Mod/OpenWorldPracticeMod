@@ -51,7 +51,16 @@ namespace MyPuckMod
     /// </summary>
     public static class SkeeballDuel
     {
-        public const float DurationSeconds       = 180f;   // 3-minute round
+        // Each player gets a fixed number of SHOTS (a shot = a puck thrown
+        // out of the queue with speed, see ShotDetector), instead of a
+        // round timer.  The round ends once every player has used all
+        // their shots.  A shot is consumed on a valid throw, on a
+        // teleport-back of an unresolved throw, or (PvP) on a turn-clock
+        // timeout.
+        public const int   ShotsPerPlayer        = 9;
+        // Brief window after the LAST shot is taken during which in-flight
+        // pucks can still reach a zone and score before the round tallies.
+        public const float ShotDrainGraceSec      = 4f;
         // 1-4 player cap matches the rest of the activity lobbies — solo
         // practice or up to a 4-way duel.
         public const int   MaxPlayers            = 4;
@@ -110,6 +119,10 @@ namespace MyPuckMod
             public ulong  ClientId;
             public string Name;
             public int    Score;
+            // Count of valid thrown shots (puck left the queue area with
+            // speed) this round.  Defines "a shot" for skeeball — used
+            // to drive the PvP turn rollover and available for stats.
+            public int    Shots;
             // Per-hit HUD flash: while ScoreFlashUntilAbs is in the
             // future, BuildPhase replaces the normal line with a
             // colour-coded "+LastScoreEarned → Score" so the player sees
@@ -125,7 +138,9 @@ namespace MyPuckMod
 
         private static readonly Dictionary<ulong, Entry> _players
             = new Dictionary<ulong, Entry>();
-        private static float _roundEndAbs;       // Time.time round timer expiry
+        // Drain deadline — armed (set > 0) once every player is out of
+        // shots; when it elapses the round tallies.  0 = not yet armed.
+        private static float _drainUntilAbs;
         private static float _resultsEndAbs;     // Time.time results-linger expiry
         private static float _nextHudBroadcastAbs;
         // Per-PLAYER score-cooldown table.  Keyed by client id — the
@@ -162,6 +177,21 @@ namespace MyPuckMod
 
         public static bool IsActive => _state != GlobalState.Idle;
         public static bool IsParticipant(ulong clientId) => _players.ContainsKey(clientId);
+
+        /// <summary>
+        /// Turn-immunity collector.  PvP (turn-based): only the active
+        /// turn's player is protected.  Solo / co-op (no rotation):
+        /// everyone is "up", so every participant is protected from
+        /// outside interference.  No-op unless the round is running.
+        /// </summary>
+        public static void CollectProtectedThrowers(System.Collections.Generic.HashSet<ulong> set)
+        {
+            if (set == null || _state != GlobalState.Running) return;
+            if (IsTurnBasedRound && _turnOrder.Count > 0)
+                set.Add(_turnOrder[_currentTurnIdx]);
+            else
+                foreach (var id in _players.Keys) set.Add(id);
+        }
 
         // ── Public API ──────────────────────────────────────────────
 
@@ -218,15 +248,23 @@ namespace MyPuckMod
             // chaining multiple pucks doesn't bypass the rate.
             TeleportParticipants();
 
-            // Mark each participant's puck so PuckPlayerCollisionLock
-            // makes it body-untouchable once it leaves the skeeball
-            // queue area.  Stops bystanders from bumping a rolling
-            // puck into a higher-scoring zone.
+            // Anti-cheese is two layers that share the ShotDetector signal:
+            //   1. Valid-attempt gate (OnPuckHit / TickShotDetection) —
+            //      a zone hit only counts when the puck was thrown out of
+            //      the queue area with speed.
+            //   2. PuckPlayerCollisionLock — once that shot is validated,
+            //      the puck goes body-untouchable so a bystander can't bump
+            //      a rolling puck into a higher-scoring zone.  The lock's
+            //      Tick waits for ShotValid before engaging, so a puck the
+            //      player is still lining up (in the queue) stays normally
+            //      collidable.
+            // Marking here just registers the pucks with the lock;
+            // collisions aren't disabled until a real shot fires.
             PuckPlayerCollisionLock.MarkParticipantsForActivity(
                 MyPuckMod.Lobby.LobbyKind.SkeeballDuel, _players.Keys);
 
             _state               = GlobalState.Running;
-            _roundEndAbs         = Time.time + DurationSeconds;
+            _drainUntilAbs       = 0f;
             // Schedule first throttled broadcast just past now so the
             // direct BroadcastHud below doesn't double-fire next tick.
             _nextHudBroadcastAbs = Time.time + HudBroadcastInterval;
@@ -252,19 +290,19 @@ namespace MyPuckMod
             string opener;
             if (_players.Count == 1)
             {
-                opener = "Skeeball practice. " + Mathf.RoundToInt(DurationSeconds)
-                       + "s. Aim for the green zone!";
+                opener = "Skeeball practice. " + ShotsPerPlayer
+                       + " shots. Aim for the green zone!";
             }
             else if (_mode == SkeeballGameMode.CoOp)
             {
-                opener = "Skeeball CO-OP. " + Mathf.RoundToInt(DurationSeconds)
-                       + "s. Combined team score — go!";
+                opener = "Skeeball CO-OP. " + ShotsPerPlayer
+                       + " shots each. Combined team score — go!";
             }
             else
             {
                 string firstName = _players[_turnOrder[0]].Name;
-                opener = "Skeeball PvP. " + Mathf.RoundToInt(DurationSeconds)
-                       + "s. " + Mathf.RoundToInt(TurnSeconds) + "s per turn. "
+                opener = "Skeeball PvP. " + ShotsPerPlayer + " shots each, "
+                       + Mathf.RoundToInt(TurnSeconds) + "s per turn. "
                        + firstName + " throws first.";
             }
             Announce(opener);
@@ -416,17 +454,19 @@ namespace MyPuckMod
                 return;
             }
 
-            // PvP gate: only the active turn's player can score.  Off-turn
-            // pucks still trigger the zone (we can't prevent throws) but
-            // they're silently dropped — keeps the rotation honest and
-            // prevents a non-active player from racking up points while
-            // waiting their turn.
-            if (IsTurnBasedRound && _turnOrder.Count > 0
-                && _turnOrder[_currentTurnIdx] != ownerId)
+            // Valid-attempt gate.  The puck must have been thrown out of
+            // the queue area with speed (ShotDetector latched ShotValid)
+            // — the anti-cheese that replaces the puck-player collision
+            // lock: a puck nudged or carried into a zone without a real
+            // throw doesn't score.  It also subsumes the old PvP "only
+            // the active player scores" check — TickShotDetection only
+            // latches ShotValid for the active thrower's shot, so an
+            // off-turn puck arrives here unvalidated and is rejected,
+            // even though by now the turn has rolled to the shooter.
+            if (!ShotDetector.IsValidAttempt(puck))
             {
-                Debug.Log("[OWP] SkeeballDuel hit ignored — owner " + ownerId
-                          + " isn't the active turn player ("
-                          + _turnOrder[_currentTurnIdx] + ").");
+                Debug.Log("[OWP] SkeeballDuel hit ignored — puck for owner " + ownerId
+                          + " has no valid thrown attempt (never left the queue with speed).");
                 return;
             }
 
@@ -448,13 +488,12 @@ namespace MyPuckMod
             // up to HudBroadcastInterval (~250 ms) for the next throttle.
             _nextHudBroadcastAbs = 0f;
 
-            // PvP turn rotation: scoring ends the turn early.  Rewards
-            // accurate throws with more turns in the round (a slow
-            // thrower burns the full 10s; a fast scorer cycles in
-            // seconds).  The per-player cooldown above stops the same
-            // hit from cycling turns multiple times via re-fired
-            // OnTriggerEnter callbacks.
-            if (IsTurnBasedRound) AdvanceTurn(now);
+            // PvP turn rotation is driven by TickShotDetection (the turn
+            // ends the moment the active player THROWS), not by scoring —
+            // so there's no AdvanceTurn here.  By the time a puck reaches
+            // a zone the turn has usually already rolled to the shooter,
+            // and the puck still scores for its owner via the ShotValid
+            // gate above.
         }
 
         // ── Update loop ─────────────────────────────────────────────
@@ -498,17 +537,37 @@ namespace MyPuckMod
                     _nextHudBroadcastAbs  = 0f;
                 }
 
-                if (now >= _roundEndAbs)
-                {
-                    EndRound();
-                    return;
-                }
+                // Detect valid shots (puck thrown out of the queue with
+                // speed).  This both latches ShotValid for scoring and,
+                // in PvP, ends the active player's turn the moment they
+                // take their shot.
+                TickShotDetection();
 
-                // PvP shot-clock expiry — turn rolls over even if the
-                // active player hasn't scored.  Force-pushes the HUD
-                // so the new turn indicator lands the same frame.
+                // PvP shot-clock expiry — the active player didn't throw
+                // in time, so that shot is FORFEITED (counts toward their
+                // total) and the turn rolls over.  Forfeiting on timeout
+                // is what guarantees the round always reaches the
+                // all-players-done end state instead of stalling on an
+                // afk thrower.
                 if (IsTurnBasedRound && now >= _turnEndAbs)
-                    AdvanceTurn(now);
+                    ForfeitActiveTurnShot(now);
+
+                // End condition: every player has used all their shots.
+                // Arm a short drain window first so a still-rolling final
+                // puck can reach a zone and score before we tally.
+                if (AllPlayersOutOfShots())
+                {
+                    if (_drainUntilAbs <= 0f)
+                    {
+                        _drainUntilAbs = now + ShotDrainGraceSec;
+                        _nextHudBroadcastAbs = 0f;
+                    }
+                    else if (now >= _drainUntilAbs)
+                    {
+                        EndRound();
+                        return;
+                    }
+                }
 
                 BroadcastHudThrottled(now);
                 return;
@@ -523,17 +582,96 @@ namespace MyPuckMod
 
         // ── Internals ───────────────────────────────────────────────
 
-        // Roll the PvP rotation forward.  Resets the shot clock and
-        // forces an immediate HUD push so the new turn indicator lands
-        // the same tick.  No-op for empty / single-entry orders (which
-        // shouldn't happen in PvP mode, but defended against because
-        // OnClientDisconnect can drain the list).
+        // Roll the PvP rotation forward to the next player who still has
+        // shots left.  Resets the shot clock and forces an immediate HUD
+        // push so the new turn indicator lands the same tick.  If nobody
+        // has shots remaining the index is left as-is — the
+        // AllPlayersOutOfShots drain in Update_Server takes over and ends
+        // the round.  No-op for empty / single-entry orders (defended
+        // against because OnClientDisconnect can drain the list).
         private static void AdvanceTurn(float now)
         {
             if (_turnOrder.Count <= 0) return;
-            _currentTurnIdx = (_currentTurnIdx + 1) % _turnOrder.Count;
-            _turnEndAbs     = now + TurnSeconds;
+            for (int i = 0; i < _turnOrder.Count; i++)
+            {
+                _currentTurnIdx = (_currentTurnIdx + 1) % _turnOrder.Count;
+                if (_players.TryGetValue(_turnOrder[_currentTurnIdx], out var e)
+                    && e.Shots < ShotsPerPlayer)
+                {
+                    _turnEndAbs          = now + TurnSeconds;
+                    _nextHudBroadcastAbs = 0f;
+                    return;
+                }
+            }
+            // Everyone's out of shots — let the round-end drain handle it.
             _nextHudBroadcastAbs = 0f;
+        }
+
+        // PvP shot-clock timeout: the active player didn't throw, so burn
+        // one of their shots (forfeit) and advance.  Keeps the round
+        // progressing toward the all-done end state even if a player
+        // stands idle on their turn.
+        private static void ForfeitActiveTurnShot(float now)
+        {
+            if (_turnOrder.Count > 0
+                && _players.TryGetValue(_turnOrder[_currentTurnIdx], out var e)
+                && e.Shots < ShotsPerPlayer)
+            {
+                e.Shots++;
+                Debug.Log("[OWP] SkeeballDuel — " + e.Name + " ran out the shot clock; shot "
+                          + e.Shots + "/" + ShotsPerPlayer + " forfeited.");
+                AdvanceTurn(now);
+                return;
+            }
+            // Active slot has no shots left to burn — everyone's done and
+            // the end-of-round drain is running.  Push the clock out so
+            // this timeout doesn't re-fire every frame during the drain.
+            _turnEndAbs = now + TurnSeconds;
+        }
+
+        // True once every participant has used all ShotsPerPlayer shots.
+        private static bool AllPlayersOutOfShots()
+        {
+            if (_players.Count == 0) return false;
+            foreach (var e in _players.Values)
+                if (e.Shots < ShotsPerPlayer) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Handle a participant's /owp_spawn during a skeeball round.
+        /// Mirrors the darts spawn handler's out-of-queue behaviour: if
+        /// the player has wandered outside the queue area, drop the puck
+        /// back at the lane stand (inside the queue) so their next throw
+        /// is a normal valid attempt instead of a wasted out-of-bounds
+        /// puck.  Inside the queue, spawn in front as usual.  No
+        /// teleport-back MISS bookkeeping is needed here — a skeeball shot
+        /// is counted the instant the puck leaves the queue, so a puck
+        /// teleported back was already tallied (and yanking it out of
+        /// flight simply forfeits its score).
+        /// </summary>
+        public static bool HandleSpawnRequest(Player player, bool overStick)
+        {
+            if (!NetworkRoles.IsServer || player == null) return false;
+            if (_state != GlobalState.Running || !_players.ContainsKey(player.OwnerClientId))
+                return false;
+
+            // Spawn a FRESH puck rather than teleporting the old one, so
+            // tracking state resets cleanly.  A skeeball shot is counted
+            // the instant the puck leaves the queue, so despawning a
+            // still-rolling shot here just forfeits its score — the shot
+            // already counted toward the player's total.  EnsurePuckFor
+            // (inside the spawn calls) re-marks the fresh puck for the
+            // collision lock.
+            PerPlayerConfigManager.DespawnPuckFor(player.OwnerClientId);
+
+            bool inside = PerPlayerConfigManager.IsSpawnFullyInQueue(
+                player, MyPuckMod.Lobby.LobbyKind.SkeeballDuel, overStick);
+            if (inside) return PerPlayerConfigManager.SpawnInFront(player, overStick);
+
+            PerPlayerConfigManager.TeleportPuck(player,
+                ActivityTeleports.Skeeball_Body + Vector3.up * 0.5f, Vector3.zero, Vector3.zero);
+            return true;
         }
 
         private static void TeleportParticipants()
@@ -549,9 +687,9 @@ namespace MyPuckMod
         }
 
         /// <summary>
-        /// Round timer hit zero — announce the leaderboard, enter the
-        /// results-linger phase, then FinalizeDuel takes over when the
-        /// linger expires.
+        /// Every player has spent their shots (and the drain grace has
+        /// elapsed) — announce the leaderboard, enter the results-linger
+        /// phase, then FinalizeDuel takes over when the linger expires.
         /// </summary>
         private static void EndRound()
         {
@@ -643,12 +781,9 @@ namespace MyPuckMod
             try { OpenWorldNetworkSync.SetActivityActive(MyPuckMod.Lobby.LobbyKind.SkeeballDuel, false); } catch { }
             try { MyPuckMod.Lobby.ActivityLobby.OnActivityEnded(MyPuckMod.Lobby.LobbyKind.SkeeballDuel); } catch { }
 
-            // Drop the activity-kind mark on any pucks still tracked
-            // for skeeball.  The lock itself stays (the puck's
-            // colliders are still ignored vs every body) — the
-            // participant's puck will respawn fresh on the next
-            // /owp_spawn, which is the cleanest way to restore
-            // body-puck collisions without per-pair restoration.
+            // Drop the activity mark + re-enable body collisions on any
+            // skeeball pucks still locked, so a participant's puck is
+            // normally collidable again on the open rink after the round.
             PuckPlayerCollisionLock.ClearForKind(MyPuckMod.Lobby.LobbyKind.SkeeballDuel);
 
             _players.Clear();
@@ -658,7 +793,7 @@ namespace MyPuckMod
             _turnEndAbs           = 0f;
             _mode                 = SkeeballGameMode.PvP;   // default for the next round's chat-cmd path
             _state                = GlobalState.Idle;
-            _roundEndAbs          = 0f;
+            _drainUntilAbs        = 0f;
             _resultsEndAbs        = 0f;
             _outOfAreaCancelAtAbs = 0f;
         }
@@ -689,6 +824,73 @@ namespace MyPuckMod
             return resolvable > 0;
         }
 
+        /// <summary>
+        /// Per-frame: latch <see cref="PuckExtras.ShotValid"/> on any
+        /// participant puck just thrown out of the skeeball queue area
+        /// with speed (see <see cref="ShotDetector"/>), and drive the
+        /// PvP turn rollover.
+        ///
+        ///   * Solo / Co-op (free-form): every shot is accepted — the
+        ///     flag simply gates scoring in <see cref="OnPuckHit"/>.
+        ///   * PvP (turn-based): only the ACTIVE player's shot is
+        ///     accepted; an off-turn throw is vetoed (ShotValid stays
+        ///     false so it can't score) and the turn does NOT advance.
+        ///     Taking your shot ends your turn immediately — the puck
+        ///     keeps rolling and still scores for you when it reaches a
+        ///     zone, because OnPuckHit now gates on ShotValid rather than
+        ///     on whose turn it currently is.
+        /// </summary>
+        private static void TickShotDetection()
+        {
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) return;
+            float now = Time.time;
+            bool turnBased = IsTurnBasedRound;
+            ulong activeId = (turnBased && _turnOrder.Count > 0)
+                ? _turnOrder[_currentTurnIdx] : 0;
+
+            foreach (var entry in _players.Values)
+            {
+                Player p = pm.GetPlayerByClientId(entry.ClientId);
+                if (p == null) continue;
+                var puck = PerPlayerConfigManager.TryGetPuck(p);
+                if (puck == null) continue;
+                if (!ShotDetector.JustLeftQueueWithSpeed(puck, MyPuckMod.Lobby.LobbyKind.SkeeballDuel))
+                    continue;
+
+                // Shot cap — a player who's used all their shots can't
+                // take more.  PvP is already protected by AdvanceTurn
+                // skipping finished players, but solo / co-op have no turn
+                // rotation, so without this guard a finished player could
+                // keep throwing (and scoring) during the end-of-round
+                // drain window and push Shots past the cap.
+                if (entry.Shots >= ShotsPerPlayer) continue;
+
+                // PvP off-turn veto — only the active player's throw is a
+                // shot; everyone else's puck stays unvalidated so it
+                // can't score out of turn.
+                if (turnBased && entry.ClientId != activeId)
+                {
+                    Debug.Log("[OWP] SkeeballDuel — ignoring off-turn throw by " + entry.Name + ".");
+                    continue;
+                }
+
+                ShotDetector.Accept(puck);
+                entry.Shots++;
+                Debug.Log("[OWP] SkeeballDuel — shot " + entry.Shots + " registered for "
+                          + entry.Name + (turnBased ? " (turn ends)." : "."));
+
+                // Turn ends on the taken shot in PvP.  Advance and stop
+                // for this frame so the freshly-active player isn't also
+                // processed against the now-stale activeId snapshot.
+                if (turnBased)
+                {
+                    AdvanceTurn(now);
+                    return;
+                }
+            }
+        }
+
         // ── HUD broadcast ───────────────────────────────────────────
 
         private static void BroadcastHudThrottled(float now)
@@ -702,37 +904,31 @@ namespace MyPuckMod
         {
             Entry leader = ResolveLeader();
             bool multi = _players.Count > 1;
-            // Right-hand time slot.  Running shows the round timer
-            // (FormatTime → MM:SS).  PvP overlays the per-turn shot
-            // clock so the active player always knows what they're
-            // working with; co-op / solo / ending fall through to the
-            // round clock or the FINAL marker.
-            string timeText;
-            if (_state == GlobalState.Running)
-            {
-                if (IsTurnBasedRound)
-                {
-                    int turnSecs = Mathf.CeilToInt(Mathf.Max(0f, _turnEndAbs - now));
-                    int roundSecs = Mathf.CeilToInt(Mathf.Max(0f, _roundEndAbs - now));
-                    timeText = turnSecs + "s · " + FormatTime(roundSecs);
-                }
-                else
-                {
-                    timeText = FormatTime(Mathf.Max(0f, _roundEndAbs - now));
-                }
-            }
-            else
-            {
-                // Match the darts + curling ending label so all three
-                // games' results banner reads identically: "FINAL · Xs"
-                // with the countdown to teardown.
-                int secs = Mathf.CeilToInt(Mathf.Max(0f, _resultsEndAbs - now));
-                timeText = "FINAL · " + secs + "s";
-            }
+            bool ending = _state == GlobalState.Ending;
+            // Match the darts + curling ending label so all three games'
+            // results banner reads identically: "FINAL · Xs".
+            int endingSecs = ending ? Mathf.CeilToInt(Mathf.Max(0f, _resultsEndAbs - now)) : 0;
+            int turnSecs   = (!ending && IsTurnBasedRound)
+                ? Mathf.CeilToInt(Mathf.Max(0f, _turnEndAbs - now)) : 0;
 
             foreach (var entry in _players.Values)
             {
                 string phase = BuildPhase(entry, leader, multi);
+                // Right-hand slot now shows SHOTS remaining for this
+                // viewer (the round is shot-limited, not timed).  PvP also
+                // surfaces the active player's per-turn clock seconds.
+                string timeText;
+                if (ending)
+                {
+                    timeText = "FINAL · " + endingSecs + "s";
+                }
+                else
+                {
+                    int shotsLeft = Mathf.Max(0, ShotsPerPlayer - entry.Shots);
+                    timeText = IsTurnBasedRound
+                        ? shotsLeft + " left · " + turnSecs + "s"
+                        : shotsLeft + " shots left";
+                }
                 try { OpenWorldNetworkSync.SendScoreActivityToClient(entry.ClientId, phase, timeText); }
                 catch { }
             }
@@ -915,15 +1111,6 @@ namespace MyPuckMod
                 parts.Add(seg);
             }
             return string.Join(" · ", parts);
-        }
-
-        private static string FormatTime(float seconds)
-        {
-            if (seconds < 0f) seconds = 0f;
-            int total = Mathf.CeilToInt(seconds);
-            int mm = total / 60;
-            int ss = total % 60;
-            return mm.ToString("D2") + ":" + ss.ToString("D2");
         }
 
         // ── Chat helpers ────────────────────────────────────────────

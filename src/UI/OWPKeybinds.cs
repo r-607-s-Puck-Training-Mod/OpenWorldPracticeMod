@@ -248,8 +248,32 @@ namespace MyPuckMod.UI
         {
             var tmp = path + ".tmp";
             File.WriteAllText(tmp, content);
-            if (File.Exists(path)) File.Replace(tmp, path, null);
-            else File.Move(tmp, path);
+
+            // File.Replace / File.Move can throw a transient IOException on
+            // Windows when an antivirus scanner or the search indexer briefly
+            // holds a handle to the target file.  Swallowing that (as the
+            // SaveConfig catch did) silently drops the user's change, so the
+            // setting "resets" on the next launch.  Retry a few times to clear
+            // the transient lock; if it still won't swap, fall back to a direct
+            // in-place write so the value is persisted rather than lost.
+            const int attempts = 3;
+            for (int i = 0; i < attempts; i++)
+            {
+                try
+                {
+                    if (File.Exists(path)) File.Replace(tmp, path, null);
+                    else File.Move(tmp, path);
+                    return;
+                }
+                catch (IOException) when (i < attempts - 1)
+                {
+                    System.Threading.Thread.Sleep(30);
+                }
+            }
+
+            // Last resort: non-atomic overwrite, then clean up the temp file.
+            File.WriteAllText(path, content);
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best effort */ }
         }
 
         public static void RebuildLookups()

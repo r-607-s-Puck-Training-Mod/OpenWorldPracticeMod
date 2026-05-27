@@ -179,6 +179,34 @@ namespace MyPuckMod
                 Debug.LogWarning("[OWP] PuckPlayerCollisionLock.ApplyToNewBody failed: " + ex.Message);
             }
 
+            // Re-assert THIS client's saved config preset whenever our own
+            // avatar spawns.  Starting a fresh match / re-entering the world
+            // can reuse the same NetworkManager: that fires
+            // Event_Everyone_OnPlayerRemoved for the previous Player object
+            // (which runs _configPresets.Remove) while ModPresence stays
+            // Active, so Activate()'s one-time join push never re-runs and
+            // the next puck spawns Vanilla even though the panel still shows
+            // the chosen preset.  Re-pushing here keeps the preset alive
+            // across session re-inits.  No-op on Vanilla (the helper
+            // self-gates) and on non-modded servers.  Host short-circuits to
+            // a local SetPreset; pure clients send over CMM.  Runs BEFORE the
+            // server-only gate so pure clients re-push too, and the 5-frame
+            // settle in EnsurePuckForAfterSettle means the host's synchronous
+            // SetPreset lands before the puck spawns.
+            try
+            {
+                var nm = NetworkManager.Singleton;
+                if (ModPresence.Active && nm != null && body.OwnerClientId == nm.LocalClientId)
+                {
+                    OpenWorldNetworkSync.SendOwnCustomConfigIfActive();
+                    OpenWorldNetworkSync.SendOwnConfigPresetIfNotVanilla();
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] Local config preset re-push on body spawn failed: " + ex.Message);
+            }
+
             if (!NetworkRoles.IsServer) return;
 
             // PlayerBody.Player is set by the time this event fires (game wires
@@ -922,6 +950,32 @@ namespace MyPuckMod
                       + pb.position.y.ToString("0.00")
                       + " → spawn.y=" + spawnPos.y.ToString("0.00"));
             return spawnPos;
+        }
+
+        /// <summary>
+        /// True only if the player's BODY, their STICK BLADE, and the
+        /// position a puck would actually SPAWN at are ALL inside
+        /// <paramref name="kind"/>'s queue area.  The activity spawn
+        /// handlers use this to decide between spawning the puck in front
+        /// (everything's in the queue) and repositioning it to the throw
+        /// stand (anything pokes outside) — so a player reaching their
+        /// blade out of the queue, or whose spawn would land outside,
+        /// gets a clean stand placement instead of an out-of-bounds puck.
+        /// </summary>
+        public static bool IsSpawnFullyInQueue(Player player, MyPuckMod.Lobby.LobbyKind kind, bool overStick)
+        {
+            if (player == null || player.PlayerBody == null) return false;
+            if (!QueueAreaRegistry.IsInsideArea(player.PlayerBody.transform.position, kind))
+                return false;
+            // Stick blade — where the player's reaching.
+            if (player.Stick != null
+                && !QueueAreaRegistry.IsInsideArea(player.Stick.BladeHandlePosition, kind))
+                return false;
+            // The exact position SpawnInFront would drop the puck.
+            Vector3 spawnPos = (overStick && player.Stick != null)
+                ? player.Stick.BladeHandlePosition + Vector3.up * 0.5f
+                : ComputeSpawnInFrontPosition(player);
+            return QueueAreaRegistry.IsInsideArea(spawnPos, kind);
         }
 
         public static void GroundPass(Player player, bool fromFront)

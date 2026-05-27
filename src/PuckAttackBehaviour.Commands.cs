@@ -397,18 +397,32 @@ CTRL+CapsLock - Teleport to Spawn Point
                 case "/owp_spawn":
                 {
                     bool overStick = parts.Length > 1 && string.Equals(parts[1], "stick", System.StringComparison.OrdinalIgnoreCase);
-                    // In an active darts duel, defer the actual
-                    // teleport by 1s — gives the in-flight dart time
-                    // to land or pass the board before the puck warps
-                    // back to the throw spot.  Without the delay,
-                    // pressing the spawn key mid-flight instantly
-                    // teleported the puck and the previous throw
-                    // never resolved.
+                    // Darts / skeeball participants route through their own
+                    // duel spawn handler: it counts a teleport-back on an
+                    // unresolved throw as a MISS, repositions an
+                    // out-of-queue spawn to the throw spot, and re-arms the
+                    // shot gate.  No deferred delay any more — the
+                    // teleport-back-as-MISS removes the need to wait for the
+                    // in-flight dart to resolve before warping the puck.
                     if (DartsDuel.IsActive && DartsDuel.IsParticipant(clientId))
                     {
-                        var inst2 = Instance;
-                        if (inst2 != null && inst2.isActiveAndEnabled)
-                            inst2.StartCoroutine(inst2.DeferredSpawnInFront(player, overStick));
+                        if (DartsDuel.HandleSpawnRequest(player, overStick))
+                            feedback = "Puck spawned";   // same text whether or not over-stick is set
+                        break;
+                    }
+                    if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(clientId))
+                    {
+                        if (SkeeballDuel.HandleSpawnRequest(player, overStick))
+                            feedback = "Puck spawned";   // same text whether or not over-stick is set
+                        break;
+                    }
+                    // Curling: /owp_spawn is a do-over of your un-thrown
+                    // stone only (controller still auto-spawns + manages
+                    // the rotation).  No-op once you've released it.
+                    if (CurlingDuel.IsActive && CurlingDuel.IsParticipant(clientId))
+                    {
+                        if (CurlingDuel.HandleSpawnRequest(player))
+                            feedback = "Stone reset";
                         break;
                     }
                     // Only echo "Puck spawned" when SpawnInFront actually
@@ -420,7 +434,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                     bool spawned = PerPlayerConfigManager.SpawnInFront(player, overStick);
                     if (spawned)
                     {
-                        feedback = overStick ? "Puck spawned over stick" : "Puck spawned";
+                        feedback = "Puck spawned";   // same text whether or not over-stick is set
                         // If this player has an active target session, count
                         // the manual spawn toward their session puck-spawn tally
                         // so the end-of-session report reflects total activity.
@@ -526,7 +540,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                 case "/owp_skeeball_cancel":
                     // Same shape as the time-trial cancel — participant
                     // or admin can stop an in-flight skeeball duel
-                    // (otherwise it just times out at DurationSeconds).
+                    // (otherwise it runs until everyone's shots are spent).
                     SkeeballDuel.Cancel(clientId);
                     break;
                 case "/owp_curling_cancel":

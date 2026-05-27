@@ -1836,6 +1836,12 @@ namespace MyPuckMod
                 // to be despawned and per-participant PuckScale snapshots
                 // restored before the open-world world tears down.
                 try { CurlingDuel.ForceCancel(); } catch { }
+                // Explicitly drop any active-thrower turn immunity so no
+                // body-pass-through leaks past teardown if Update stops
+                // before the next (empty-set) TurnImmunity.Tick.  The
+                // force-cancels above already restored the puck-side via
+                // each activity's ClearForKind.
+                try { TurnImmunity.Clear(); } catch { }
 
                 // Re-enable the rink colliders we disabled in
                 // SpawnOpenWorldServerSide (Boards/Ice/Goal layers via

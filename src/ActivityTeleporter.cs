@@ -81,6 +81,11 @@ namespace MyPuckMod
             // location — without this, a previously-spawned puck stays
             // at the player's old position (often kilometres away).
             PerPlayerConfigManager.SpawnInFront(player);
+            // Player just teleported — brief stick-collision grace on the
+            // refreshed puck so the body + stick snapping to the new spot
+            // can't register a spurious touch.  (Manual /owp_spawn does
+            // NOT get this; only a player teleport.)
+            PuckStickGrace.Apply(PerPlayerConfigManager.TryGetPuck(player), PuckStickGrace.DefaultSeconds);
         }
 
         // Walk the slot list in order, return the first slot with no

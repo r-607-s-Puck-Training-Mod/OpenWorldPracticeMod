@@ -463,6 +463,11 @@ namespace MyPuckMod
             }
         }
 
+        // Scratch set reused each frame to collect the active throwers
+        // for TurnImmunity without per-frame allocation.
+        private readonly System.Collections.Generic.HashSet<ulong> _turnImmunityScratch
+            = new System.Collections.Generic.HashSet<ulong>();
+
         void Update()
         {
             // CMM may not be available until NetworkManager is up — keep
@@ -517,6 +522,21 @@ namespace MyPuckMod
                 // in the rotation just stalls the activity waiting for
                 // input they can't produce.  Throttled to ~2 Hz.
                 TickSpectatorChecks();
+
+                // Active-thrower turn immunity: collect whose turn it is
+                // across the running activities (darts / skeeball /
+                // curling — NOT time trial) and make their body + puck
+                // untouchable by everyone else so nobody can interfere
+                // with their throw.  Runs every frame (empty set restores
+                // normal collisions) and BEFORE the puck lock below, which
+                // takes ownership of puck-vs-ALL once a puck leaves its
+                // queue.
+                _turnImmunityScratch.Clear();
+                DartsDuel.CollectProtectedThrowers(_turnImmunityScratch);
+                SkeeballDuel.CollectProtectedThrowers(_turnImmunityScratch);
+                CurlingDuel.CollectProtectedThrowers(_turnImmunityScratch);
+                TurnImmunity.Tick(_turnImmunityScratch);
+
                 // Per-frame check: any activity puck that has left its
                 // queue area becomes body-untouchable for every player
                 // on the server.  Stops bystanders (or the thrower's
@@ -848,52 +868,5 @@ namespace MyPuckMod
             SpawnPuckInFront();
         }
 
-        /// <summary>
-        /// Deferred /owp_spawn used during an active darts duel.
-        /// Pressing the spawn key starts a 1-second timer; if a second
-        /// press arrives while a deferred spawn is already pending for
-        /// the same player, the second press is silently dropped.
-        /// After the timer fires, calls
-        /// <see cref="Net.PerPlayerConfigManager.SpawnInFront"/> and
-        /// stamps <see cref="DartsDuel.NoteSpawn"/> so the
-        /// miss-counted flag clears for the next throw.
-        /// </summary>
-        internal IEnumerator DeferredSpawnInFront(Player player, bool overStick)
-        {
-            if (player == null) yield break;
-            ulong clientId = player.OwnerClientId;
-            if (_pendingDartsSpawn.Contains(clientId)) yield break;
-            _pendingDartsSpawn.Add(clientId);
-
-            yield return new WaitForSeconds(DartsSpawnDelaySec);
-            _pendingDartsSpawn.Remove(clientId);
-
-            // Bail if state changed during the delay — duel ended,
-            // player disconnected / went spectator, etc.
-            if (player == null || player.PlayerBody == null) yield break;
-            if (!DartsDuel.IsActive) yield break;
-            if (!DartsDuel.IsParticipant(clientId)) yield break;
-
-            bool spawned = PerPlayerConfigManager.SpawnInFront(player, overStick);
-            if (spawned)
-            {
-                DartsDuel.NoteSpawn(clientId);
-                // Mirror the immediate /owp_spawn feedback so the
-                // deferred path doesn't go silent — without this the
-                // player presses spawn and 0.5 s later the puck just
-                // appears with no chat confirmation.
-                SendOwpFeedbackPublic(overStick ? "Puck spawned over stick" : "Puck spawned", clientId);
-            }
-        }
-
-        // 0.5-second deferred-spawn window during darts.  Long enough
-        // for a fast throw to land or pass the board before the puck
-        // teleports back; short enough that the player isn't waiting
-        // long between attempts.  Per-throw user-tunable.
-        private const float DartsSpawnDelaySec = 0.5f;
-        // Active deferred-spawn ids so a second press during the wait
-        // window doesn't queue another timer for the same player.
-        private readonly System.Collections.Generic.HashSet<ulong> _pendingDartsSpawn
-            = new System.Collections.Generic.HashSet<ulong>();
     }
 }

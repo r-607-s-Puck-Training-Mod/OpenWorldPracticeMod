@@ -176,6 +176,11 @@ namespace MyPuckMod
             // queue by definition of how stones are spawned, and the
             // released-stone rule subsumes the chase-and-tap exploit.
             public float  InvalidFlashUntilAbs;
+            // Separate flash window for a stone that fell off the platform
+            // — distinct from InvalidFlashUntilAbs so the HUD shows an
+            // "off the sheet" message instead of the (wrong) "touched
+            // after release" invalid-touch text.
+            public float  FellOffFlashUntilAbs;
         }
 
         private static readonly Dictionary<ulong, Entry> _players = new Dictionary<ulong, Entry>();
@@ -227,11 +232,40 @@ namespace MyPuckMod
         // drain pattern keeps the contact path side-effect-free w.r.t.
         // state-machine mutation.
         private static bool _advanceQueued;
+        // Set alongside _advanceQueued when the queued advance is because
+        // the stone FELL OFF the platform (not a post-release touch), so
+        // the drain reports the right reason instead of "invalid touch".
+        private static bool _advanceFellOff;
         // (Snapshot dicts removed alongside SnapshotAndForceScales —
         // see the comment on the removed method for why.)
 
         public static bool IsActive => _state != GlobalState.Idle;
         public static bool IsParticipant(ulong clientId) => _players.ContainsKey(clientId);
+
+        /// <summary>
+        /// Turn-immunity collector: add the active thrower so their body +
+        /// stone become untouchable by everyone else during their turn.
+        /// Only while Running (no active thrower during Settling/Ending).
+        /// </summary>
+        public static void CollectProtectedThrowers(System.Collections.Generic.HashSet<ulong> set)
+        {
+            if (set == null || _state != GlobalState.Running) return;
+            if (_throwOrder.Count == 0) return;
+            set.Add(_throwOrder[_throwOrderIdx]);
+        }
+
+        /// <summary>
+        /// The current thrower's active stone IF <paramref name="clientId"/>
+        /// is that thrower — used by <see cref="TurnImmunity"/> to protect
+        /// the stone, since curling stones bypass the per-player puck
+        /// registry (so TryGetPuck can't find them).  Null otherwise.
+        /// </summary>
+        public static Puck GetActiveStoneIfThrower(ulong clientId)
+        {
+            if (_state != GlobalState.Running || _throwOrder.Count == 0) return null;
+            if (_throwOrder[_throwOrderIdx] != clientId) return null;
+            return _activeStone;
+        }
 
         /// <summary>
         /// True while the round controller is in a state where stones
@@ -394,6 +428,52 @@ namespace MyPuckMod
             if (_state == GlobalState.Idle) return;
             Announce("Curling minigame cancelled (world teardown).");
             FinalizeDuel();
+        }
+
+        /// <summary>
+        /// Player-initiated /owp_spawn during curling — a DO-OVER of the
+        /// active thrower's UN-THROWN stone only.  If it's your turn and
+        /// your stone is still sitting at the stand (not yet released),
+        /// the stone is despawned and a fresh one spawned, at no throw
+        /// cost.  Once you've RELEASED a stone (it has left the queue),
+        /// this is a no-op — the alternating rotation, auto-spawn, and
+        /// house scoring all stay exactly as they were.  Routed from the
+        /// /owp_spawn command handler; returns true if a stone was
+        /// re-spawned.
+        /// </summary>
+        public static bool HandleSpawnRequest(Player player)
+        {
+            if (!NetworkRoles.IsServer || player == null) return false;
+            if (_state != GlobalState.Running) return false;
+            ulong clientId = player.OwnerClientId;
+            // Only the active thrower, and only before they've released.
+            if (_throwOrder.Count == 0 || _throwOrder[_throwOrderIdx] != clientId) return false;
+            if (_activeStone == null) return false;
+            if (!_players.TryGetValue(clientId, out var entry)) return false;
+            var extras = _activeStone.GetComponent<PuckExtras>();
+            if (extras != null && extras.Released)
+            {
+                Feedback(clientId, "Can't reset — your stone's already away.");
+                return false;
+            }
+
+            // Drop the un-thrown stone from the per-stone maps + despawn
+            // it, refund the throw it consumed on spawn, then spawn a
+            // fresh stone (which re-consumes the throw) — net zero throw
+            // cost, so a do-over doesn't burn one of your 4.
+            Puck old = _activeStone;
+            _roundPucks.Remove(old);
+            _stoneThrower.Remove(old);
+            _stoneRestStartAbs.Remove(old);
+            _activeStone = null;
+            entry.ThrowsRemaining++;
+            try { TryDespawnPuck(old); }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] CurlingDuel do-over despawn failed: " + ex.Message); }
+
+            SpawnStoneForActiveThrower();
+            _nextHudBroadcastAbs = 0f;
+            return true;
         }
 
         public static void OnClientDisconnect(ulong clientId)
@@ -594,7 +674,9 @@ namespace MyPuckMod
             if (_advanceQueued)
             {
                 _advanceQueued = false;
-                CaptureLastShotInfo(/*invalidated*/true, Vector3.zero, now);
+                bool fellOff = _advanceFellOff;
+                _advanceFellOff = false;
+                CaptureLastShotInfo(/*invalidated*/!fellOff, fellOff, Vector3.zero, now);
                 AdvanceThrower();
                 return;
             }
@@ -630,7 +712,7 @@ namespace MyPuckMod
                     _stoneRestStartAbs.Remove(stale);
                     _stoneThrower.Remove(stale);
                     _activeStone = null;
-                    CaptureLastShotInfo(/*invalidated*/true, Vector3.zero, now);
+                    CaptureLastShotInfo(/*invalidated*/true, /*fellOff*/false, Vector3.zero, now);
                     try { TryDespawnPuck(stale); }
                     catch (System.Exception ex)
                     { Debug.LogWarning("[OWP] CurlingDuel shot-clock despawn failed: " + ex.Message); }
@@ -657,7 +739,7 @@ namespace MyPuckMod
             // _activeStone in AdvanceThrower — between-attempt feedback
             // line + chat announcement so players see what their throw
             // actually did (in-house at X.X m, out of house, etc.).
-            CaptureLastShotInfo(/*invalidated*/false, _activeStone.Rigidbody.position, now);
+            CaptureLastShotInfo(/*invalidated*/false, /*fellOff*/false, _activeStone.Rigidbody.position, now);
 
             // Active stone settled → advance.  If the current thrower is
             // out of throws (this WAS their 4th), the rotation handles
@@ -674,7 +756,7 @@ namespace MyPuckMod
         /// Distance is XZ to the button.  Invalidated stones get a
         /// dedicated INVALID message rather than a distance readout.
         /// </summary>
-        private static void CaptureLastShotInfo(bool invalidated, Vector3 stonePos, float now)
+        private static void CaptureLastShotInfo(bool invalidated, bool fellOff, Vector3 stonePos, float now)
         {
             if (_throwOrder.Count == 0) return;
             ulong throwerId = _throwOrder[_throwOrderIdx];
@@ -682,7 +764,12 @@ namespace MyPuckMod
             string viewerName = (_format == Format.Solo) ? "YOUR" : (name + "'s");
 
             string info;
-            if (invalidated)
+            if (fellOff)
+            {
+                info = "<color=#FF5252>" + viewerName + " stone OFF THE SHEET</color>";
+                Announce(name + "'s stone fell off the sheet — throw lost.");
+            }
+            else if (invalidated)
             {
                 info = "<color=#FF5252>" + viewerName + " stone INVALID</color>";
                 Announce(name + "'s stone was invalidated (touched after release).");
@@ -1008,7 +1095,7 @@ namespace MyPuckMod
             if (_stoneThrower.TryGetValue(stone, out var throwerId)
                 && _players.TryGetValue(throwerId, out var thrower))
             {
-                thrower.InvalidFlashUntilAbs = now + InvalidFlashSec;
+                thrower.FellOffFlashUntilAbs = now + InvalidFlashSec;
                 Debug.Log("[OWP] CurlingDuel — stone fell off the platform "
                           + "(thrower=" + thrower.Name + ") — despawning.");
             }
@@ -1025,6 +1112,7 @@ namespace MyPuckMod
             {
                 _activeStone   = null;
                 _advanceQueued = true;
+                _advanceFellOff = true;
             }
             try { TryDespawnPuck(stone); }
             catch (System.Exception ex)
@@ -1408,6 +1496,7 @@ namespace MyPuckMod
             _lastShotInfo              = null;
             _lastShotInfoUntilAbs      = 0f;
             _advanceQueued             = false;
+            _advanceFellOff            = false;
         }
 
         private static void CleanupRoundPucks()
@@ -1616,6 +1705,11 @@ namespace MyPuckMod
                 if (secs < 0) secs = 0;
                 return "<color=#FF5252>RETURN TO AREA · " + secs + "s</color>";
             }
+
+            // Fell-off-the-sheet flash for this viewer (checked before the
+            // invalid-touch flash so a fall-off reports the right reason).
+            if (now < self.FellOffFlashUntilAbs)
+                return "<color=#FF5252>STONE OFF THE SHEET — throw lost</color>";
 
             // Invalid-touch flash for this viewer.
             if (now < self.InvalidFlashUntilAbs)

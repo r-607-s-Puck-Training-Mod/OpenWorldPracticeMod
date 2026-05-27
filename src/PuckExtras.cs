@@ -95,6 +95,24 @@ namespace MyPuckMod
         public byte ActivityKindByte;
         public bool LockedFromPlayers;
 
+        // ── Valid-attempt / shot tracking (darts + skeeball) ────────────
+        // Server-side.  Maintained by ShotDetector as the anti-cheese for
+        // darts/skeeball in place of the PuckPlayerCollisionLock (curling
+        // still uses the lock).  A scoring or miss event only counts if
+        // ShotValid is latched — i.e. the puck crossed OUT of its
+        // activity's queue area while moving at or above the shot-speed
+        // threshold.  Re-arms (ShotValid back to false) when the puck
+        // re-enters the queue, so each throw must re-validate.
+
+        /// Was the puck inside its kind's queue area on the previous
+        /// ShotDetector pass — drives the inside→outside transition that
+        /// defines a throw.
+        public bool ShotInsideQueuePrev;
+
+        /// A valid thrown attempt has been registered for this puck and
+        /// hasn't been re-armed by a queue re-entry yet.
+        public bool ShotValid;
+
         /// Apply a last-touch stamp.  Wraps the four field writes so the
         /// hot contact-modifier path is a single call.  The queue-kind
         /// lookup is done here (not the caller) so the contact path

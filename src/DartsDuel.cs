@@ -129,11 +129,6 @@ namespace MyPuckMod
         public static readonly Vector3 ThrowSpotA = new Vector3(-86.857f, 0.338f, -71.113f);
         public static readonly Vector3 ThrowSpotB = new Vector3(-89.572f, 1.342f, -71.043f);
 
-        // Seconds of /owp_spawn cooldown imposed on the active thrower
-        // during a darts duel.  Without it, players could spam the
-        // spawn key to retry a shot mid-flight (teleporting the puck
-        // back to the throw spot before the throw resolved).
-        public const float SpawnCooldownSec = 1.0f;
         // How far PAST the dartboard (along the throw axis) a puck has
         // to travel before we count the throw as a MISS.  Lowered to
         // 0.3 m after reports that pucks lobbed over the board never
@@ -154,10 +149,6 @@ namespace MyPuckMod
         // doesn't spuriously MISS but one that's left the board
         // tumbling into the void does within a frame.
         public const float FallOffYDelta = 0.15f;
-        // When did each participant last spawn their puck via
-        // /owp_spawn?  Used by <see cref="ShouldBlockSpawn"/> for the
-        // cooldown gate; cleared on Reset.
-        private static readonly Dictionary<ulong, float> _lastSpawnAtAbs = new Dictionary<ulong, float>();
         // Per-thrower "already counted as MISS this throw" gate, so
         // the per-frame past-board check doesn't fire OnScoringHit(0)
         // every tick a puck spends behind the board.  Reset when the
@@ -204,38 +195,83 @@ namespace MyPuckMod
             IsActive && FindEntryIndex(clientId) >= 0;
 
         /// <summary>
-        /// True if <paramref name="clientId"/>'s /owp_spawn should be
-        /// blocked by the darts spawn cooldown.  Returns the seconds
-        /// remaining in <paramref name="remainingSec"/> so the caller
-        /// can surface a "wait Xs" chat message.  Non-participants
-        /// and players who haven't thrown yet (no recorded last spawn)
-        /// pass through immediately.
+        /// Turn-immunity collector: add the current active thrower to
+        /// <paramref name="set"/> so their body + puck become untouchable
+        /// by everyone else for the duration of their turn.  No-op unless
+        /// a duel is actively running.
         /// </summary>
-        public static bool ShouldBlockSpawn(ulong clientId, out float remainingSec)
+        public static void CollectProtectedThrowers(System.Collections.Generic.HashSet<ulong> set)
         {
-            remainingSec = 0f;
-            if (_state != State.Active) return false;
-            if (FindEntryIndex(clientId) < 0) return false;
-            if (!_lastSpawnAtAbs.TryGetValue(clientId, out var lastAt)) return false;
-            float elapsed = Time.time - lastAt;
-            if (elapsed >= SpawnCooldownSec) return false;
-            remainingSec = SpawnCooldownSec - elapsed;
-            return true;
+            if (set == null || _state != State.Active) return;
+            if (_currentPlayerIdx < 0 || _currentPlayerIdx >= _players.Count) return;
+            set.Add(_players[_currentPlayerIdx].ClientId);
         }
 
         /// <summary>
-        /// Record that <paramref name="clientId"/> just successfully
-        /// spawned a puck (called from the /owp_spawn handler after
-        /// SpawnInFront returned true).  Resets the per-thrower
-        /// miss-counted flag so the next throw can fire a fresh MISS
-        /// when it passes the dartboard.
+        /// Handle a participant's /owp_spawn during an active darts duel.
+        /// Called directly from the /owp_spawn command (no deferred delay
+        /// any more — see below).  Three behaviours rolled in:
+        ///
+        ///   * Teleport-back = MISS — if the player still has an
+        ///     unresolved valid attempt (their thrown dart never scored
+        ///     or missed), respawning it counts as a MISS so a thrown
+        ///     dart can't be retried for free.  This is what lets us drop
+        ///     the old 0.5 s spawn delay: we no longer need to wait for
+        ///     the dart to resolve before warping the puck back.
+        ///   * Out-of-queue → reposition to the throw spot — if the
+        ///     player has wandered outside the darts queue area, the puck
+        ///     is placed back at the throw stand (inside the queue) so
+        ///     they can take a normal valid attempt instead of being
+        ///     stuck with a useless puck out of bounds.  Inside the
+        ///     queue, the puck spawns in front of them as usual.
+        ///   * Re-arm — clears the per-thrower miss-counted flag for the
+        ///     next throw.
+        ///
+        /// Returns true when a puck was (re)spawned.
         /// </summary>
-        public static void NoteSpawn(ulong clientId)
+        public static bool HandleSpawnRequest(Player player, bool overStick)
         {
-            if (_state != State.Active) return;
-            if (FindEntryIndex(clientId) < 0) return;
-            _lastSpawnAtAbs[clientId] = Time.time;
-            _missCountedForThrower.Remove(clientId);
+            if (!NetworkRoles.IsServer || player == null) return false;
+            ulong clientId = player.OwnerClientId;
+            if (_state != State.Active || FindEntryIndex(clientId) < 0) return false;
+
+            // Teleport-back on an unresolved attempt = MISS.  OnScoringHit
+            // no-ops unless this player is the current thrower AND the puck
+            // is still a valid unresolved attempt, so this only fires for a
+            // real outstanding throw — a pre-attempt fumble off the
+            // platform leaves ShotValid clear, so it's a free do-over.
+            var puck = PerPlayerConfigManager.TryGetPuck(player);
+            if (ShotDetector.IsValidAttempt(puck))
+            {
+                Debug.Log("[OWP] DartsDuel — " + clientId
+                          + " teleported puck back on an unresolved attempt; counting as MISS.");
+                OnScoringHit(clientId, 0, isDouble: false);
+            }
+
+            // Darts TELEPORTS the existing puck (it doesn't respawn): the
+            // teleport path runs UnstickIfStuck, cleanly releasing a dart
+            // that scored and is stuck kinematic on the board before
+            // repositioning it — a respawn would just despawn the stuck
+            // dart, which is blunter.  The lock state / ShotValid reset
+            // themselves when the puck re-enters the queue.
+            bool inside = PerPlayerConfigManager.IsSpawnFullyInQueue(
+                player, MyPuckMod.Lobby.LobbyKind.DartsDuel, overStick);
+            bool spawned;
+            if (inside)
+            {
+                spawned = PerPlayerConfigManager.SpawnInFront(player, overStick);
+            }
+            else
+            {
+                // Outside the queue — drop the puck at the throw stand so
+                // the next throw is a normal valid attempt.
+                PerPlayerConfigManager.TeleportPuck(player,
+                    ThrowSpotA + Vector3.up * 0.5f, Vector3.zero, Vector3.zero);
+                spawned = true;
+            }
+
+            if (spawned) _missCountedForThrower.Remove(clientId);
+            return spawned;
         }
 
         // ── Public API (server-side; chat command handlers call these) ──
@@ -394,10 +430,17 @@ namespace MyPuckMod
 
             TeleportParticipants(useTeamSpots);
 
-            // Mark every participant's puck so PuckPlayerCollisionLock
-            // makes it body-untouchable once the dart leaves the
-            // darts queue area.  Stops anyone (including the thrower)
-            // from intercepting the flight with their body.
+            // Anti-cheese is two layers that share the ShotDetector signal:
+            //   1. Valid-attempt gate (OnScoringHit / TickMissDetection)
+            //      — only a puck thrown out of the queue with speed can
+            //      score or count as a MISS.
+            //   2. PuckPlayerCollisionLock — once that shot is validated,
+            //      the puck goes body-untouchable so nobody can bump it
+            //      mid-flight.  The lock's Tick waits for ShotValid before
+            //      engaging, so a dribble / fumble is neither a valid
+            //      attempt nor locked.
+            // Marking here just registers the participants' pucks with the
+            // lock; collisions aren't disabled until a real shot fires.
             var pids = new List<ulong>(_players.Count);
             foreach (var entry in _players) pids.Add(entry.ClientId);
             PuckPlayerCollisionLock.MarkParticipantsForActivity(
@@ -597,6 +640,29 @@ namespace MyPuckMod
             var current = CurrentEntry();
             if (current == null || current.ClientId != throwerId) return;
 
+            // Valid-attempt gate.  A board hit OR a MISS only counts when
+            // the thrower's puck was actually thrown out of the queue
+            // area with speed (ShotDetector latched ShotValid).  A
+            // dropped / dribbled puck is ignored entirely — it doesn't
+            // deduct points and doesn't burn a dart.  This is the
+            // anti-cheese that replaces the puck-player collision lock
+            // for darts; the last-touch-in-queue gate still applies on
+            // top of it via DartBoardSticker for the chase-and-tap case.
+            var spm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var throwerPlayer = spm != null ? spm.GetPlayerByClientId(throwerId) : null;
+            var throwPuck = throwerPlayer != null ? PerPlayerConfigManager.TryGetPuck(throwerPlayer) : null;
+            if (!ShotDetector.IsValidAttempt(throwPuck))
+            {
+                Debug.Log("[OWP] DartsDuel — hit/miss from " + current.Name
+                          + " ignored: no valid thrown attempt (puck never left the queue with speed).");
+                return;
+            }
+            // This throw is now being resolved (scored or missed) — clear
+            // ShotValid so a later teleport-back can't double-count it, and
+            // so the collision lock releases on the puck's next queue
+            // re-entry.
+            ShotDetector.Resolve(throwPuck);
+
             int credited     = points > 0 ? points : 0;
             int oldRemaining = current.Remaining;
             int newRemaining = oldRemaining - credited;
@@ -706,10 +772,8 @@ namespace MyPuckMod
             _throwsRemainingThisTurn = ThrowsPerTurn;
             _startOfTurnRemaining    = _players[_currentPlayerIdx].Remaining;
 
-            // New thrower's slate clear of spawn-cooldown + miss-counted
-            // state so their first dart can fire its own MISS detection
-            // if it sails past.
-            _lastSpawnAtAbs.Clear();
+            // New thrower's slate clear of miss-counted state so their
+            // first dart can fire its own MISS detection if it sails past.
             _missCountedForThrower.Clear();
 
             var up = _players[_currentPlayerIdx];
@@ -772,7 +836,14 @@ namespace MyPuckMod
             // _missCountedForThrower so a puck rolling around behind
             // the board doesn't drain the rest of the turn.
             if (_state == State.Active)
+            {
+                // Detect valid throws first so ShotValid is current when
+                // the miss check (and any board hit this frame) consults
+                // it — only a puck thrown out of the queue with speed can
+                // score or count as a MISS.
+                TickShotDetection();
                 TickMissDetection();
+            }
 
             if (now < _nextHudBroadcastAbs) return;
             _nextHudBroadcastAbs = now + HudBroadcastInterval;
@@ -808,6 +879,12 @@ namespace MyPuckMod
             // A kinematic puck means DartBoardSticker already stuck it
             // (real scoring hit handled).  Skip — no miss to fire.
             if (puck.Rigidbody.isKinematic) return;
+            // Valid-attempt gate: a puck that wasn't thrown out of the
+            // queue with speed isn't a MISS — a fumble off the platform
+            // shouldn't burn a dart.  Gating here (not just in
+            // OnScoringHit) avoids latching the miss-counted flag for a
+            // non-shot.
+            if (!ShotDetector.IsValidAttempt(puck)) return;
 
             Vector3 boardPos = board.transform.position;
             Vector3 throwSpot = ThrowSpotA;        // both spots stack at A in lobby launches
@@ -829,6 +906,40 @@ namespace MyPuckMod
                       + " without scoring (proj=" + projection.ToString("0.00")
                       + ", y=" + puckPos.y.ToString("0.00") + "); counting as MISS.");
             OnScoringHit(current.ClientId, 0, isDouble: false);
+        }
+
+        /// <summary>
+        /// Per-frame: latch <see cref="PuckExtras.ShotValid"/> on any
+        /// participant puck that has just been thrown out of the darts
+        /// queue area with speed (see <see cref="ShotDetector"/>).  Darts
+        /// scoring is already turn-gated (OnScoringHit rejects off-turn
+        /// throwers; TickMissDetection only runs for the active thrower),
+        /// so every detected shot is accepted unconditionally — the
+        /// flag's only job here is the valid-attempt gate: a fumble that
+        /// dribbles or drops off the platform without a real throw never
+        /// latches ShotValid, so it neither scores nor burns a dart.
+        /// </summary>
+        private static void TickShotDetection()
+        {
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) return;
+            foreach (var entry in _players)
+            {
+                Player p = pm.GetPlayerByClientId(entry.ClientId);
+                if (p == null) continue;
+                var puck = PerPlayerConfigManager.TryGetPuck(p);
+                if (puck == null) continue;
+                if (!ShotDetector.JustLeftQueueWithSpeed(puck, MyPuckMod.Lobby.LobbyKind.DartsDuel))
+                    continue;
+                // Only the current thrower's throw is a scoring attempt.
+                // Off-turn throws are still tracked above (so a queue
+                // re-entry re-arms cleanly) but not validated — they can't
+                // score or lock, and won't later cost the thrower a dart
+                // as a teleport-back MISS when their own turn comes up.
+                if (!IsThrowersTurn(entry.ClientId)) continue;
+                ShotDetector.Accept(puck);
+                Debug.Log("[OWP] DartsDuel — valid throw registered for " + entry.Name + ".");
+            }
         }
 
         // True when every resolvable participant is more than
@@ -888,6 +999,9 @@ namespace MyPuckMod
                     TeleportPlayerBody(playerForB, ThrowSpotB, lookB);
                     PerPlayerConfigManager.SpawnInFront(playerForA);
                     PerPlayerConfigManager.SpawnInFront(playerForB);
+                    // Player-teleport stick-collision grace on the refreshed pucks.
+                    PuckStickGrace.Apply(PerPlayerConfigManager.TryGetPuck(playerForA), PuckStickGrace.DefaultSeconds);
+                    PuckStickGrace.Apply(PerPlayerConfigManager.TryGetPuck(playerForB), PuckStickGrace.DefaultSeconds);
                     return;
                 }
             }
@@ -905,6 +1019,8 @@ namespace MyPuckMod
                 if (p == null) continue;
                 TeleportPlayerBody(p, ThrowSpotA, look);
                 PerPlayerConfigManager.SpawnInFront(p);
+                // Player-teleport stick-collision grace on the refreshed puck.
+                PuckStickGrace.Apply(PerPlayerConfigManager.TryGetPuck(p), PuckStickGrace.DefaultSeconds);
             }
         }
 
@@ -1203,16 +1319,15 @@ namespace MyPuckMod
             _nextHudBroadcastAbs     = 0f;
             _resultsEndAbs           = 0f;
             _outOfAreaCancelAtAbs    = 0f;
-            _lastSpawnAtAbs.Clear();
             _missCountedForThrower.Clear();
             if (wasActive)
             {
                 try { OpenWorldNetworkSync.SetActivityActive(MyPuckMod.Lobby.LobbyKind.DartsDuel, false); } catch { }
                 try { MyPuckMod.Lobby.ActivityLobby.OnActivityEnded(MyPuckMod.Lobby.LobbyKind.DartsDuel); } catch { }
-                // Drop the activity-kind mark on any darts still in
-                // play.  Stuck darts on the board are about to be
-                // cleared by DartBoardSticker; freshly-spawned pucks
-                // post-Finalize won't carry the mark.
+                // Drop the activity mark + re-enable body collisions on
+                // any darts still in play.  Stuck darts are about to be
+                // cleared; freshly-spawned post-Finalize pucks won't carry
+                // the mark, so they stay normally collidable.
                 PuckPlayerCollisionLock.ClearForKind(MyPuckMod.Lobby.LobbyKind.DartsDuel);
             }
         }

@@ -624,6 +624,8 @@ namespace MyPuckMod
                 // only penalises during Running, so this initial spawn
                 // is free.
                 PerPlayerConfigManager.SpawnInFront(p);
+                // Player-teleport stick-collision grace on the refreshed puck.
+                PuckStickGrace.Apply(PerPlayerConfigManager.TryGetPuck(p), PuckStickGrace.DefaultSeconds);
                 idx++;
             }
         }
