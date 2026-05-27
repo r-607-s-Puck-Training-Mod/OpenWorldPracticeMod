@@ -74,20 +74,33 @@ namespace MyPuckMod
             // movements would freeze at preset values until next respawn:
             // the FixedUpdate prefixes that would normally restore on
             // Vanilla stop firing the moment they're unpatched.
+            // Each shutdown step is wrapped individually: if one fails (bad
+            // Harmony state, missing singleton on a fast-shutdown path), the
+            // rest still run.  Without this, a Workshop reload that hits an
+            // exception in step 2 leaves event listeners / patches hooked
+            // and the next mod load crashes on first network event.
             try { Net.PlayerConfigPatches.RestoreAllLiveAvatars(); }
-            catch (Exception ex) { Debug.LogWarning("[OWP] RestoreAllLiveAvatars failed: " + ex.Message); }
-            Net.PlayerConfigPatches.Disable();
-            PerPlayerConfigManager.Shutdown();
-            Net.PlayerRecords.Shutdown();
+            catch (Exception ex) { Debug.LogError("[OWP] RestoreAllLiveAvatars failed: " + ex); }
+            try { Net.PlayerConfigPatches.Disable(); }
+            catch (Exception ex) { Debug.LogError("[OWP] PlayerConfigPatches.Disable failed: " + ex); }
+            try { PerPlayerConfigManager.Shutdown(); }
+            catch (Exception ex) { Debug.LogError("[OWP] PerPlayerConfigManager.Shutdown failed: " + ex); }
+            try { Net.PlayerRecords.Shutdown(); }
+            catch (Exception ex) { Debug.LogError("[OWP] PlayerRecords.Shutdown failed: " + ex); }
             // ModPresence.Deactivate covers MinimapToggle / WarmupPuckSuppressor /
             // TimerPausePatch / ChatBypassPatch — those four don't need to be
             // unwound again below.  Done before the rest so client-side state
             // is restored before any networking shutdown.
-            Net.ModPresence.Deactivate();
-            Net.NetworkBoundsPatch.Disable();
-            Net.AudioEnvironmentTweaks.Restore();
-            Net.ArenaHider.RestoreAll();
-            Net.OpenWorldNetworkSync.Shutdown();
+            try { Net.ModPresence.Deactivate(); }
+            catch (Exception ex) { Debug.LogError("[OWP] ModPresence.Deactivate failed: " + ex); }
+            try { Net.NetworkBoundsPatch.Disable(); }
+            catch (Exception ex) { Debug.LogError("[OWP] NetworkBoundsPatch.Disable failed: " + ex); }
+            try { Net.AudioEnvironmentTweaks.Restore(); }
+            catch (Exception ex) { Debug.LogError("[OWP] AudioEnvironmentTweaks.Restore failed: " + ex); }
+            try { Net.ArenaHider.RestoreAll(); }
+            catch (Exception ex) { Debug.LogError("[OWP] ArenaHider.RestoreAll failed: " + ex); }
+            try { Net.OpenWorldNetworkSync.Shutdown(); }
+            catch (Exception ex) { Debug.LogError("[OWP] OpenWorldNetworkSync.Shutdown failed: " + ex); }
 
             if (controllerObject != null)
             {

@@ -54,6 +54,48 @@ namespace MyPuckMod
         public static void Clear() => _entries.Clear();
 
         /// <summary>
+        /// Server-side registration of every activity's fallback queue
+        /// volume — uses the same authored slot centroids the client
+        /// path consults via <c>ResolveSlotFallback</c>, but supplies no
+        /// GameObject (the server never spawns the visual half).  Called
+        /// from <see cref="PuckAttackBehaviour"/>'s server-side open-
+        /// world activation so the last-touch-in-queue gate can resolve
+        /// queue kinds on a dedicated server (where the client-side
+        /// SpawnQueueAreaClient path never runs).  On a host this still
+        /// gets called, but the client-side <see cref="Clear"/> +
+        /// register pass that follows it overwrites these entries with
+        /// the GameObject-backed ones — same data, slightly tighter
+        /// detection via collider bounds.
+        /// </summary>
+        public static void RegisterServerDefaults()
+        {
+            Register(LobbyKind.DartsDuel,    null,
+                fallbackCenter: (DartsDuel.ThrowSpotA + DartsDuel.ThrowSpotB) * 0.5f,
+                fallbackRadius: 6f);
+            Register(LobbyKind.SkeeballDuel, null,
+                fallbackCenter: ActivityTeleports.Skeeball_Body,
+                fallbackRadius: 6f);
+            Register(LobbyKind.CurlingDuel,  null,
+                fallbackCenter: (ActivityTeleports.CurlingA_Body + ActivityTeleports.CurlingB_Body) * 0.5f,
+                fallbackRadius: 6f);
+
+            Vector3 a = ActivityTeleports.TimeTrialsA_Body;
+            Vector3 b = ActivityTeleports.TimeTrialsB_Body;
+            Vector3 c = ActivityTeleports.TimeTrialsC_Body;
+            Vector3 d = ActivityTeleports.TimeTrialsD_Body;
+            Vector3 centroid = (a + b + c + d) * 0.25f;
+            float maxR2 = 0f;
+            foreach (var v in new[] { a, b, c, d })
+            {
+                Vector3 dv = v - centroid; dv.y = 0f;
+                if (dv.sqrMagnitude > maxR2) maxR2 = dv.sqrMagnitude;
+            }
+            Register(LobbyKind.TimeTrial, null,
+                fallbackCenter: centroid,
+                fallbackRadius: Mathf.Sqrt(maxR2) + 4f);
+        }
+
+        /// <summary>
         /// Walk every registered queue area and return the first that
         /// contains <paramref name="pos"/> — via either collider bounds
         /// (if the prefab carries any) or the XZ distance fallback.
@@ -79,6 +121,33 @@ namespace MyPuckMod
                         kind = e.Kind;
                         return true;
                     }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// True if <paramref name="pos"/> is inside ANY queue area of
+        /// <paramref name="kind"/>.  Used by the puck-player collision
+        /// lock to gate the "I'm still in my throw queue" state — the
+        /// generic <see cref="TryFindContaining"/> returns the first
+        /// matching kind, but we need to ask "am I in MY kind's area"
+        /// specifically so a stone that drifts across kinds doesn't
+        /// flip locks based on whichever queue happened to be checked
+        /// first in the registration order.
+        /// </summary>
+        public static bool IsInsideArea(Vector3 pos, LobbyKind kind)
+        {
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var e = _entries[i];
+                if (e.Kind != kind) continue;
+                if (e.Obj != null && AnyColliderContains(e.Obj, pos)) return true;
+                if (e.FallbackRadiusSq > 0f)
+                {
+                    Vector3 delta = pos - e.FallbackCenter;
+                    delta.y = 0f;
+                    if (delta.sqrMagnitude <= e.FallbackRadiusSq) return true;
                 }
             }
             return false;

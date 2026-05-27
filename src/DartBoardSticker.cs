@@ -42,6 +42,20 @@ namespace MyPuckMod
     {
         private const float StickInsetMeters = 0.02f;
 
+        // Fraction of the dartboard's combined-collider radius that
+        // counts as "in-play" (centred on the board's transform).
+        // A contact more than this fraction × max-extent from the
+        // centre is treated as "missed the board" — the stick path
+        // is skipped, the puck stays in motion, and the per-frame
+        // past-board MISS check in DartsDuel.TickMissDetection
+        // catches it.  Tunable; user requested 0.5 to start.
+        private const float InPlayRadiusFraction = 0.5f;
+        // Cached max-radius of the dartboard's combined collider
+        // bounds, computed lazily on first contact.  Negative until
+        // populated.  Cleared on world teardown via
+        // <see cref="ResetCachedBoardRadius"/>.
+        private static float _cachedBoardRadius = -1f;
+
         // Marker visual size + offset.  Small enough to read as a dart
         // head; offset away from the surface a fraction more than the
         // puck's stick inset so the marker visibly sits on the board's
@@ -92,6 +106,14 @@ namespace MyPuckMod
         // cluster can't bleed into the next game.
         private static readonly HashSet<ushort> _allLiveMarkers = new HashSet<ushort>();
 
+        // Active delayed-despawn coroutine handles.  ScheduleDespawn adds,
+        // the coroutine removes itself on completion, and
+        // ClearAllMarkersImmediate stops them all so a new duel starting
+        // inside the 5-second linger window doesn't have pending coroutines
+        // fire BroadcastPropDespawn for markers that were already wiped (or
+        // whose propIds have rolled around to a fresh marker).
+        private static readonly List<Coroutine> _pendingDespawnCoroutines = new List<Coroutine>();
+
         void OnCollisionEnter(Collision collision)
         {
             if (!NetworkRoles.IsServer) return;
@@ -112,28 +134,14 @@ namespace MyPuckMod
             Vector3 normal  = best.normal;
             Vector3 stickPos = contact - normal * StickInsetMeters;
 
-            // ── Stick the puck ────────────────────────────────────────
-            var rb = puck.Rigidbody;
-            bool wasKinematic = rb.isKinematic;
-            rb.linearVelocity  = Vector3.zero;
-            rb.angularVelocity = Vector3.zero;
-            rb.isKinematic     = true;
-            rb.position        = stickPos;
-
-            var stuckMarker = puck.gameObject.AddComponent<StuckPuckMarker>();
-            stuckMarker.Captured(wasKinematic);
-
-            // ── Score lookup from the hit triangle's submesh material ──
-            // The dartboard is authored as a SINGLE mesh with one
-            // submesh per scoring zone (one material per submesh, named
-            // after the score — "20" / "40a" / "60b" / "50c" / etc.).
-            // OnCollisionEnter doesn't give us the triangleIndex
-            // directly, so raycast back along the contact normal to
-            // recover it.  Returns 0 (= no score) if the raycast misses
-            // or the mesh isn't readable.  Falls back to the renderer's
-            // first-material name when the raycast can't resolve a
-            // submesh, which handles the single-collider-per-segment
-            // authoring case too.
+            // ── Score lookup FIRST, before any stick decision ──────────
+            // We need to know whether this contact landed on a scoring
+            // segment (single / double / triple / bull) before
+            // committing to sticking the puck — frame hits (score=0)
+            // during an active duel let the puck slide off so they
+            // get caught by the past-board / fall-off MISS check
+            // instead of glueing the dart to the outer ring with a
+            // confusing "0 points stuck on the board" state.
             DartScore hitScore = ScoreForContact(collision.collider, contact, normal,
                                                   GetComponent<Renderer>());
             int points = hitScore.Points;
@@ -146,6 +154,42 @@ namespace MyPuckMod
             bool inDuel = DartsDuel.IsActive;
             bool placeMarker = inDuel ? DartsDuel.IsThrowersTurn(ownerId) : true;
             if (!placeMarker) return;
+
+            // Edge / frame hits during an active duel: do NOT stick.
+            // Skip the kinematic snap so the puck keeps moving — it
+            // will slide / fall off the board's bottom edge and
+            // DartsDuel.TickMissDetection will register the MISS via
+            // the past-board / fall-off check.  The chat-only echo
+            // ("Wait Xs before throwing again." or similar) still
+            // fires via the deferred /owp_spawn flow.  Outside a
+            // duel we keep the legacy "stick on any contact" so
+            // casual-practice darts still mark the board even on
+            // 0-point grazes.
+            if (inDuel && points == 0) return;
+
+            // ── Stick the puck ────────────────────────────────────────
+            var rb = puck.Rigidbody;
+            bool wasKinematic = rb.isKinematic;
+            rb.linearVelocity  = Vector3.zero;
+            rb.angularVelocity = Vector3.zero;
+            rb.isKinematic     = true;
+            rb.position        = stickPos;
+
+            var stuckMarker = puck.gameObject.AddComponent<StuckPuckMarker>();
+            stuckMarker.Captured(wasKinematic);
+
+            // Cross-cutting last-touch-in-queue gate.  When active, a
+            // dart whose owner's last own touch happened outside the
+            // darts queue area is silently voided — no marker, no
+            // score, no turn advance.  Closes the chase-and-tap exploit
+            // where a player tips a slow puck into a 60-segment after
+            // release.  Outside a duel the marker placement is free-form
+            // and the gate doesn't apply.
+            if (inDuel && !LastTouchGate.Passes(puck, ownerId, MyPuckMod.Lobby.LobbyKind.DartsDuel))
+            {
+                DartsDuel.FireRetryFlash(ownerId);
+                return;
+            }
 
             Vector3 markerPos    = contact + normal * MarkerSurfaceOffset;
             Quaternion markerRot = Quaternion.LookRotation(normal);
@@ -217,6 +261,49 @@ namespace MyPuckMod
                 list.Add(keep);
                 _hitsByTeam[team] = 1;
             }
+        }
+
+        /// <summary>
+        /// Compute (and cache) the dartboard's in-play radius from
+        /// the combined bounds of every collider under
+        /// <paramref name="boardRoot"/>.  We use the maximum of the
+        /// X / Y extents (the board's face plane axes) so the gate
+        /// works regardless of how the board is oriented in world
+        /// space.  Multiplied by <see cref="InPlayRadiusFraction"/>
+        /// to get the user-tunable inner zone.  Returns 0 if the
+        /// board has no colliders (unreachable in normal spawn).
+        /// </summary>
+        private static float GetInPlayRadius(GameObject boardRoot)
+        {
+            if (_cachedBoardRadius >= 0f) return _cachedBoardRadius * InPlayRadiusFraction;
+            Bounds? combined = null;
+            foreach (var c in boardRoot.GetComponentsInChildren<Collider>(true))
+            {
+                if (c == null) continue;
+                var b = c.bounds;
+                if (combined.HasValue)
+                {
+                    var v = combined.Value;
+                    v.Encapsulate(b);
+                    combined = v;
+                }
+                else combined = b;
+            }
+            if (!combined.HasValue) { _cachedBoardRadius = 0f; return 0f; }
+            Vector3 ext = combined.Value.extents;
+            _cachedBoardRadius = Mathf.Max(ext.x, ext.y);
+            return _cachedBoardRadius * InPlayRadiusFraction;
+        }
+
+        /// <summary>
+        /// Invalidate the cached board radius.  Called from
+        /// open-world teardown so a future re-spawn (e.g.
+        /// /worldreturn followed by /openworld) recomputes from the
+        /// new dartboard instance's bounds.
+        /// </summary>
+        public static void ResetCachedBoardRadius()
+        {
+            _cachedBoardRadius = -1f;
         }
 
         /// <summary>
@@ -624,10 +711,28 @@ namespace MyPuckMod
             _markersByTeam.Clear();
             _hitsByTeam.Clear();
 
+            // Cancel any in-flight delayed-despawn coroutines first.  Their
+            // captured `ids` lists still hold propIds from the previous duel
+            // — letting them fire later would broadcast despawns for markers
+            // that may now be reassigned to the new duel's hits.
+            CancelPendingDespawnCoroutines();
+
             if (_allLiveMarkers.Count == 0) return;
             var snapshot = new List<ushort>(_allLiveMarkers);
             _allLiveMarkers.Clear();
             DespawnMarkerSnapshot(snapshot);
+        }
+
+        private static void CancelPendingDespawnCoroutines()
+        {
+            if (_pendingDespawnCoroutines.Count == 0) return;
+            var inst = PuckAttackBehaviour.Instance;
+            if (inst != null)
+            {
+                foreach (var co in _pendingDespawnCoroutines)
+                    if (co != null) inst.StopCoroutine(co);
+            }
+            _pendingDespawnCoroutines.Clear();
         }
 
         // Called from DartsDuel on cancel / disconnect / win.  Wipes
@@ -657,12 +762,21 @@ namespace MyPuckMod
                 DespawnMarkerSnapshot(ids);
                 return;
             }
-            inst.StartCoroutine(DelayedDespawnCoroutine(ids, delay));
+            // The coroutine reference is recorded so ClearAllMarkersImmediate
+            // can stop pending ones.  The coroutine removes its own handle
+            // on natural completion so the list doesn't grow unbounded
+            // across many duels.
+            Coroutine handle = null;
+            handle = inst.StartCoroutine(DelayedDespawnCoroutine(ids, delay, () => handle));
+            _pendingDespawnCoroutines.Add(handle);
         }
 
-        private static System.Collections.IEnumerator DelayedDespawnCoroutine(List<ushort> ids, float delay)
+        private static System.Collections.IEnumerator DelayedDespawnCoroutine(
+            List<ushort> ids, float delay, System.Func<Coroutine> selfRef)
         {
             yield return new UnityEngine.WaitForSeconds(delay);
+            var self = selfRef != null ? selfRef() : null;
+            if (self != null) _pendingDespawnCoroutines.Remove(self);
             DespawnMarkerSnapshot(ids);
         }
 

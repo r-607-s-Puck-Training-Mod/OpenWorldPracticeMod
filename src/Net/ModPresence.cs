@@ -119,6 +119,32 @@ namespace MyPuckMod.Net
             // to the server that produced them, so wipe on disconnect.
             ClientLeaderboard.Clear();
 
+            // Wipe cached lobby snapshots + active-activity mask and
+            // fire their change events so the lobby side panel +
+            // queue-area prompt repaint empty.  Without this, the
+            // last server's "Your lobby. 1/4 ready" prompt followed
+            // the player onto the main-menu backdrop — RefreshQueuePrompt
+            // only fires from these events (or queue-area presence
+            // transitions, which don't fire when the local player
+            // object is destroyed), so the ModPresence.Active check
+            // I added never had a chance to evaluate.
+            try { OpenWorldNetworkSync.ResetClientLobbyAndActivityState(); }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] ModPresence.Deactivate: lobby reset failed: " + ex.Message);
+            }
+
+            // Wipe client-side puck-lock tracking.  NetworkObjectIds
+            // from the previous server don't survive to the next, and
+            // a left-over locked id could land on an unrelated puck
+            // post-reconnect (low risk given the ushort id space, but
+            // worth a defensive clear).
+            try { PuckPlayerCollisionLock.ResetClientState(); }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] ModPresence.Deactivate: puck-lock reset failed: " + ex.Message);
+            }
+
             MinimapToggle.Restore();
             // Tear down the HUD overlay so the vanilla scoreboard's
             // PhaseLabel / TimeLabel are no longer overwritten on the

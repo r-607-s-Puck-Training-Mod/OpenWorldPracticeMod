@@ -146,6 +146,24 @@ namespace MyPuckMod.Net
         // line in the F1 tooltip stays current.  Payload: ushort length
         // + UTF-8 JSON bytes (LeaderboardSnapshot).
         private const string CMM_LEADERBOARD       = "OWPMOD/Leaderboard";
+        // Server → all clients: curling-stone visual (per-puck team
+        // tint + scale).  CurlingDuel applies these server-side on
+        // spawn but neither material.color nor transform.localScale
+        // replicate through Unity Netcode's puck NetworkObject, so on
+        // dedicated servers every remote client saw a default white,
+        // default-size puck instead of a team-coloured oversize stone.
+        // Payload: ushort puckNetworkObjectId, 3×float RGB tint,
+        // float scale.
+        private const string CMM_CURLING_STONE     = "OWPMOD/CurlingStone";
+        // Server → all clients: puck-vs-player collision lock state.
+        // Sent when a server-side activity puck (curling stone, dart,
+        // skeeball throw) transitions into or out of the "body-
+        // untouchable" state.  Without this, the lock only applied on
+        // the server's physics scene — dedicated-server clients still
+        // pushed the puck locally because their physics never saw the
+        // IgnoreCollision pair.  Payload: ushort puckNetworkObjectId,
+        // byte locked (1 = lock, 0 = unlock).
+        private const string CMM_PUCK_LOCK         = "OWPMOD/PuckLock";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -351,6 +369,8 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_ACTIVE_ACTIVITY,  OnActiveActivityMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PLAYER_RECORD,    OnPlayerRecordMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_LEADERBOARD,      OnLeaderboardMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_CURLING_STONE,    OnCurlingStoneMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_PUCK_LOCK,        OnPuckLockMessage);
                     _registered = true;
                     Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks/AdminStatus/ConfigPreset/CustomConfig/DartsChallenge/Lobby).");
                 }
@@ -508,9 +528,9 @@ namespace MyPuckMod.Net
             // new server's first BroadcastLobbySnapshot lands).  Fire
             // the change events so any still-subscribed UI repaints
             // empty before the next snapshot arrives.
-            if (ActiveActivityKind != ActiveActivityNone)
+            if (ActiveActivityMask != ActiveActivityNone)
             {
-                ActiveActivityKind = ActiveActivityNone;
+                ActiveActivityMask = ActiveActivityNone;
                 try { OnActiveActivityChanged?.Invoke(); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] OnActiveActivityChanged (shutdown) threw: " + ex.Message); }
             }
@@ -521,6 +541,30 @@ namespace MyPuckMod.Net
                 catch (Exception ex) { Debug.LogWarning("[OWP] OnLobbySnapshotChanged (shutdown) threw: " + ex.Message); }
             }
             SetLocalAdmin(false);
+        }
+
+        /// <summary>
+        /// Client-side: wipe cached lobby + active-activity state and
+        /// fire the change events so any subscribed UI (notably the
+        /// queue-area prompt and the side panel) repaints empty.
+        /// Called from <see cref="ModPresence.Deactivate"/> so a
+        /// disconnect doesn't leave the previous server's "Your lobby
+        /// 1/4 ready" popup floating on the main-menu backdrop.
+        /// </summary>
+        public static void ResetClientLobbyAndActivityState()
+        {
+            if (ActiveActivityMask != ActiveActivityNone)
+            {
+                ActiveActivityMask = ActiveActivityNone;
+                try { OnActiveActivityChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OnActiveActivityChanged (reset) threw: " + ex.Message); }
+            }
+            if (LobbySnapshots.Length > 0)
+            {
+                LobbySnapshots = System.Array.Empty<LobbySnapshot>();
+                try { OnLobbySnapshotChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OnLobbySnapshotChanged (reset) threw: " + ex.Message); }
+            }
         }
 
         private static void Unregister()
@@ -665,7 +709,7 @@ namespace MyPuckMod.Net
                     var w = new FastBufferWriter(1, Allocator.Temp, 1);
                     try
                     {
-                        w.WriteValueSafe(ActiveActivityKind);
+                        w.WriteValueSafe(ActiveActivityMask);
                         cmm.SendNamedMessage(CMM_ACTIVE_ACTIVITY, clientId, w);
                     }
                     finally { w.Dispose(); }
@@ -1298,7 +1342,7 @@ namespace MyPuckMod.Net
         // ActivityHud writes happen on the main thread (CMM callbacks
         // arrive on a network thread).  Kind distinguishes the three
         // wire formats: end, begin (countdown), score-display.
-        public enum ActivityKind : byte { End = 0, Begin = 1, ScoreDisplay = 2 }
+        public enum ActivityKind : byte { End = 0, Begin = 1, ScoreDisplay = 2, Warning = 3, WarningClear = 4 }
         public struct PendingActivity
         {
             public ActivityKind Kind;
@@ -1328,19 +1372,29 @@ namespace MyPuckMod.Net
                     });
                     return;
                 }
+                if (kindByte == 3)
+                {
+                    // Warning overlay: float secondsRemaining + ushort labelLen + label.
+                    reader.ReadValueSafe(out float warnSeconds);
+                    string warnLabel = ReadStringFrom(reader);
+                    PendingActivities.Enqueue(new PendingActivity
+                    {
+                        Kind            = ActivityKind.Warning,
+                        Label           = warnLabel,
+                        DurationSeconds = warnSeconds,
+                    });
+                    return;
+                }
+                if (kindByte == 4)
+                {
+                    PendingActivities.Enqueue(new PendingActivity { Kind = ActivityKind.WarningClear });
+                    return;
+                }
 
                 // Legacy begin/end wire format: byte kind, float duration,
                 // ushort labelLen + bytes.
                 reader.ReadValueSafe(out float duration);
-                reader.ReadValueSafe(out ushort labelLen);
-                string label = "";
-                if (labelLen > 0)
-                {
-                    var bytes = new byte[labelLen];
-                    for (int i = 0; i < labelLen; i++)
-                        reader.ReadValueSafe(out bytes[i]);
-                    label = System.Text.Encoding.UTF8.GetString(bytes);
-                }
+                string label = ReadStringFrom(reader);
                 PendingActivities.Enqueue(new PendingActivity
                 {
                     Kind            = kindByte == 1 ? ActivityKind.Begin : ActivityKind.End,
@@ -1354,15 +1408,31 @@ namespace MyPuckMod.Net
             }
         }
 
+        // Defense-in-depth: every CMM string payload in this codebase is
+        // a short label, a username, or a small JSON blob.  Hard-cap the
+        // decoder so a malformed sender (modded server feeding clients
+        // garbage, or a future protocol mismatch reading misaligned
+        // bytes as a length prefix) can't allocate up to 64 KiB per
+        // message.  Anything over this is treated as corrupt and the
+        // remainder of the payload is skipped via reader.Seek.
+        private const int MaxCmmStringBytes = 4096;
+
         // Helper: read a ushort length-prefixed UTF8 string from a
         // FastBufferReader.  Returns "" for zero-length payloads.
+        // Clamps oversized lengths to MaxCmmStringBytes so a malformed
+        // length prefix can't force an outsized allocation.
         private static string ReadStringFrom(FastBufferReader reader)
         {
             reader.ReadValueSafe(out ushort len);
             if (len == 0) return "";
-            var bytes = new byte[len];
-            for (int i = 0; i < len; i++)
+            int safeLen = len > MaxCmmStringBytes ? MaxCmmStringBytes : len;
+            var bytes = new byte[safeLen];
+            for (int i = 0; i < safeLen; i++)
                 reader.ReadValueSafe(out bytes[i]);
+            // Drop any over-cap tail so the next reader.Read* doesn't
+            // start mid-string.  No-op when len <= cap.
+            for (int i = safeLen; i < len; i++)
+                reader.ReadValueSafe(out byte _);
             return System.Text.Encoding.UTF8.GetString(bytes);
         }
 
@@ -1379,6 +1449,92 @@ namespace MyPuckMod.Net
         {
             UI.ActivityHud.EnsureCreated();
             UI.ActivityHud.Instance?.BeginScoreActivity(phaseText, timeText);
+        }
+
+        internal static void ApplyWarningLocally(string label, float durationSeconds)
+        {
+            UI.ActivityHud.EnsureCreated();
+            UI.ActivityHud.Instance?.ShowWarning(label, durationSeconds);
+        }
+
+        internal static void ApplyWarningClearLocally()
+        {
+            UI.ActivityHud.Instance?.ClearWarning();
+        }
+
+        /// <summary>
+        /// Server → owning client: temporary "warning" banner overlaid
+        /// on the activity HUD for <paramref name="durationSeconds"/>
+        /// seconds.  Coexists with any active activity; the underlying
+        /// MM:SS / score state resumes when the warning expires or
+        /// <see cref="SendWarningClearToClient"/> fires.  Host short-
+        /// circuits to the local HUD.
+        /// </summary>
+        public static void SendWarningToClient(ulong clientId, string label, float durationSeconds)
+        {
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
+            {
+                ApplyWarningLocally(label, durationSeconds);
+                return;
+            }
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                byte[] labelBytes = string.IsNullOrEmpty(label)
+                    ? Array.Empty<byte>()
+                    : System.Text.Encoding.UTF8.GetBytes(label);
+                int size = 1 + 4 + 2 + labelBytes.Length;
+                var writer = new FastBufferWriter(size, Allocator.Temp, 256);
+                try
+                {
+                    writer.WriteValueSafe((byte)3);             // Warning kind
+                    writer.WriteValueSafe(durationSeconds);
+                    writer.WriteValueSafe((ushort)labelBytes.Length);
+                    for (int i = 0; i < labelBytes.Length; i++)
+                        writer.WriteValueSafe(labelBytes[i]);
+                    cmm.SendNamedMessage(CMM_ACTIVITY, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendWarningToClient failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server → owning client: cancel an in-flight warning banner.
+        /// Used when the condition that triggered the warning resolves
+        /// (e.g. player walks back out of a no-target zone).
+        /// </summary>
+        public static void SendWarningClearToClient(ulong clientId)
+        {
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
+            {
+                ApplyWarningClearLocally();
+                return;
+            }
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(1, Allocator.Temp, 1);
+                try
+                {
+                    writer.WriteValueSafe((byte)4);             // WarningClear kind
+                    cmm.SendNamedMessage(CMM_ACTIVITY, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendWarningClearToClient failed: " + ex.Message);
+            }
         }
 
         // ── PlayerRecord (server → owning client) ─────────────────────
@@ -1568,6 +1724,155 @@ namespace MyPuckMod.Net
             }
         }
 
+        // ── Curling stone visual (server → all clients) ─────────────────
+        // material.color + transform.localScale never replicate through
+        // the Puck's NetworkObject sync, so dedicated-server clients
+        // would see a plain white default-size puck instead of the
+        // team-tinted oversize stone the server spawned.  CurlingDuel
+        // broadcasts a CurlingStone packet alongside every stone spawn;
+        // each client looks the puck up by NetworkObjectId and applies
+        // the colour + scale locally.
+
+        public struct PendingCurlingStone
+        {
+            public ushort PuckId;
+            public float R, G, B;
+            public float Scale;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingCurlingStone> PendingCurlingStones
+            = new System.Collections.Generic.Queue<PendingCurlingStone>();
+
+        /// <summary>
+        /// Server → all clients: tell every client to recolour + rescale
+        /// the puck identified by <paramref name="puckId"/> so the team
+        /// tint + curling stone size from the server-side spawn shows on
+        /// dedicated-server clients too.  Host short-circuits by direct
+        /// local apply since CMM doesn't loop back to self.
+        /// </summary>
+        public static void BroadcastCurlingStoneVisual(ushort puckId, Color tint, float scale)
+        {
+            // Host: apply locally so the host's own client sees the
+            // same render as remote clients (the server side already
+            // applied material.color in CurlingDuel.SpawnNextStone, but
+            // the host's local Puck instance is the same object — the
+            // double-apply is harmless and keeps the wire format
+            // symmetric between host and dedicated paths).
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf == null || !nmSelf.IsServer) return;
+
+            int remoteClients = nmSelf.IsHost ? nmSelf.ConnectedClientsIds.Count - 1
+                                              : nmSelf.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+            try
+            {
+                int cap = 2 + 4 + 4 + 4 + 4 + 8;
+                var writer = new FastBufferWriter(cap, Allocator.Temp, cap);
+                try
+                {
+                    writer.WriteValueSafe(puckId);
+                    writer.WriteValueSafe(tint.r);
+                    writer.WriteValueSafe(tint.g);
+                    writer.WriteValueSafe(tint.b);
+                    writer.WriteValueSafe(scale);
+                    cmm.SendNamedMessageToAll(CMM_CURLING_STONE, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastCurlingStoneVisual failed: " + ex.Message);
+            }
+        }
+
+        private static void OnCurlingStoneMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return; // host applied directly server-side
+            try
+            {
+                reader.ReadValueSafe(out ushort puckId);
+                reader.ReadValueSafe(out float r);
+                reader.ReadValueSafe(out float g);
+                reader.ReadValueSafe(out float b);
+                reader.ReadValueSafe(out float scale);
+                PendingCurlingStones.Enqueue(new PendingCurlingStone
+                {
+                    PuckId = puckId, R = r, G = g, B = b, Scale = scale,
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnCurlingStoneMessage decode failed: " + ex.Message);
+            }
+        }
+
+        // ── Puck-vs-player collision lock (server → all clients) ────────
+        // Mirror of PuckPlayerCollisionLock's server-side state.  CMM
+        // doesn't loop back to self; the host applies locally before
+        // broadcasting so its own client sees the lock too.
+
+        public struct PendingPuckLock
+        {
+            public ushort PuckId;
+            public bool   Locked;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingPuckLock> PendingPuckLocks
+            = new System.Collections.Generic.Queue<PendingPuckLock>();
+
+        /// <summary>
+        /// Server → all clients: tell every client that the puck with
+        /// <paramref name="puckId"/> just transitioned to / from the
+        /// "body-untouchable" state.  Server already applied the
+        /// IgnoreCollision on its physics scene; clients need to do
+        /// the same locally so their predicted physics matches.  No-op
+        /// when the server has no remote clients (lone host).
+        /// </summary>
+        public static void BroadcastPuckLock(ushort puckId, bool locked)
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer) return;
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1
+                                          : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+            try
+            {
+                int cap = 2 + 1 + 8;
+                var writer = new FastBufferWriter(cap, Allocator.Temp, cap);
+                try
+                {
+                    writer.WriteValueSafe(puckId);
+                    writer.WriteValueSafe((byte)(locked ? 1 : 0));
+                    cmm.SendNamedMessageToAll(CMM_PUCK_LOCK, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastPuckLock failed: " + ex.Message);
+            }
+        }
+
+        private static void OnPuckLockMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return; // host applies directly server-side
+            try
+            {
+                reader.ReadValueSafe(out ushort puckId);
+                reader.ReadValueSafe(out byte lockedByte);
+                PendingPuckLocks.Enqueue(new PendingPuckLock
+                {
+                    PuckId = puckId, Locked = lockedByte != 0,
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnPuckLockMessage decode failed: " + ex.Message);
+            }
+        }
+
         /// <summary>Server: tell every client to destroy their visual props.</summary>
         public static void BroadcastPropClear()
         {
@@ -1687,6 +1992,24 @@ namespace MyPuckMod.Net
             Debug.Log("[OWP] CMM: open-world LEAVE received.");
         }
 
+        // Server-side queue of /owp_* (and CMM-routed /darts /timetrial /…)
+        // commands.  Same reentrancy hazard as PendingLobbyActions:
+        // HandleOwpBindCommand → OnChatCommand → HandleTimeTrialCommand →
+        // ActivityLobby.OpenWithMode chains directly into a
+        // BroadcastLobbySnapshot, and NGO's SendNamedMessage refused to
+        // deliver when called from inside another CMM handler's call
+        // stack on a dedicated server — so the host's chat-feedback
+        // arrived (vanilla chat RPC, separate transport) but every
+        // client's lobby side panel stayed empty.  Drain on the main
+        // thread between TickServer phases.
+        public struct PendingServerCommand
+        {
+            public ulong  SenderId;
+            public string Command;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingServerCommand> PendingServerCommands
+            = new System.Collections.Generic.Queue<PendingServerCommand>();
+
         private static void OnCommandMessage(ulong senderId, FastBufferReader reader)
         {
             // Server-only sink.  Pure clients shouldn't be receiving these,
@@ -1702,7 +2025,27 @@ namespace MyPuckMod.Net
             }
 
             if (string.IsNullOrEmpty(command)) return;
-            PuckAttackBehaviour.HandleOwpBindCommand(command, senderId);
+            PendingServerCommands.Enqueue(new PendingServerCommand
+            {
+                SenderId = senderId, Command = command,
+            });
+        }
+
+        /// <summary>
+        /// Main-thread drain of <see cref="PendingServerCommands"/>.
+        /// Called from <c>PuckAttackBehaviour.Update</c> server-side.
+        /// </summary>
+        public static void DrainPendingServerCommands()
+        {
+            while (PendingServerCommands.Count > 0)
+            {
+                var c = PendingServerCommands.Dequeue();
+                try { PuckAttackBehaviour.HandleOwpBindCommand(c.Command, c.SenderId); }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[OWP] HandleOwpBindCommand threw: " + ex.Message);
+                }
+            }
         }
 
         private static void OnPropSpawnMessage(ulong senderId, FastBufferReader reader)
@@ -1983,15 +2326,7 @@ namespace MyPuckMod.Net
             try
             {
                 reader.ReadValueSafe(out byte kind);
-                reader.ReadValueSafe(out ushort labelLen);
-                string name = "";
-                if (labelLen > 0)
-                {
-                    var bytes = new byte[labelLen];
-                    for (int i = 0; i < labelLen; i++)
-                        reader.ReadValueSafe(out bytes[i]);
-                    name = System.Text.Encoding.UTF8.GetString(bytes);
-                }
+                string name = ReadStringFrom(reader);
                 PendingDartsPopups.Enqueue(new PendingDartsChallengePopup
                 {
                     Open           = kind == 1,
@@ -2052,7 +2387,15 @@ namespace MyPuckMod.Net
             // without a mode picker.  Surfaced in the lobby UI so
             // members joining can see what they're queueing for.
             public byte         Mode;
+            // Launch-queue state for this lobby:
+            //   QUEUE_OPEN (0xFF)  — host hasn't pressed LAUNCH yet (default).
+            //   QUEUE_WAITING (0xFE) — host launched while same-kind activity
+            //     was running; waiting in line. No countdown yet.
+            //   0..200 — match-ready countdown active; auto-launch in N seconds.
+            public byte         QueueByte;
         }
+        public const byte QUEUE_OPEN    = 0xFF;
+        public const byte QUEUE_WAITING = 0xFE;
         public static LobbySnapshot[] LobbySnapshots = System.Array.Empty<LobbySnapshot>();
         public static event System.Action OnLobbySnapshotChanged;
 
@@ -2093,30 +2436,34 @@ namespace MyPuckMod.Net
 
             // Apply locally FIRST so the server-side / host UI cache
             // updates regardless of what's in ConnectedClientsList.
-            // CMM doesn't loop back to self; if we relied on the loop
-            // below to hit the host's own clientId, a transient
-            // singleton swap or empty client list would drop the
-            // host's own snapshot silently.  That was the "I queued
-            // but the side panel still says No lobbies open" bug.
+            // CMM doesn't loop back to self.
             try { DecodeAndApplyLobbySnapshot(payload); }
             catch (Exception ex) { Debug.LogWarning("[OWP] Lobby local apply failed: " + ex.Message); }
 
-            // Then send to every remote client.
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            // Wire format: ushort length prefix + raw payload bytes.
+            // NGO's FastBufferReader.Length on a CMM payload doesn't
+            // equal the bytes-written count from the sending writer —
+            // it reports a (rounded-up?) buffer capacity that includes
+            // alignment slack, so the old "read reader.Length bytes"
+            // decoder ran past the actual data and threw "Reading past
+            // the end of the buffer".  An explicit length prefix
+            // pins the read count to what we wrote and decodes
+            // reliably across NGO versions.
             try
             {
-                foreach (var client in nm.ConnectedClientsList)
+                ushort len = (ushort)Math.Min(payload.Length, ushort.MaxValue);
+                int cap = 2 + payload.Length + 16;
+                var writer = new FastBufferWriter(cap, Allocator.Temp, cap);
+                try
                 {
-                    if (client == null) continue;
-                    ulong cid = client.ClientId;
-                    if (nm.IsHost && cid == nm.LocalClientId) continue; // already applied
-                    var writer = new FastBufferWriter(payload.Length, Allocator.Temp, payload.Length);
-                    try
-                    {
-                        for (int i = 0; i < payload.Length; i++) writer.WriteValueSafe(payload[i]);
-                        cmm.SendNamedMessage(CMM_LOBBY_SNAP, cid, writer);
-                    }
-                    finally { writer.Dispose(); }
+                    writer.WriteValueSafe(len);
+                    for (int i = 0; i < payload.Length; i++) writer.WriteValueSafe(payload[i]);
+                    cmm.SendNamedMessageToAll(CMM_LOBBY_SNAP, writer);
                 }
+                finally { writer.Dispose(); }
             }
             catch (Exception ex)
             {
@@ -2137,7 +2484,8 @@ namespace MyPuckMod.Net
                     ms.WriteByte((byte)s.Kind);
                     WriteUlong(ms, s.HostId);
                     WriteShortString(ms, s.HostName);
-                    ms.WriteByte(s.Mode);   // activity-specific mode byte
+                    ms.WriteByte(s.Mode);          // activity-specific mode byte
+                    ms.WriteByte(s.SnapshotQueueByte());  // launch-queue state
                     ms.WriteByte((byte)s.Members.Count);
                     for (int i = 0; i < s.Members.Count; i++)
                     {
@@ -2177,8 +2525,13 @@ namespace MyPuckMod.Net
             int lo = ms.ReadByte(); int hi = ms.ReadByte();
             int len = lo | (hi << 8);
             if (len <= 0) return "";
-            byte[] buf = new byte[len];
-            int read = ms.Read(buf, 0, len);
+            // Same cap as ReadStringFrom — see MaxCmmStringBytes comment.
+            // Skip the over-cap tail in the source stream so subsequent
+            // fields don't start mid-string.
+            int safeLen = len > MaxCmmStringBytes ? MaxCmmStringBytes : len;
+            byte[] buf = new byte[safeLen];
+            int read = ms.Read(buf, 0, safeLen);
+            if (len > safeLen) ms.Seek(len - safeLen, System.IO.SeekOrigin.Current);
             return System.Text.Encoding.UTF8.GetString(buf, 0, read);
         }
 
@@ -2187,9 +2540,13 @@ namespace MyPuckMod.Net
             if (NetworkRoles.IsServer) return; // host applies locally
             try
             {
-                int sz = reader.Length;
-                byte[] buf = new byte[sz];
-                for (int i = 0; i < sz; i++) reader.ReadValueSafe(out buf[i]);
+                // Wire: ushort length + raw payload bytes (see
+                // BroadcastLobbySnapshot for why we don't trust
+                // reader.Length here).
+                reader.ReadValueSafe(out ushort len);
+                int safeLen = Math.Min((int)len, MaxCmmStringBytes * 4);  // ~16 KB ceiling
+                byte[] buf = new byte[safeLen];
+                for (int i = 0; i < safeLen; i++) reader.ReadValueSafe(out buf[i]);
                 // Defer to main thread — UI Toolkit mutations from the
                 // network thread silently corrupt the visual tree.
                 PendingLobbySnapshots.Enqueue(buf);
@@ -2220,10 +2577,11 @@ namespace MyPuckMod.Net
                     for (int i = 0; i < count; i++)
                     {
                         var snap = new LobbySnapshot();
-                        snap.Kind     = (byte)ms.ReadByte();
-                        snap.HostId   = ReadUlong(ms);
-                        snap.HostName = ReadShortString(ms);
-                        snap.Mode     = (byte)ms.ReadByte();
+                        snap.Kind      = (byte)ms.ReadByte();
+                        snap.HostId    = ReadUlong(ms);
+                        snap.HostName  = ReadShortString(ms);
+                        snap.Mode      = (byte)ms.ReadByte();
+                        snap.QueueByte = (byte)ms.ReadByte();
                         int mc = ms.ReadByte();
                         if (mc < 0) mc = 0;
                         snap.Members = new LobbyMember[mc];
@@ -2287,6 +2645,26 @@ namespace MyPuckMod.Net
             }
         }
 
+        // Server-side queue of lobby actions decoded from CMM but not yet
+        // dispatched.  CMM handlers can be invoked from the network thread
+        // (especially on a dedicated server), and ApplyLobbyActionServerSide
+        // touches MonoBehaviourSingleton<PlayerManager> AND chains into a
+        // BroadcastLobbySnapshot whose SendNamedMessage call refused to
+        // deliver from the network-thread context — that was the "lobby
+        // opens server-side (chat confirms) but the client's side panel
+        // never updates" report.  Drain on the main thread from
+        // PuckAttackBehaviour.Update so every downstream call lands where
+        // NGO + Unity expect it.
+        public struct PendingLobbyAction
+        {
+            public ulong SenderId;
+            public byte  Op;
+            public byte  Kind;
+            public ulong TargetId;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingLobbyAction> PendingLobbyActions
+            = new System.Collections.Generic.Queue<PendingLobbyAction>();
+
         private static void OnLobbyActionMessage(ulong senderId, FastBufferReader reader)
         {
             if (!NetworkRoles.IsServer) return;
@@ -2295,11 +2673,32 @@ namespace MyPuckMod.Net
                 reader.ReadValueSafe(out byte op);
                 reader.ReadValueSafe(out byte kind);
                 reader.ReadValueSafe(out ulong targetId);
-                ApplyLobbyActionServerSide(senderId, op, kind, targetId);
+                PendingLobbyActions.Enqueue(new PendingLobbyAction
+                {
+                    SenderId = senderId, Op = op, Kind = kind, TargetId = targetId,
+                });
             }
             catch (Exception ex)
             {
                 Debug.LogWarning("[OWP] OnLobbyActionMessage decode failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Main-thread drain of <see cref="PendingLobbyActions"/>.  Called
+        /// from <c>PuckAttackBehaviour.Update</c> server-side.  Safe to
+        /// call when empty.
+        /// </summary>
+        public static void DrainPendingLobbyActions()
+        {
+            while (PendingLobbyActions.Count > 0)
+            {
+                var a = PendingLobbyActions.Dequeue();
+                try { ApplyLobbyActionServerSide(a.SenderId, a.Op, a.Kind, a.TargetId); }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[OWP] ApplyLobbyActionServerSide threw: " + ex.Message);
+                }
             }
         }
 
@@ -2375,14 +2774,7 @@ namespace MyPuckMod.Net
                 reader.ReadValueSafe(out byte openByte);
                 reader.ReadValueSafe(out byte kind);
                 reader.ReadValueSafe(out ulong hostId);
-                reader.ReadValueSafe(out ushort nameLen);
-                string name = "";
-                if (nameLen > 0)
-                {
-                    var bytes = new byte[nameLen];
-                    for (int i = 0; i < nameLen; i++) reader.ReadValueSafe(out bytes[i]);
-                    name = System.Text.Encoding.UTF8.GetString(bytes);
-                }
+                string name = ReadStringFrom(reader);
                 PendingLobbyInvites.Enqueue(new PendingLobbyInvite
                 {
                     Open = openByte == 1, Kind = kind, HostId = hostId, HostName = name,
@@ -2395,19 +2787,30 @@ namespace MyPuckMod.Net
         }
 
         // ── Active-activity broadcast ───────────────────────────────────
-        // Server tells every client which activity (LobbyKind enum value)
-        // is currently running, or 0xFF when nothing is.  Drives the
-        // lobby UI's "RUNNING — Time Trial — CANCEL" row and gates the
-        // queue-area prompt (no host/join while a trial is live).
+        // Server tells every client which activities are currently running.
+        // Bitfield: bit (1 << (byte)LobbyKind) set when that kind is live.
+        // Concurrent kinds are supported (Darts + Skeeball both running on
+        // their own plots).  Drives the lobby UI's "X IN PROGRESS" rows.
 
-        public const byte ActiveActivityNone = 0xFF;
-        public static byte ActiveActivityKind = ActiveActivityNone;
+        public const byte ActiveActivityNone = 0;
+        public static byte ActiveActivityMask = ActiveActivityNone;
         public static event System.Action OnActiveActivityChanged;
 
-        // Late joiners need the current value, so we also re-broadcast
-        // to a specific client on connect.  Cached at module level so
-        // we don't reach back into a per-activity static.
-        public static void BroadcastActiveActivity(byte kind)
+        public static byte ActivityBit(MyPuckMod.Lobby.LobbyKind kind) => (byte)(1 << (byte)kind);
+        public static bool IsActivityActive(MyPuckMod.Lobby.LobbyKind kind)
+            => (ActiveActivityMask & ActivityBit(kind)) != 0;
+
+        /// Server-side: flip a single kind's bit and broadcast.
+        public static void SetActivityActive(MyPuckMod.Lobby.LobbyKind kind, bool active)
+        {
+            byte bit = ActivityBit(kind);
+            byte next = active ? (byte)(ActiveActivityMask | bit) : (byte)(ActiveActivityMask & ~bit);
+            BroadcastActiveActivity(next);
+        }
+
+        // Late joiners need the current mask, so we also re-broadcast
+        // to a specific client on connect.
+        public static void BroadcastActiveActivity(byte mask)
         {
             var nm = NetworkManager.Singleton;
             if (nm == null || !nm.IsServer) return;
@@ -2416,9 +2819,9 @@ namespace MyPuckMod.Net
 
             // Update server-local cache first so a same-tick UI refresh
             // sees the new value (CMM doesn't loop back to the sender).
-            if (ActiveActivityKind != kind)
+            if (ActiveActivityMask != mask)
             {
-                ActiveActivityKind = kind;
+                ActiveActivityMask = mask;
                 try { OnActiveActivityChanged?.Invoke(); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] OnActiveActivityChanged threw: " + ex.Message); }
             }
@@ -2434,7 +2837,7 @@ namespace MyPuckMod.Net
                     var w = new FastBufferWriter(1, Allocator.Temp, 1);
                     try
                     {
-                        w.WriteValueSafe(kind);
+                        w.WriteValueSafe(mask);
                         cmm.SendNamedMessage(CMM_ACTIVE_ACTIVITY, cid, w);
                     }
                     finally { w.Dispose(); }
@@ -2451,9 +2854,9 @@ namespace MyPuckMod.Net
             if (NetworkRoles.IsServer) return;
             try
             {
-                reader.ReadValueSafe(out byte kind);
-                if (ActiveActivityKind == kind) return;
-                ActiveActivityKind = kind;
+                reader.ReadValueSafe(out byte mask);
+                if (ActiveActivityMask == mask) return;
+                ActiveActivityMask = mask;
                 try { OnActiveActivityChanged?.Invoke(); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] OnActiveActivityChanged (client) threw: " + ex.Message); }
             }

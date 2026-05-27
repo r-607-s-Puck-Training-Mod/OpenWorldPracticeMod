@@ -51,6 +51,33 @@ namespace MyPuckMod
 
         // ── Public API ─────────────────────────────────────────────────
 
+        // User-tunable master gain for the showcase audio pipeline.  The
+        // theatre screen's AudioSource and every WorkingSpeakerAudio's
+        // AudioSource use AUDIO_VOLUME * MasterVolume as their final volume,
+        // so changing this at runtime updates every active source via
+        // MasterVolumeChanged.  Persisted as OWPKeybindConfig.ShowcaseVolume
+        // and pushed back here on every LoadConfig.
+        private static float _masterVolume = 1f;
+        public static float MasterVolume
+        {
+            get => _masterVolume;
+            set
+            {
+                float clamped = Mathf.Clamp01(value);
+                if (Mathf.Approximately(_masterVolume, clamped)) return;
+                _masterVolume = clamped;
+                ApplyMasterVolumeToScreen();
+                MasterVolumeChanged?.Invoke();
+            }
+        }
+
+        /// <summary>
+        /// Fires after <see cref="MasterVolume"/> changes.  Subscribed to by
+        /// <see cref="WorkingSpeakerAudio"/> so every active speaker rescales
+        /// its AudioSource on the same frame as the theatre screen.
+        /// </summary>
+        public static event Action MasterVolumeChanged;
+
         /// <summary>The screen GameObject, or null if not yet spawned.</summary>
         public static GameObject Screen { get; private set; }
 
@@ -65,6 +92,34 @@ namespace MyPuckMod
 
         /// <summary>Identifier passed to <see cref="TryClaim"/> by whoever currently owns the screen.</summary>
         public static string CurrentOwner { get; private set; }
+
+        /// <summary>
+        /// Current playback time of the main VideoPlayer in seconds, or
+        /// -1 if the player hasn't prepared yet (or has been torn down).
+        /// Used by <see cref="WorkingSpeakerAudio"/> to drift-correct
+        /// each speaker's own VideoPlayer against the main screen so
+        /// every audio source in the theatre area stays in sync.
+        /// </summary>
+        public static double CurrentPlayerTime
+        {
+            get
+            {
+                if (_player == null) return -1.0;
+                try { return _player.isPrepared ? _player.time : -1.0; }
+                catch { return -1.0; }
+            }
+        }
+
+        /// <summary>Length of the showcase video in seconds, or 0 if not yet known.</summary>
+        public static double CurrentPlayerLength
+        {
+            get
+            {
+                if (_player == null) return 0.0;
+                try { return _player.isPrepared ? _player.length : 0.0; }
+                catch { return 0.0; }
+            }
+        }
 
         /// <summary>
         /// Fires whenever the claim state changes.  <c>newOwner</c> is null
@@ -260,6 +315,7 @@ namespace MyPuckMod
         internal static void ResetSubscribers()
         {
             ClaimChanged = null;
+            MasterVolumeChanged = null;
         }
 
         /// <summary>
@@ -446,7 +502,7 @@ namespace MyPuckMod
             _audio.minDistance = AUDIO_MIN_DISTANCE;
             _audio.maxDistance = AUDIO_MAX_DISTANCE;
             _audio.rolloffMode = AudioRolloffMode.Linear;
-            _audio.volume = AUDIO_VOLUME;
+            _audio.volume = AUDIO_VOLUME * _masterVolume;
             _audio.pitch = 1f;
             _audio.loop = false;  // VideoPlayer owns the loop
             _audio.clip = null;
@@ -692,6 +748,13 @@ namespace MyPuckMod
                     PrepareMaterial(mats[i]);
                 r.materials = mats;
             }
+        }
+
+        private static void ApplyMasterVolumeToScreen()
+        {
+            if (_audio == null) return;
+            try { _audio.volume = AUDIO_VOLUME * _masterVolume; }
+            catch (Exception ex) { Debug.LogWarning("[OWP/Theatre] ApplyMasterVolume failed: " + ex.Message); }
         }
 
         private static void DetachInternal()

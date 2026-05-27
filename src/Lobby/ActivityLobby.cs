@@ -46,15 +46,54 @@ namespace MyPuckMod.Lobby
             // that have no mode (CurlingDuel, SkeeballDuel — those
             // currently leave it at 0 which is harmless).
             public byte Mode;
+
+            // ── Launch-queue state ──────────────────────────────────
+            // Host pressed LAUNCH while same-kind activity was running;
+            // lobby holds open in line until the running activity ends.
+            public bool  IsQueued;
+            // Match-ready countdown end time (Time.time wallclock).  Set
+            // when the prior same-kind activity finalises.  0 while no
+            // countdown is ticking.  Auto-launch fires once we hit it.
+            public float MatchReadyAtAbs;
+
+            // Serialize this lobby's queue state into the wire byte:
+            //   QUEUE_OPEN (0xFF)  — host hasn't launched yet
+            //   QUEUE_WAITING (0xFE) — queued, no countdown yet
+            //   0..200 — countdown active, that many seconds remain
+            public byte SnapshotQueueByte()
+            {
+                if (MatchReadyAtAbs > 0f)
+                {
+                    int secs = Mathf.CeilToInt(MatchReadyAtAbs - Time.time);
+                    if (secs < 0) secs = 0;
+                    if (secs > 200) secs = 200;
+                    return (byte)secs;
+                }
+                if (IsQueued) return MyPuckMod.Net.OpenWorldNetworkSync.QUEUE_WAITING;
+                return MyPuckMod.Net.OpenWorldNetworkSync.QUEUE_OPEN;
+            }
         }
+
+        // Seconds of "match ready" countdown between the prior activity
+        // ending and the queued lobby auto-launching.  Gives members a
+        // moment to skate to the queue area before teleport.
+        public const float MatchReadyCountdownSec = 10f;
+        // Cadence for re-broadcasting the lobby snapshot while a
+        // countdown is active so clients see the seconds tick down.
+        private const float CountdownBroadcastInterval = 0.5f;
+        private static float _nextCountdownBroadcastAbs;
 
         // One slot per kind.  Length matches the enum count; index by (int)kind.
         private static readonly State[] _lobbies = BuildEmpty();
 
         private static State[] BuildEmpty()
         {
-            var arr = new State[4];
-            for (int i = 0; i < arr.Length; i++)
+            // Length derived from the enum so a new LobbyKind value
+            // doesn't silently get a missing slot.  Get(kind) still
+            // indexes by (int)kind, so values must stay contiguous 0..N-1.
+            int n = System.Enum.GetValues(typeof(LobbyKind)).Length;
+            var arr = new State[n];
+            for (int i = 0; i < n; i++)
                 arr[i] = new State { Kind = (LobbyKind)i };
             return arr;
         }
@@ -92,34 +131,11 @@ namespace MyPuckMod.Lobby
                 return;
             }
 
-            // Block opens while ANY activity is running.  No point queuing
-            // a second activity when the first is still in flight — its
-            // Start() would reject the launch anyway, leaving a stuck-open
-            // lobby on everyone's side panel.
-            string runningName = ResolveRunningActivityName();
-            if (runningName != null)
-            {
-                Feedback(hostId, runningName + " is currently in progress. Wait for it to finish.");
-                return;
-            }
-
             // Auto-leave any other lobbies the host was queueing in,
-            // so they can't be in two queues at once.
+            // so they can't be in two queues at once.  (Each kind has
+            // its own plot/queue, so cross-kind lobbies are allowed to
+            // coexist — host just can't be in two at once.)
             LeaveAllExcept(hostId, kind);
-
-            // One-lobby-at-a-time rule across the whole server.  After
-            // LeaveAllExcept the caller is out of every other kind's
-            // lobby, but a DIFFERENT host's lobby may still be open —
-            // reject so the side panel never shows two competing lobbies.
-            foreach (var other in _lobbies)
-            {
-                if (other == null || other == s) continue;
-                if (!other.IsOpen) continue;
-                Feedback(hostId, "A " + other.Kind.DisplayName() + " lobby is already open"
-                                 + (other.HostName != null ? " (host: " + other.HostName + ")" : "")
-                                 + ".  Only one lobby at a time.");
-                return;
-            }
 
             string name = ResolveName(hostId);
             s.HostId = hostId;
@@ -190,15 +206,19 @@ namespace MyPuckMod.Lobby
             return null;
         }
 
-        // Display name of any currently-running activity, or null when
-        // the server is idle.  Used to gate Open() so a lobby can't be
-        // staged while a duel / trial is still in flight.
-        private static string ResolveRunningActivityName()
+        // Per-kind "is this minigame running right now?" check.  Used
+        // by Launch to decide whether to fire immediately or queue, and
+        // by OnActivityEnded to know whose queue head to release.
+        private static bool IsKindActive(LobbyKind kind)
         {
-            if (TimeTrial.IsActive)    return "Time Trial";
-            if (SkeeballDuel.IsActive) return "Skeeball Duel";
-            if (DartsDuel.IsActive)    return "Darts Duel";
-            return null;
+            switch (kind)
+            {
+                case LobbyKind.DartsDuel:    return DartsDuel.IsActive;
+                case LobbyKind.SkeeballDuel: return SkeeballDuel.IsActive;
+                case LobbyKind.CurlingDuel:  return CurlingDuel.IsActive;
+                case LobbyKind.TimeTrial:    return TimeTrial.IsActive;
+            }
+            return false;
         }
 
         public static void Join(LobbyKind kind, ulong clientId)
@@ -220,6 +240,15 @@ namespace MyPuckMod.Lobby
             if (s.Members.Count >= kind.MaxMembers())
             {
                 Feedback(clientId, kind.DisplayName() + " lobby is full.");
+                return;
+            }
+            // Reject join from inside a running activity — same reason
+            // as AcceptInvite, plus prevents the queue prompt's JOIN
+            // hotkey from launching a stale join while the player's
+            // current trial / curling round is in flight.
+            if (IsClientInAnyActiveActivity(clientId))
+            {
+                Feedback(clientId, "Can't join — finish your current activity first.");
                 return;
             }
 
@@ -269,7 +298,31 @@ namespace MyPuckMod.Lobby
             if (!NetworkRoles.IsServer) return;
             // Close the popup regardless of outcome.
             try { OpenWorldNetworkSync.SendLobbyInviteToClient(clientId, false, kind, 0, null); } catch { }
+            // Reject the accept if the player is already mid-activity —
+            // accepting from inside a curling round / trial would warp
+            // them out of their current match and leave the other
+            // participants stuck waiting on a phantom player.
+            if (IsClientInAnyActiveActivity(clientId))
+            {
+                Feedback(clientId, "Can't accept — finish your current activity first.");
+                return;
+            }
             Join(kind, clientId);
+        }
+
+        /// <summary>
+        /// True if <paramref name="clientId"/> is a participant in any
+        /// currently-running activity (darts duel, curling, skeeball,
+        /// time trial).  Used to gate Join / AcceptInvite so a player
+        /// mid-match can't be silently warped out.
+        /// </summary>
+        public static bool IsClientInAnyActiveActivity(ulong clientId)
+        {
+            try { if (DartsDuel.IsParticipant(clientId))    return true; } catch { }
+            try { if (CurlingDuel.IsParticipant(clientId))  return true; } catch { }
+            try { if (SkeeballDuel.IsParticipant(clientId)) return true; } catch { }
+            try { if (TimeTrial.IsParticipant(clientId))    return true; } catch { }
+            return false;
         }
 
         public static void DeclineInvite(LobbyKind kind, ulong clientId)
@@ -339,6 +392,12 @@ namespace MyPuckMod.Lobby
                 Feedback(callerId, "Only the host can launch.");
                 return;
             }
+            // Already in line — second LAUNCH press is a no-op.
+            if (s.IsQueued || s.MatchReadyAtAbs > 0f)
+            {
+                Feedback(callerId, "Lobby is already queued.");
+                return;
+            }
             int min = kind.MinMembers();
             if (s.Members.Count < min)
             {
@@ -346,13 +405,27 @@ namespace MyPuckMod.Lobby
                 return;
             }
 
-            // Hand off to the activity-specific launcher.  Each path is
-            // responsible for the actual teleport / state-machine kick.
-            // Close the lobby BEFORE launching so a launch failure can't
-            // strand the lobby in a half-started state.
+            // Same-kind activity already running — hold this lobby in
+            // line.  Its turn comes when the running activity ends and
+            // the match-ready countdown elapses.
+            if (IsKindActive(kind))
+            {
+                s.IsQueued = true;
+                Announce(s, "Queued — the current minigame on this plot is still running.");
+                Broadcast();
+                return;
+            }
+
+            LaunchInternal(s);
+        }
+
+        // Actually fire the activity — closes the lobby and dispatches
+        // into the kind-specific Start.  Both the immediate Launch path
+        // and the queue-drain auto-launch flow through here.
+        private static void LaunchInternal(State s)
+        {
+            LobbyKind kind = s.Kind;
             var snapshot = new List<ulong>(s.Members);
-            // Snapshot the mode BEFORE CloseInternal wipes the State —
-            // we need it to pass to the darts / time-trial launcher.
             byte modeByte = s.Mode;
             CloseInternal(s, null);
             Broadcast();
@@ -366,11 +439,79 @@ namespace MyPuckMod.Lobby
                     SkeeballDuel.Start(snapshot, (SkeeballGameMode)modeByte);
                     break;
                 case LobbyKind.CurlingDuel:
-                    LaunchActivityTeleport(snapshot, ActivityKind.Curling,  "Curling duel started.");
+                    CurlingDuel.Start(snapshot);
                     break;
                 case LobbyKind.TimeTrial:
                     TimeTrial.Start(snapshot, (TimeTrialMode)modeByte);
                     break;
+            }
+        }
+
+        /// <summary>
+        /// Called by each activity's finalise path when it returns to
+        /// Idle.  If a same-kind lobby is queued, start its match-ready
+        /// countdown.  Auto-launch fires in <see cref="TickServer"/>
+        /// once the countdown expires.
+        /// </summary>
+        public static void OnActivityEnded(LobbyKind kind)
+        {
+            if (!NetworkRoles.IsServer) return;
+            var s = Get(kind);
+            if (s == null || !s.IsOpen || !s.IsQueued) return;
+            if (s.MatchReadyAtAbs > 0f) return; // already counting down
+            s.MatchReadyAtAbs = Time.time + MatchReadyCountdownSec;
+            Announce(s, "Match ready — starting in "
+                       + Mathf.CeilToInt(MatchReadyCountdownSec) + " seconds.");
+            Broadcast();
+        }
+
+        /// <summary>
+        /// Server-side per-frame tick.  Drains expired match-ready
+        /// countdowns (auto-launching) and re-broadcasts the snapshot
+        /// at <see cref="CountdownBroadcastInterval"/> cadence so
+        /// clients see the seconds tick down.
+        /// </summary>
+        public static void TickServer()
+        {
+            if (!NetworkRoles.IsServer) return;
+            float now = Time.time;
+            bool anyCountdownActive = false;
+
+            foreach (var s in _lobbies)
+            {
+                if (s == null || !s.IsOpen) continue;
+                if (s.MatchReadyAtAbs <= 0f) continue;
+
+                if (now >= s.MatchReadyAtAbs)
+                {
+                    // Countdown expired — actually launch.  LaunchInternal
+                    // CloseInternals the lobby (clears IsQueued + timer)
+                    // and broadcasts.
+                    int min = s.Kind.MinMembers();
+                    if (s.Members.Count < min)
+                    {
+                        Announce(s, "Auto-launch cancelled — lobby fell below "
+                                    + min + " players.");
+                        s.IsQueued        = false;
+                        s.MatchReadyAtAbs = 0f;
+                        Broadcast();
+                        continue;
+                    }
+                    LaunchInternal(s);
+                }
+                else
+                {
+                    anyCountdownActive = true;
+                }
+            }
+
+            // While at least one lobby is counting down, push a snapshot
+            // refresh every ~0.5s so the "STARTS IN Ns" label updates on
+            // every client without per-frame chatter.
+            if (anyCountdownActive && now >= _nextCountdownBroadcastAbs)
+            {
+                _nextCountdownBroadcastAbs = now + CountdownBroadcastInterval;
+                Broadcast();
             }
         }
 
@@ -419,18 +560,6 @@ namespace MyPuckMod.Lobby
             DartsDuel.LaunchMulti(participants, mode);
         }
 
-        private static void LaunchActivityTeleport(List<ulong> members, ActivityKind kind, string startMsg)
-        {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
-            foreach (var id in members)
-            {
-                var p = pm?.GetPlayerByClientId(id);
-                if (p == null) continue;
-                ActivityTeleporter.TeleportTo(p, kind);
-                Feedback(id, startMsg);
-            }
-        }
-
         // ── Internals ────────────────────────────────────────────────
 
         private static void LeaveAllExcept(ulong clientId, LobbyKind keep)
@@ -462,6 +591,8 @@ namespace MyPuckMod.Lobby
             s.HostName = null;
             s.Members.Clear();
             s.MemberNames.Clear();
+            s.IsQueued        = false;
+            s.MatchReadyAtAbs = 0f;
         }
 
         private static void Broadcast()

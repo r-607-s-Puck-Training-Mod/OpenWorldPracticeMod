@@ -295,18 +295,25 @@ namespace MyPuckMod.UI
 
             var snaps = OpenWorldNetworkSync.LobbySnapshots;
             int openCount = snaps != null ? snaps.Length : 0;
-            bool anyRunning = OpenWorldNetworkSync.ActiveActivityKind != OpenWorldNetworkSync.ActiveActivityNone;
+            byte runningMask = OpenWorldNetworkSync.ActiveActivityMask;
+            bool anyRunning = runningMask != OpenWorldNetworkSync.ActiveActivityNone;
 
             if (_lobbyTabLabel != null)
                 _lobbyTabLabel.text = anyRunning ? "LIVE"
                     : (openCount > 0 ? ("LOBBY " + openCount) : "LOBBIES");
 
-            // Live-trial row goes at the top so the CANCEL button is
-            // the most prominent thing in the panel while something is
-            // actually running.
+            // One LIVE row per running activity — bits of the mask map
+            // 1:1 to LobbyKind enum values (DartsDuel=0, SkeeballDuel=1,
+            // CurlingDuel=2, TimeTrial=3).  Concurrent kinds each get
+            // their own CANCEL row so any participant / admin can stop
+            // the right one.
             if (anyRunning)
             {
-                _lobbyList.Add(BuildRunningActivityRow(OpenWorldNetworkSync.ActiveActivityKind));
+                for (int b = 0; b < 8; b++)
+                {
+                    if ((runningMask & (1 << b)) == 0) continue;
+                    _lobbyList.Add(BuildRunningActivityRow((byte)b));
+                }
             }
 
             if (openCount == 0 && !anyRunning)
@@ -401,8 +408,9 @@ namespace MyPuckMod.UI
                     case LobbyKind.DartsDuel:
                         OpenWorldNetworkSync.SendCommandToServer("/darts cancel");
                         break;
-                    // Curling has no state machine — its "duel" is just
-                    // a one-shot teleport, so there's nothing to cancel.
+                    case LobbyKind.CurlingDuel:
+                        OpenWorldNetworkSync.SendCommandToServer("/owp_curling_cancel");
+                        break;
                 }
             }
             catch (Exception ex)
@@ -514,19 +522,49 @@ namespace MyPuckMod.UI
             actionRow.style.marginTop = 6;
             actionRow.style.flexWrap = UITK.Wrap.Wrap;
 
+            // Queue / countdown label shown in place of LAUNCH once a
+            // host has pressed it:
+            //   QUEUE_WAITING (0xFE) → "QUEUED"
+            //   0..200               → "STARTS IN Ns"
+            //   QUEUE_OPEN (0xFF)    → null (normal LAUNCH button)
+            string queueLaunchLabel = null;
+            if (snap.QueueByte == OpenWorldNetworkSync.QUEUE_WAITING)
+                queueLaunchLabel = "QUEUED";
+            else if (snap.QueueByte != OpenWorldNetworkSync.QUEUE_OPEN)
+                queueLaunchLabel = "STARTS IN " + snap.QueueByte + "s";
+
             if (selfIsHost)
             {
                 AddLobbyAction(actionRow, "INVITE", Accent, AccentDim, () => OpenLobbyInvitePicker(kind));
-                AddLobbyAction(actionRow, "LAUNCH",
-                    snap.Members.Length >= kind.MinMembers() ? Accent : new Color(0.4f, 0.4f, 0.45f, 1f),
-                    AccentDim,
-                    () => RequestLobbyLaunch(kind));
+                if (queueLaunchLabel != null)
+                {
+                    // Replace LAUNCH with a non-interactive queue label —
+                    // pressing LAUNCH while already queued is a no-op
+                    // server-side, but disabling the button avoids
+                    // confusing repeated taps and reads cleaner.
+                    AddLobbyAction(actionRow, queueLaunchLabel,
+                        AccentDim, new Color(Accent.r * 0.25f, Accent.g * 0.25f, Accent.b * 0.25f, 1f),
+                        () => { });
+                }
+                else
+                {
+                    AddLobbyAction(actionRow, "LAUNCH",
+                        snap.Members.Length >= kind.MinMembers() ? Accent : new Color(0.4f, 0.4f, 0.45f, 1f),
+                        AccentDim,
+                        () => RequestLobbyLaunch(kind));
+                }
                 AddLobbyAction(actionRow, "CANCEL",
                     Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
                     () => SendLobbyAction(3, kind, 0));
             }
             else if (selfIsMember)
             {
+                if (queueLaunchLabel != null)
+                {
+                    AddLobbyAction(actionRow, queueLaunchLabel,
+                        AccentDim, new Color(Accent.r * 0.25f, Accent.g * 0.25f, Accent.b * 0.25f, 1f),
+                        () => { });
+                }
                 AddLobbyAction(actionRow, "LEAVE",
                     Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
                     () => SendLobbyAction(2, kind, 0));
@@ -682,22 +720,14 @@ namespace MyPuckMod.UI
             var btnRow = new UITK.VisualElement();
             btnRow.style.flexDirection = UITK.FlexDirection.Row;
 
-            var acceptBtn = MakePopupButton("ACCEPT", Accent, AccentDim);
-            acceptBtn.clicked += () =>
-            {
-                SendLobbyAction(6, _lobbyInviteKind, 0);
-                HideLobbyInvitePopup();
-            };
+            var acceptBtn = MakePopupButton("ACCEPT (Y)", Accent, AccentDim);
+            acceptBtn.clicked += () => TryAcceptLobbyInvite();
             btnRow.Add(acceptBtn);
 
-            var declineBtn = MakePopupButton("DECLINE", Danger,
+            var declineBtn = MakePopupButton("DECLINE (N)", Danger,
                 new Color(Danger.r * 0.45f, Danger.g * 0.2f, Danger.b * 0.2f, 1f));
             declineBtn.style.marginLeft = 6;
-            declineBtn.clicked += () =>
-            {
-                SendLobbyAction(7, _lobbyInviteKind, 0);
-                HideLobbyInvitePopup();
-            };
+            declineBtn.clicked += () => DeclineLobbyInvite();
             btnRow.Add(declineBtn);
 
             _lobbyInvitePopup.Add(btnRow);
@@ -708,6 +738,14 @@ namespace MyPuckMod.UI
         public void ShowLobbyInvitePopup(LobbyKind kind, string hostName)
         {
             if (_lobbyInvitePopup == null) return;
+            // Don't surface invites at all while the player is in a
+            // running activity — accepting from inside a match would
+            // either fail server-side or strand the other participants.
+            // The server's AcceptInvite path also rejects, but suppressing
+            // the popup keeps the UX clean (no flashing accept button
+            // that does nothing).
+            if (UI.ActivityHud.Instance != null && UI.ActivityHud.Instance.IsActive)
+                return;
             _lobbyInviteKind = kind;
             if (_lobbyInviteLabel != null)
             {
@@ -721,6 +759,56 @@ namespace MyPuckMod.UI
         {
             if (_lobbyInvitePopup == null) return;
             _lobbyInvitePopup.style.display = UITK.DisplayStyle.None;
+        }
+
+        public bool LobbyInvitePopupVisible => _lobbyInvitePopup != null
+            && _lobbyInvitePopup.style.display == UITK.DisplayStyle.Flex;
+
+        /// <summary>
+        /// Send Accept for the currently-shown lobby invite, unless the
+        /// local player is already mid-activity — accepting an invite
+        /// from inside a curling round / trial would either fail
+        /// server-side (already a participant in another lobby) or
+        /// silently warp the player out of their current match.  Block
+        /// at the source with a small status flash so the player knows
+        /// why nothing happened.
+        /// </summary>
+        private void TryAcceptLobbyInvite()
+        {
+            if (UI.ActivityHud.Instance != null && UI.ActivityHud.Instance.IsActive)
+            {
+                if (_lobbyInviteLabel != null)
+                    _lobbyInviteLabel.text = "Can't accept — finish your current activity first.";
+                return;
+            }
+            SendLobbyAction(6, _lobbyInviteKind, 0);
+            HideLobbyInvitePopup();
+        }
+
+        private void DeclineLobbyInvite()
+        {
+            SendLobbyAction(7, _lobbyInviteKind, 0);
+            HideLobbyInvitePopup();
+        }
+
+        /// <summary>
+        /// Y / N hotkey handler for the lobby-invite popup.  Returns
+        /// true if the key fired an action (so the caller can
+        /// early-return).  Mirrors the darts-challenge popup pattern.
+        /// </summary>
+        public bool TryHandleLobbyInviteHotkey(UnityEngine.InputSystem.Key key)
+        {
+            if (!LobbyInvitePopupVisible) return false;
+            switch (key)
+            {
+                case UnityEngine.InputSystem.Key.Y:
+                    TryAcceptLobbyInvite();
+                    return true;
+                case UnityEngine.InputSystem.Key.N:
+                    DeclineLobbyInvite();
+                    return true;
+            }
+            return false;
         }
 
         // ─────────────────────────────────────────────────────────────
@@ -836,9 +924,18 @@ namespace MyPuckMod.UI
             if (!showKind.HasValue) return "none";
             var kind = showKind.Value;
             ResolveLobbyView(kind, out var exists, out var selfIsHost, out var selfIsMember,
-                              out int count, out string hostName);
+                              out int count, out string hostName, out byte queueByte);
+            // Coalesce countdown bytes (0..200) into a single bucket so
+            // the once-per-second tick doesn't auto-undismiss the prompt
+            // every time the seconds change.  QUEUE_OPEN / QUEUE_WAITING
+            // stay distinct so a transition into / out of queue still
+            // resurfaces the popup.
+            byte qsig = queueByte;
+            if (qsig != OpenWorldNetworkSync.QUEUE_OPEN
+                && qsig != OpenWorldNetworkSync.QUEUE_WAITING) qsig = 0;
             return ((int)kind) + "|" + (exists ? 1 : 0) + "|" + (selfIsHost ? 1 : 0)
-                   + "|" + (selfIsMember ? 1 : 0) + "|" + count + "|" + (hostName ?? "");
+                   + "|" + (selfIsMember ? 1 : 0) + "|" + count + "|" + (hostName ?? "")
+                   + "|" + qsig;
         }
 
         // Walk the current LobbySnapshots and return the kind of any
@@ -908,12 +1005,14 @@ namespace MyPuckMod.UI
 
         /// <summary>
         /// Recomputes the queue prompt's visibility, status text, and
-        /// button row.  Shown when self is in a lobby (anywhere on
-        /// the map) OR standing inside an authored QueueArea volume;
-        /// hidden otherwise, or while an activity is actively running,
-        /// or while the user has dismissed the popup for the current
-        /// lobby state.  Called from BuildLobbySideUI, the queue-area
-        /// presence poller, and both snapshot subscriptions.
+        /// button row.  Shown when self is in a lobby (anywhere on the
+        /// map) OR standing inside an authored QueueArea volume; hidden
+        /// otherwise, while the F1 panel is open, or while the user has
+        /// dismissed the popup for the current lobby state.  Surfaces
+        /// the QUEUED / STARTS IN Ns state when the lobby is in line
+        /// behind a running same-kind minigame.  Called from
+        /// BuildLobbySideUI, the queue-area presence poller, and both
+        /// snapshot subscriptions.
         /// </summary>
         private void RefreshQueuePrompt()
         {
@@ -927,6 +1026,33 @@ namespace MyPuckMod.UI
             QueuePromptLaunchAvailable  = false;
             QueuePromptLeaveAvailable   = false;
             QueuePromptCancelAvailable  = false;
+
+            // Hard-hide whenever the mod isn't presence-active — covers
+            // main menu, locker room, vanilla-server connection, etc.
+            // Without this, walking out of a queue area + disconnecting
+            // could leave the prompt floating on the title screen until
+            // the next session activated ModPresence.
+            if (!Net.ModPresence.Active)
+            {
+                _queuePromptShownKind = null;
+                _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+                return;
+            }
+
+            // Hard-hide while the local player is mid-activity.  Their
+            // ActivityHud overlay confirms they're already in a running
+            // minigame (target session / curling stand / trial start),
+            // so a "HOST" button on the same plot would either reject
+            // server-side (already a participant) or worse, queue
+            // another lobby behind their own running activity.  Also
+            // covers the "during trial start I got prompted to host a
+            // trial" report.
+            if (UI.ActivityHud.Instance != null && UI.ActivityHud.Instance.IsActive)
+            {
+                _queuePromptShownKind = null;
+                _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+                return;
+            }
 
             // Effective kind to display:
             //   - If self is in a lobby, show that lobby's info (so
@@ -944,13 +1070,17 @@ namespace MyPuckMod.UI
                 return;
             }
 
-            // Suppress the host/join prompt entirely while ANY activity
-            // is running — participants are racing / playing, and a
-            // non-participant standing in a queue area can't host
-            // either (the server refuses Open while an activity is in
-            // progress).  Cancel for live activities is surfaced via
-            // the F1 side panel, not here.
-            if (OpenWorldNetworkSync.ActiveActivityKind != OpenWorldNetworkSync.ActiveActivityNone)
+            // Hide the host prompt for the kind currently RUNNING server-
+            // side (TimeTrial mid-match, CurlingDuel mid-round, etc.)
+            // when the player isn't a member/host of an open lobby of
+            // that kind — they can't usefully host another one until
+            // the existing match ends.  We do still allow the prompt
+            // when self IS in a lobby (queue countdown / launch path)
+            // because that state has its own CANCEL / LEAVE buttons.
+            byte runningMask = OpenWorldNetworkSync.ActiveActivityMask;
+            bool selfInLobby = FindLocalLobbyKind().HasValue;
+            if (!selfInLobby
+                && (runningMask & (1 << (int)showKind.Value)) != 0)
             {
                 _queuePromptShownKind = null;
                 _queuePromptPanel.style.display = UITK.DisplayStyle.None;
@@ -1004,7 +1134,7 @@ namespace MyPuckMod.UI
             LobbyKind kind = showKind.Value;
             _queuePromptShownKind = kind;
             ResolveLobbyView(kind, out var exists, out var selfIsHost, out var selfIsMember,
-                              out int memberCount, out string hostName);
+                              out int memberCount, out string hostName, out byte queueByte);
 
             _queuePromptButtonRow.Clear();
             if (_queuePromptTitle != null) _queuePromptTitle.text = kind.DisplayName().ToUpper();
@@ -1013,6 +1143,14 @@ namespace MyPuckMod.UI
             int min = kind.MinMembers();
             Color disabled = new Color(0.4f, 0.4f, 0.45f, 1f);
             Color dangerBg = new Color(Danger.r * 0.45f, Danger.g * 0.2f, Danger.b * 0.2f, 1f);
+
+            // Queued / countdown state shared between host + member views.
+            bool isQueued    = exists && queueByte == OpenWorldNetworkSync.QUEUE_WAITING;
+            bool isCountdown = exists && queueByte != OpenWorldNetworkSync.QUEUE_WAITING
+                                      && queueByte != OpenWorldNetworkSync.QUEUE_OPEN;
+            string queueStatus = isCountdown
+                ? "Match ready — starts in " + queueByte + "s."
+                : (isQueued ? "Queued — waiting for the current minigame to end." : null);
 
             if (!exists)
             {
@@ -1023,29 +1161,48 @@ namespace MyPuckMod.UI
             }
             else if (selfIsHost)
             {
-                _queuePromptStatus.text = "Your lobby. " + memberCount + "/" + max
-                                          + " ready. Launch when everyone's in.";
-                bool canLaunch = memberCount >= min;
-                AddQueuePromptButton("LAUNCH (L)",
-                    canLaunch ? Accent : disabled, AccentDim,
-                    () =>
-                    {
-                        if (!canLaunch) return;
-                        // Route through RequestLobbyLaunch so darts /
-                        // time-trial get their mode picker modal
-                        // instead of skipping straight to the game.
-                        RequestLobbyLaunch(kind);
-                    });
-                QueuePromptLaunchAvailable = canLaunch;
-                AddQueuePromptButton("CANCEL (K)", Danger, dangerBg,
-                    () => SendLobbyAction(3, kind, 0));
-                QueuePromptCancelAvailable = true;
+                if (queueStatus != null)
+                {
+                    _queuePromptStatus.text = queueStatus;
+                    AddQueuePromptButton(isCountdown ? ("STARTS IN " + queueByte + "s") : "QUEUED",
+                        disabled, new Color(Accent.r * 0.25f, Accent.g * 0.25f, Accent.b * 0.25f, 1f),
+                        () => { });
+                    AddQueuePromptButton("CANCEL (K)", Danger, dangerBg,
+                        () => SendLobbyAction(3, kind, 0));
+                    QueuePromptCancelAvailable = true;
+                }
+                else
+                {
+                    _queuePromptStatus.text = "Your lobby. " + memberCount + "/" + max
+                                              + " ready. Launch when everyone's in.";
+                    bool canLaunch = memberCount >= min;
+                    AddQueuePromptButton("LAUNCH (L)",
+                        canLaunch ? Accent : disabled, AccentDim,
+                        () =>
+                        {
+                            if (!canLaunch) return;
+                            // Route through RequestLobbyLaunch so darts /
+                            // time-trial get their mode picker modal
+                            // instead of skipping straight to the game.
+                            RequestLobbyLaunch(kind);
+                        });
+                    QueuePromptLaunchAvailable = canLaunch;
+                    AddQueuePromptButton("CANCEL (K)", Danger, dangerBg,
+                        () => SendLobbyAction(3, kind, 0));
+                    QueuePromptCancelAvailable = true;
+                }
             }
             else if (selfIsMember)
             {
-                _queuePromptStatus.text = (string.IsNullOrEmpty(hostName) ? "Host" : hostName)
-                                          + "'s lobby. " + memberCount + "/" + max
-                                          + ". Waiting for launch.";
+                _queuePromptStatus.text = queueStatus
+                    ?? ((string.IsNullOrEmpty(hostName) ? "Host" : hostName)
+                        + "'s lobby. " + memberCount + "/" + max + ". Waiting for launch.");
+                if (isCountdown)
+                {
+                    AddQueuePromptButton("STARTS IN " + queueByte + "s",
+                        disabled, new Color(Accent.r * 0.25f, Accent.g * 0.25f, Accent.b * 0.25f, 1f),
+                        () => { });
+                }
                 AddQueuePromptButton("LEAVE (K)", Danger, dangerBg,
                     () => SendLobbyAction(2, kind, 0));
                 QueuePromptLeaveAvailable = true;
@@ -1080,10 +1237,10 @@ namespace MyPuckMod.UI
         // Walk the current LobbySnapshots for the given activity kind.
         // Returns false-default values when no matching lobby exists.
         private static void ResolveLobbyView(LobbyKind kind, out bool exists, out bool selfIsHost,
-            out bool selfIsMember, out int memberCount, out string hostName)
+            out bool selfIsMember, out int memberCount, out string hostName, out byte queueByte)
         {
             exists = false; selfIsHost = false; selfIsMember = false;
-            memberCount = 0; hostName = null;
+            memberCount = 0; hostName = null; queueByte = OpenWorldNetworkSync.QUEUE_OPEN;
 
             var snaps = OpenWorldNetworkSync.LobbySnapshots;
             if (snaps == null) return;
@@ -1095,6 +1252,7 @@ namespace MyPuckMod.UI
                 hostName     = snaps[i].HostName;
                 memberCount  = snaps[i].Members != null ? snaps[i].Members.Length : 0;
                 selfIsHost   = snaps[i].HostId == selfId;
+                queueByte    = snaps[i].QueueByte;
                 if (snaps[i].Members != null)
                 {
                     for (int j = 0; j < snaps[i].Members.Length; j++)

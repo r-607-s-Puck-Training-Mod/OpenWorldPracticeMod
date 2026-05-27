@@ -61,6 +61,28 @@ namespace MyPuckMod.UI
         private bool   _scoreMode;
         private string _scoreTimeText;
 
+        // Warning overlay — temporary banner that REPLACES the phase /
+        // time labels for a fixed duration without touching the
+        // underlying activity state.  Used by MovingTarget's no-target
+        // zone grace timer: "NO TARGET ZONE" + "10s" countdown.  When
+        // <see cref="ClearWarning"/> fires (or the countdown expires)
+        // LateUpdate goes back to the regular activity / idle rendering
+        // — the target's MM:SS resumes from where it left off because
+        // _activeLabel and _activeEndsAt are never touched by the
+        // warning path.
+        private string _warningLabel;
+        private float  _warningEndsAt;
+        // Tracks whether we've applied the red warning tint to the
+        // phase/time labels so we know to revert their colour to the
+        // cascaded default after the overlay clears.  Without this,
+        // the labels stayed red into the next idle/active frame and
+        // every subsequent area transition looked alarming.
+        private bool   _warningColorApplied;
+        // Bright crimson — high enough red channel to read clearly
+        // against the HUD's dark backdrop, low enough green/blue so it
+        // doesn't wash out into orange under TMP's outline / bloom.
+        private static readonly Color WarningColor = new Color(1.0f, 0.25f, 0.25f, 1f);
+
         public bool IsActive => _activeLabel != null;
 
         /// <summary>
@@ -83,6 +105,12 @@ namespace MyPuckMod.UI
         public static void EnsureCreated()
         {
             if (Instance != null) return;
+            // Headless dedicated servers have no UIGameState to overlay, no
+            // local player to label, and no display to render to.  Creating
+            // the MonoBehaviour anyway leaves a DontDestroyOnLoad object
+            // doing a FindFirstObjectByType<UIGameState> scan every frame
+            // for the lifetime of the server.  Skip entirely.
+            if (Net.NetworkRoles.IsDedicatedServer) return;
             var go = new GameObject("OWP_ActivityHud");
             DontDestroyOnLoad(go);
             Instance = go.AddComponent<ActivityHud>();
@@ -177,7 +205,40 @@ namespace MyPuckMod.UI
             _countdownEndsAt = 0f;
             _scoreMode       = false;
             _scoreTimeText   = null;
+            // Clear any warning overlay too — if the activity itself
+            // ends (target expired, server-side teardown) the warning
+            // banner has nothing left to warn about.
+            _warningLabel    = null;
+            _warningEndsAt   = 0f;
             if (wasActive) FireStateChanged();
+        }
+
+        /// <summary>
+        /// Show a temporary "warning" banner over the phase/time labels
+        /// for <paramref name="durationSeconds"/> seconds.  The banner
+        /// COEXISTS with any active activity — it does not clear
+        /// <see cref="_activeLabel"/> or change the activity's deadline,
+        /// so when the warning expires (or <see cref="ClearWarning"/>
+        /// fires) the underlying target / minigame HUD resumes exactly
+        /// where it was.  Re-callable: subsequent calls update the
+        /// text + extend the deadline without flicker.
+        /// </summary>
+        public void ShowWarning(string label, float durationSeconds)
+        {
+            _warningLabel  = label ?? "";
+            _warningEndsAt = Time.unscaledTime + Mathf.Max(0f, durationSeconds);
+            EnsureLabelsVisible();
+        }
+
+        /// <summary>
+        /// Explicit clear of the warning overlay.  Used when the
+        /// condition that triggered the warning resolves (player leaves
+        /// no-target zone) before the countdown reaches zero.
+        /// </summary>
+        public void ClearWarning()
+        {
+            _warningLabel  = null;
+            _warningEndsAt = 0f;
         }
 
         private static void FireStateChanged()
@@ -204,6 +265,53 @@ namespace MyPuckMod.UI
             if (_phaseLabel == null || _timeLabel == null)
             {
                 if (!TryResolveLabels()) return;
+            }
+
+            // Defensive re-hide of the team score boxes.  Vanilla's
+            // OnGameStateChanged path can flip display back to Flex when
+            // the period state mutates (warmup → game → overtime), and
+            // a one-shot hide in TryResolveLabels lets the boxes re-pop
+            // up briefly between server ticks.  Cheap StyleEnum write
+            // when already None, so re-applying every frame is fine.
+            if (_blueScoreLabel != null && _blueScoreLabel.style.display != DisplayStyle.None)
+                _blueScoreLabel.style.display = DisplayStyle.None;
+            if (_redScoreLabel != null && _redScoreLabel.style.display != DisplayStyle.None)
+                _redScoreLabel.style.display = DisplayStyle.None;
+
+            // Warning overlay takes precedence over both active + idle
+            // rendering so the no-target-zone countdown is visible even
+            // when the target's normal MM:SS HUD is running underneath
+            // it.  Auto-expires when the countdown hits zero; the
+            // underlying activity state is left untouched so it resumes
+            // naturally on the next LateUpdate.  Text is tinted red so
+            // the warning is unmistakable against the regular white-ish
+            // phase / time labels — colour is reverted to the cascaded
+            // default (StyleKeyword.Null) when the overlay clears.
+            if (_warningLabel != null)
+            {
+                float warnRemaining = _warningEndsAt - Time.unscaledTime;
+                if (warnRemaining > 0f)
+                {
+                    _phaseLabel.style.display = DisplayStyle.Flex;
+                    _timeLabel.style.display  = DisplayStyle.Flex;
+                    _phaseLabel.style.color   = new UnityEngine.UIElements.StyleColor(WarningColor);
+                    _timeLabel.style.color    = new UnityEngine.UIElements.StyleColor(WarningColor);
+                    _phaseLabel.text = _warningLabel;
+                    _timeLabel.text  = Mathf.CeilToInt(warnRemaining).ToString() + "s";
+                    _warningColorApplied = true;
+                    return;
+                }
+                _warningLabel  = null;
+                _warningEndsAt = 0f;
+            }
+            // Restore label colours once the overlay has cleared so the
+            // idle / active branches paint in the cascaded default
+            // instead of a lingering red.
+            if (_warningColorApplied)
+            {
+                _phaseLabel.style.color = UnityEngine.UIElements.StyleKeyword.Null;
+                _timeLabel.style.color  = UnityEngine.UIElements.StyleKeyword.Null;
+                _warningColorApplied = false;
             }
 
             if (_activeLabel == null)
@@ -310,6 +418,21 @@ namespace MyPuckMod.UI
             return _phaseLabel != null && _timeLabel != null;
         }
 
+        // Debounce for the area-PB suffix in the idle phase label.  The
+        // suffix is appended ONLY when the player has been in the same
+        // area for a continuous window (≥ AREA_PB_SUFFIX_DELAY_SEC).
+        // Without this, walking between two AreaIndicators makes the
+        // closest-centre Voronoi lookup briefly flip into TARGET
+        // PRACTICE / DARTS / etc. and the suffix " · PB 5" pops on
+        // for a frame — which the player reads as "the target HUD
+        // came back" because the label says TARGET + a number.  A
+        // ~2 s dwell threshold is short enough not to feel laggy when
+        // genuinely entering an area and long enough to filter every
+        // walk-through I tried.
+        private string _idleAreaLastName;
+        private float  _idleAreaEnteredAt;
+        private const float AREA_PB_SUFFIX_DELAY_SEC = 2.0f;
+
         // Writes the idle-state phase + time labels.  Centralised so the
         // active-end safety fallback and the regular idle branch render
         // identically — no one-frame flash of bare area name + "--:--"
@@ -330,7 +453,17 @@ namespace MyPuckMod.UI
             else
             {
                 string area = ResolveIdleLabel();
-                _phaseLabel.text = area + Net.ClientPlayerRecords.SuffixForArea(area);
+                // Track dwell time in the current area.  Reset on any
+                // area-name change so a brief walk-through never
+                // accumulates enough dwell to surface the PB suffix.
+                if (!string.Equals(area, _idleAreaLastName))
+                {
+                    _idleAreaLastName = area;
+                    _idleAreaEnteredAt = Time.unscaledTime;
+                }
+                bool dwellMet = (Time.unscaledTime - _idleAreaEnteredAt) >= AREA_PB_SUFFIX_DELAY_SEC;
+                string suffix = dwellMet ? Net.ClientPlayerRecords.SuffixForArea(area) : "";
+                _phaseLabel.text = area + suffix;
             }
             _timeLabel.text = System.DateTime.Now.ToString("t");
         }

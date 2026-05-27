@@ -75,6 +75,12 @@ namespace MyPuckMod.UI
         // the vanilla "Minimap Background Opacity" slider (Settings → Game);
         // lowering it reveals just the outline beneath.
         public bool ShowPoiOverlay = true;
+
+        // Master volume for the showcase video (theatre screen + working
+        // speakers).  Multiplied into each AudioSource's per-source baseline
+        // (TheatreVideoScreen / WorkingSpeakerAudio AUDIO_VOLUME constants),
+        // so 0 mutes and 1 reproduces the vintage authored balance.
+        public float ShowcaseVolume = 1f;
     }
 
     public static class OWPKeybindManager
@@ -214,6 +220,11 @@ namespace MyPuckMod.UI
                     Config = JsonUtility.FromJson<OWPKeybindConfig>(File.ReadAllText(BindsPath)) ?? new OWPKeybindConfig();
                 if (Config == null) Config = new OWPKeybindConfig();
                 if (Config.commandBinds == null) Config.commandBinds = new List<string>();
+                // Push the persisted volume into the theatre's static master
+                // gain so any already-attached AudioSources pick it up.  New
+                // attaches read MasterVolume during Setup, so this also covers
+                // the first-attach path when LoadConfig runs before OWP spawn.
+                TheatreVideoScreen.MasterVolume = Mathf.Clamp01(Config.ShowcaseVolume);
             }
             catch (Exception e)
             {

@@ -63,6 +63,7 @@ namespace MyPuckMod
         private static Action<Dictionary<string, object>> _onPlayerBodyDespawned;
         private static Action<Dictionary<string, object>> _onPlayerRemoved;
         private static Action<Dictionary<string, object>> _onSceneLoaded;
+        private static Action<Dictionary<string, object>> _onStickSpawned;
         private static bool _hooked;
 
         // ── Lifecycle ──────────────────────────────────────────────────
@@ -81,11 +82,13 @@ namespace MyPuckMod
             _onPlayerRemoved       = OnPlayerRemoved;
             _onSceneLoaded         = OnSceneLoaded;
             _onPuckSpawned         = OnPuckSpawnedEverywhere;
+            _onStickSpawned        = OnStickSpawnedEverywhere;
             EventManager.AddEventListener("Event_Everyone_OnPlayerBodySpawned",   _onPlayerBodySpawned);
             EventManager.AddEventListener("Event_Everyone_OnPlayerBodyDespawned", _onPlayerBodyDespawned);
             EventManager.AddEventListener("Event_Everyone_OnPlayerRemoved",       _onPlayerRemoved);
             EventManager.AddEventListener("Event_OnSceneLoaded",                  _onSceneLoaded);
             EventManager.AddEventListener("Event_Everyone_OnPuckSpawned",         _onPuckSpawned);
+            EventManager.AddEventListener("Event_Everyone_OnStickSpawned",        _onStickSpawned);
             _hooked = true;
 
             // Bootstrap: if the mod is enabled MID-SESSION (player already
@@ -118,6 +121,7 @@ namespace MyPuckMod
             try { EventManager.RemoveEventListener("Event_Everyone_OnPlayerRemoved",       _onPlayerRemoved); }       catch { }
             try { EventManager.RemoveEventListener("Event_OnSceneLoaded",                  _onSceneLoaded); }         catch { }
             try { EventManager.RemoveEventListener("Event_Everyone_OnPuckSpawned",         _onPuckSpawned); }         catch { }
+            try { EventManager.RemoveEventListener("Event_Everyone_OnStickSpawned",        _onStickSpawned); }        catch { }
             _hooked = false;
 
             // Server: despawn every tracked puck.  TryDespawn fetches its
@@ -159,10 +163,23 @@ namespace MyPuckMod
         /// </summary>
         private static void OnPlayerBodySpawned(Dictionary<string, object> msg)
         {
-            if (!NetworkRoles.IsServer) return;
             if (msg == null || !msg.ContainsKey("playerBody")) return;
             var body = msg["playerBody"] as PlayerBody;
             if (body == null) return;
+
+            // Puck-vs-player collision lock — applied on BOTH server
+            // and client (the server tracks Pucks; the client tracks
+            // NetworkObjectIds replicated via CMM_PUCK_LOCK).  Runs
+            // before the server-only gate so a pure client connecting
+            // mid-curling-round gets the locks applied to its
+            // freshly-spawned body too.
+            try { PuckPlayerCollisionLock.ApplyToNewBody(body); }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] PuckPlayerCollisionLock.ApplyToNewBody failed: " + ex.Message);
+            }
+
+            if (!NetworkRoles.IsServer) return;
 
             // PlayerBody.Player is set by the time this event fires (game wires
             // it in PlayerBody.OnNetworkSpawn before broadcasting the event).
@@ -175,6 +192,10 @@ namespace MyPuckMod
                 pab.StartCoroutine(EnsurePuckForAfterSettle(player));
             else
                 EnsurePuckFor(player);
+
+            // (Server-side late-joiner branch.)  Server has its own
+            // _locked HashSet; ApplyToNewBody at the top of this
+            // method already handled the server-side application.
         }
 
         private static IEnumerator EnsurePuckForAfterSettle(Player player)
@@ -382,7 +403,34 @@ namespace MyPuckMod
                 puck.Rigidbody.angularVelocity = Vector3.zero;
             }
 
+            // Attach PuckExtras eagerly at spawn rather than lazily on first
+            // stick contact.  The cross-cutting last-touch gate (and the
+            // CurlingDuel released-stone rule) read these fields from
+            // scoring paths that can fire on the same frame as first
+            // contact — lazy attach loses the race and the gate silently
+            // fails-open.  Idempotent: GetComponent returns the existing
+            // instance if something else added one already.
+            if (puck.GetComponent<PuckExtras>() == null)
+                puck.gameObject.AddComponent<PuckExtras>();
+
             _pucks[id] = puck;
+
+            // If the owner is currently a participant in a non-trial
+            // activity, re-mark the freshly-spawned puck so it
+            // inherits the body-untouchable lock as soon as it
+            // crosses out of the queue area.  Without this, hitting
+            // /owp_spawn during skeeball / darts gave the player a
+            // fresh puck that could be body-bumped by anyone.
+            try
+            {
+                MyPuckMod.Lobby.LobbyKind? kind = null;
+                if (DartsDuel.IsParticipant(id))         kind = MyPuckMod.Lobby.LobbyKind.DartsDuel;
+                else if (SkeeballDuel.IsParticipant(id)) kind = MyPuckMod.Lobby.LobbyKind.SkeeballDuel;
+                else if (CurlingDuel.IsParticipant(id))  kind = MyPuckMod.Lobby.LobbyKind.CurlingDuel;
+                if (kind.HasValue)
+                    PuckPlayerCollisionLock.MarkPuckForActivity(puck, kind.Value);
+            }
+            catch (Exception ex) { Debug.LogWarning("[OWP] EnsurePuckFor activity-mark failed: " + ex.Message); }
 
             // Apply the player's preset.  ApplyPuckOneShot writes mass /
             // drag / maxSpeed / stickTensor (and snapshots originals for
@@ -601,6 +649,49 @@ namespace MyPuckMod
             }
         }
 
+        /// <summary>
+        /// Fires for every Stick spawn across server and client.  We
+        /// don't manage stick state ourselves, but
+        /// <see cref="PuckPlayerCollisionLock"/> needs the hook so a
+        /// freshly-spawned (or re-spawned) stick inherits the
+        /// IgnoreCollision pairs for any currently-locked activity
+        /// puck.  Without this, a player respawning their character
+        /// mid-curling could body-bump released stones with their
+        /// new stick.
+        /// </summary>
+        private static void OnStickSpawnedEverywhere(Dictionary<string, object> msg)
+        {
+            if (msg == null || !msg.ContainsKey("stick")) return;
+            var stick = msg["stick"] as Stick;
+            if (stick == null) return;
+            try { PuckPlayerCollisionLock.ApplyToNewStick(stick); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] PuckPlayerCollisionLock.ApplyToNewStick failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Despawn the per-player puck for <paramref name="clientId"/>
+        /// and remove the registry entry, so a subsequent
+        /// <see cref="EnsurePuckFor"/> spawns a fresh one rather than
+        /// reusing the destroyed reference.  Used by activity
+        /// controllers (e.g. <see cref="CurlingDuel"/>) that replace
+        /// the player's normal puck with activity-managed stones for
+        /// the duration of a round.  No-op on clients, idempotent
+        /// (calling twice or for a player with no puck is safe).
+        /// </summary>
+        public static void DespawnPuckFor(ulong clientId)
+        {
+            if (!NetworkRoles.IsServer) return;
+            if (_pucks.TryGetValue(clientId, out var puck) && puck != null)
+            {
+                try { PlayerConfigPatches.DropPuckSnapshot(puck.GetInstanceID()); } catch { }
+                TryDespawn(puck);
+            }
+            _pucks.Remove(clientId);
+        }
+
         private static void TryDespawn(Puck puck)
         {
             try
@@ -619,31 +710,86 @@ namespace MyPuckMod
 
         // ── Puck-spawn gate ─────────────────────────────────────────────
         //
-        // When true, every player-facing puck-spawn/teleport entry
-        // point (SpawnInFront / TeleportPuck / GroundPass / AirPass /
-        // LiftPuck / RandomHitPuck) becomes a no-op for everyone.
-        // Used by activity controllers (TimeTrial / SkeeballDuel) to
-        // enforce "you can't spawn a new puck mid-activity" — without
-        // this an in-progress duel could be cheesed by spawning extra
-        // pucks that each carry their own scoring cooldown.  Cleared
-        // when the activity ends.
-        public static bool SpawnBlocked;
+        // When any activity sets a block, every player-facing puck-spawn
+        // / teleport entry point (SpawnInFront / TeleportPuck /
+        // GroundPass / AirPass / LiftPuck / RandomHitPuck) becomes a
+        // no-op for everyone.  Used by activity controllers (Curling /
+        // TimeTrial) to enforce "you can't spawn a new puck
+        // mid-activity" — without this an in-progress activity could be
+        // cheesed by spawning extra pucks that each carry their own
+        // scoring cooldown.
+        //
+        // Stored as a set of blocking kinds (not a single bool) so two
+        // concurrent activities don't race: the first to end would
+        // otherwise clear the bool out from under the second.  Use
+        // <see cref="SetSpawnBlocked"/> to flip a kind's bit; the
+        // <see cref="SpawnBlocked"/> getter is true while ANY kind has
+        // it set.
+        private static readonly System.Collections.Generic.HashSet<MyPuckMod.Lobby.LobbyKind> _spawnBlockers
+            = new System.Collections.Generic.HashSet<MyPuckMod.Lobby.LobbyKind>();
+        public static bool SpawnBlocked => _spawnBlockers.Count > 0;
+        public static void SetSpawnBlocked(MyPuckMod.Lobby.LobbyKind kind, bool blocked)
+        {
+            if (blocked) _spawnBlockers.Add(kind);
+            else         _spawnBlockers.Remove(kind);
+        }
+
+        // Per-kind participant set.  Populated by activity controllers
+        // (Curling / TimeTrial-Hard) so the spawn block only applies to
+        // PLAYERS IN the activity — bystanders practising on the rink
+        // keep full /owp_spawn access.  The legacy SetSpawnBlocked
+        // global remains as a no-op fallback for any code path that
+        // hasn't been ported yet, but BlockedFeedback now consults
+        // both: a caller participating in any kind is blocked, and a
+        // global block (empty participant set) blocks everyone.
+        private static readonly System.Collections.Generic.Dictionary<
+                MyPuckMod.Lobby.LobbyKind, System.Collections.Generic.HashSet<ulong>>
+            _spawnBlockedParticipants = new System.Collections.Generic.Dictionary<
+                MyPuckMod.Lobby.LobbyKind, System.Collections.Generic.HashSet<ulong>>();
+
+        /// <summary>
+        /// Mark the given client ids as puck-spawn blocked for the
+        /// duration of <paramref name="kind"/>.  Pass an empty / null
+        /// list to release.  Replaces any prior set for the same kind.
+        /// </summary>
+        public static void SetSpawnBlockedFor(MyPuckMod.Lobby.LobbyKind kind,
+            System.Collections.Generic.IEnumerable<ulong> clientIds)
+        {
+            if (clientIds == null) { _spawnBlockedParticipants.Remove(kind); return; }
+            var set = new System.Collections.Generic.HashSet<ulong>(clientIds);
+            if (set.Count == 0) _spawnBlockedParticipants.Remove(kind);
+            else                _spawnBlockedParticipants[kind] = set;
+        }
+
+        /// <summary>Release the per-participant spawn block for <paramref name="kind"/>.</summary>
+        public static void ClearSpawnBlockFor(MyPuckMod.Lobby.LobbyKind kind)
+        {
+            _spawnBlockedParticipants.Remove(kind);
+        }
+
+        /// <summary>
+        /// True if <paramref name="clientId"/> is currently a
+        /// participant in any spawn-blocking activity.
+        /// </summary>
+        public static bool IsParticipantSpawnBlocked(ulong clientId)
+        {
+            foreach (var kv in _spawnBlockedParticipants)
+                if (kv.Value != null && kv.Value.Contains(clientId)) return true;
+            return false;
+        }
 
         private static bool BlockedFeedback(Player player, string verb)
         {
-            if (!SpawnBlocked) return false;
-            if (player == null) return true;
-            // Generic blocker message — multiple activity controllers
-            // (TimeTrial, SkeeballDuel, …) set SpawnBlocked.  Hardcoding
-            // "time trial in progress" was confusing when the player was
-            // actually mid-skeeball-duel; the generic phrasing covers
-            // every current and future caller without lying about which
-            // one fired.
+            if (player == null) return false;
+            // Per-participant block only — the legacy global flag is
+            // intentionally NOT consulted here so bystanders can keep
+            // practising while two other players duel.
+            if (!IsParticipantSpawnBlocked(player.OwnerClientId)) return false;
             try
             {
                 var inst = PuckAttackBehaviour.Instance;
                 if (inst != null)
-                    inst.SendOwpFeedbackPublic("Can't " + verb + ". Activity in progress.", player.OwnerClientId);
+                    inst.SendOwpFeedbackPublic("Can't " + verb + ", activity in progress.", player.OwnerClientId);
             }
             catch { }
             return true;
@@ -693,10 +839,20 @@ namespace MyPuckMod
 
         // ── High-level actions (equivalents of the old local binds) ────
 
-        public static void SpawnInFront(Player player, bool overStick = false)
+        /// <summary>
+        /// Spawn / teleport the player's puck in front of them.
+        /// Returns true if the spawn actually happened, false if it
+        /// was blocked (server-only check, no body, or the
+        /// per-participant activity spawn block fired).  The blocked
+        /// path emits its own chat feedback ("Can't spawn a puck,
+        /// activity in progress."), so the caller should NOT also
+        /// echo a generic "Puck spawned" — the user would see two
+        /// contradictory lines in chat.
+        /// </summary>
+        public static bool SpawnInFront(Player player, bool overStick = false)
         {
-            if (!NetworkRoles.IsServer || player == null || player.PlayerBody == null) return;
-            if (BlockedFeedback(player, "spawn a puck")) return;
+            if (!NetworkRoles.IsServer || player == null || player.PlayerBody == null) return false;
+            if (BlockedFeedback(player, "spawn a puck")) return false;
 
             // MaxPractice-style: drop 0.5 m directly over the stick blade,
             // inheriting the player's velocity exactly.  No raycast, no
@@ -709,7 +865,7 @@ namespace MyPuckMod
                 Vector3 bodyVel = bodyRb != null ? bodyRb.linearVelocity : Vector3.zero;
                 TeleportPuck(player, stickSpawnPos, bodyVel, Vector3.zero);
                 TimeTrial.OnParticipantPuckSpawn(player);
-                return;
+                return true;
             }
 
             Vector3 spawnPos = ComputeSpawnInFrontPosition(player);
@@ -723,6 +879,7 @@ namespace MyPuckMod
             // Time-trial participants pay a 5s penalty per spawn — the
             // hook no-ops outside an active trial.
             TimeTrial.OnParticipantPuckSpawn(player);
+            return true;
         }
 
         /// <summary>

@@ -235,6 +235,12 @@ namespace MyPuckMod.UI
         {
             ("SPAWN",           "Return to your team / role spawn point.",            "/owp_tp_spawn"),
             ("MINIGAMES",       "Teleport to the minigames hub (darts platform).",    "/owp_tp_minigames"),
+            ("THEATRE",         "Sit in the theatre.",                                "/owp_tp_theatre"),
+            ("WATERFALL",       "Visit the waterfall viewpoint.",                     "/owp_tp_waterfall"),
+            ("LITTLE CREEK",    "Visit the little creek.",                            "/owp_tp_tinyriver"),
+            ("RAPIDS",          "Visit the rapids.",                                  "/owp_tp_rapids"),
+            ("TARGET PRACTICE", "Stand at the target practice area.",                 "/owp_tp_targetpractice"),
+            ("CAVE",            "Visit the cave.",                                    "/owp_tp_cave"),
         };
 
         // Per-row "is currently running" state for toggleable Activities
@@ -1505,6 +1511,26 @@ namespace MyPuckMod.UI
                     MinimapToggle.ApplyPoiVisibility();
                 }));
 
+            _settingsSectionVE.Add(BuildSliderRow(
+                "SHOWCASE VOLUME",
+                "Master gain for the theatre screen audio and the working speakers. "
+              + "Slide left to mute the showcase loop without leaving the area.",
+                min: 0f, max: 1f, valueFormat: "0%",
+                getter: () => OWPKeybindManager.Config.ShowcaseVolume,
+                liveSetter: v =>
+                {
+                    // Live: push to the audio pipeline so the user hears the
+                    // change as they drag, but don't hit disk every frame.
+                    OWPKeybindManager.Config.ShowcaseVolume = v;
+                    TheatreVideoScreen.MasterVolume = v;
+                },
+                commitSetter: v =>
+                {
+                    OWPKeybindManager.Config.ShowcaseVolume = v;
+                    TheatreVideoScreen.MasterVolume = v;
+                    OWPKeybindManager.SaveConfig();
+                }));
+
             _settingsSectionVE.Add(BuildPresetDropdownRow(
                 "CONFIG PRESET",
                 "Picks the physics ruleset for YOUR skater, stick, and puck. "
@@ -2169,6 +2195,155 @@ namespace MyPuckMod.UI
                 setter(!getter());
                 Refresh();
             };
+
+            return row;
+        }
+
+        // ── Slider row ────────────────────────────────────────────────
+        // Custom slider built from a back track + fill + thumb because
+        // UITK's <c>Slider</c> default stylesheet doesn't load in the
+        // mod context (same reason BuildPresetDropdownRow uses buttons
+        // instead of <c>DropdownField</c>).  The slider commits on
+        // pointer-move while held and one final time on pointer-up so
+        // setters that hit disk (SaveConfig) don't run on every pixel.
+        private UITK.VisualElement BuildSliderRow(string label, string description,
+            float min, float max, string valueFormat,
+            System.Func<float> getter, System.Action<float> liveSetter, System.Action<float> commitSetter)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 8;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 14; row.style.paddingRight = 14;
+            row.style.paddingTop  = 10; row.style.paddingBottom = 10;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 12;
+
+            var title = new UITK.Label(label);
+            title.style.fontSize = 14;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            ForceUIFont(title);
+            textCol.Add(title);
+
+            var desc = new UITK.Label(description);
+            desc.style.fontSize = 11;
+            desc.style.color = TextMuted;
+            desc.style.marginTop = 2;
+            desc.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(desc);
+            textCol.Add(desc);
+
+            row.Add(textCol);
+
+            // Slider widget: [ track + thumb ]   [value]
+            var sliderCol = new UITK.VisualElement();
+            sliderCol.style.flexDirection = UITK.FlexDirection.Column;
+            sliderCol.style.alignItems = UITK.Align.FlexEnd;
+            sliderCol.style.flexShrink = 0;
+
+            var track = new UITK.VisualElement();
+            track.style.width = 160; track.style.height = 6;
+            track.style.backgroundColor = new UITK.StyleColor(TextFieldBg);
+            track.style.borderTopLeftRadius = 3; track.style.borderTopRightRadius = 3;
+            track.style.borderBottomLeftRadius = 3; track.style.borderBottomRightRadius = 3;
+            // Don't shrink — needs a stable width to map pointer x → value.
+            track.style.flexShrink = 0;
+
+            var fill = new UITK.VisualElement();
+            fill.style.position = UITK.Position.Absolute;
+            fill.style.left = 0; fill.style.top = 0; fill.style.bottom = 0;
+            fill.style.backgroundColor = new UITK.StyleColor(AccentDim);
+            fill.style.borderTopLeftRadius = 3; fill.style.borderTopRightRadius = 3;
+            fill.style.borderBottomLeftRadius = 3; fill.style.borderBottomRightRadius = 3;
+            track.Add(fill);
+
+            var thumb = new UITK.VisualElement();
+            thumb.style.position = UITK.Position.Absolute;
+            thumb.style.width = 14; thumb.style.height = 14;
+            thumb.style.top = -4;  // centres a 14px thumb on the 6px track
+            thumb.style.backgroundColor = new UITK.StyleColor(Accent);
+            thumb.style.borderTopLeftRadius = 7; thumb.style.borderTopRightRadius = 7;
+            thumb.style.borderBottomLeftRadius = 7; thumb.style.borderBottomRightRadius = 7;
+            track.Add(thumb);
+
+            sliderCol.Add(track);
+
+            var valueLabel = new UITK.Label();
+            valueLabel.style.fontSize = 11;
+            valueLabel.style.color = Accent;
+            valueLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
+            valueLabel.style.letterSpacing = 1;
+            valueLabel.style.marginTop = 4;
+            ForceUIFont(valueLabel);
+            sliderCol.Add(valueLabel);
+
+            row.Add(sliderCol);
+
+            const float TRACK_W = 160f;
+            const float THUMB_W = 14f;
+            float range = Mathf.Max(0.0001f, max - min);
+
+            void Render(float v)
+            {
+                v = Mathf.Clamp(v, min, max);
+                float t = (v - min) / range;
+                float fillPx = t * TRACK_W;
+                fill.style.width = fillPx;
+                // Centre the thumb on the fill end without letting it
+                // drift past the track edge.
+                float thumbLeft = Mathf.Clamp(fillPx - THUMB_W * 0.5f, 0f, TRACK_W - THUMB_W);
+                thumb.style.left = thumbLeft;
+                valueLabel.text = v.ToString(valueFormat, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            Render(getter());
+
+            float ValueFromLocalX(float localX)
+            {
+                float t = Mathf.Clamp01(localX / TRACK_W);
+                return min + t * range;
+            }
+
+            bool dragging = false;
+            track.RegisterCallback<UITK.PointerDownEvent>(e =>
+            {
+                dragging = true;
+                track.CapturePointer(e.pointerId);
+                float v = ValueFromLocalX((float)e.localPosition.x);
+                liveSetter(v);
+                Render(v);
+                e.StopPropagation();
+            });
+            track.RegisterCallback<UITK.PointerMoveEvent>(e =>
+            {
+                if (!dragging) return;
+                float v = ValueFromLocalX((float)e.localPosition.x);
+                liveSetter(v);
+                Render(v);
+            });
+            void EndDrag(UITK.IPointerEvent e)
+            {
+                if (!dragging) return;
+                dragging = false;
+                track.ReleasePointer(e.pointerId);
+                float v = ValueFromLocalX((float)e.localPosition.x);
+                commitSetter(v);
+                Render(v);
+            }
+            track.RegisterCallback<UITK.PointerUpEvent>(e => EndDrag(e));
+            track.RegisterCallback<UITK.PointerCaptureOutEvent>(e =>
+            {
+                if (!dragging) return;
+                dragging = false;
+                commitSetter(getter());
+            });
 
             return row;
         }

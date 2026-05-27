@@ -116,6 +116,11 @@ namespace MyPuckMod
             // their hit and the new total at once.  Set in OnPuckHit.
             public int    LastScoreEarned;
             public float  ScoreFlashUntilAbs;
+            // 2-second HUD flash window for the cross-cutting
+            // "last-touch-in-queue" gate.  When in the future, BuildPhase
+            // overrides the normal phase text with an orange RETRY
+            // banner so the player understands their hit didn't count.
+            public float  RetryFlashUntilAbs;
         }
 
         private static readonly Dictionary<ulong, Entry> _players
@@ -168,7 +173,7 @@ namespace MyPuckMod
             {
                 if (participantIds != null)
                     foreach (var id in participantIds)
-                        Feedback(id, "A skeeball duel is already running.");
+                        Feedback(id, "A skeeball minigame is already running.");
                 return;
             }
             if (participantIds == null || participantIds.Count == 0)
@@ -213,6 +218,13 @@ namespace MyPuckMod
             // chaining multiple pucks doesn't bypass the rate.
             TeleportParticipants();
 
+            // Mark each participant's puck so PuckPlayerCollisionLock
+            // makes it body-untouchable once it leaves the skeeball
+            // queue area.  Stops bystanders from bumping a rolling
+            // puck into a higher-scoring zone.
+            PuckPlayerCollisionLock.MarkParticipantsForActivity(
+                MyPuckMod.Lobby.LobbyKind.SkeeballDuel, _players.Keys);
+
             _state               = GlobalState.Running;
             _roundEndAbs         = Time.time + DurationSeconds;
             // Schedule first throttled broadcast just past now so the
@@ -235,7 +247,7 @@ namespace MyPuckMod
 
             // Tell every client a skeeball duel is now live — drives
             // the "RUNNING — CANCEL" row in the lobby UI.
-            try { OpenWorldNetworkSync.BroadcastActiveActivity((byte)MyPuckMod.Lobby.LobbyKind.SkeeballDuel); } catch { }
+            try { OpenWorldNetworkSync.SetActivityActive(MyPuckMod.Lobby.LobbyKind.SkeeballDuel, true); } catch { }
 
             string opener;
             if (_players.Count == 1)
@@ -264,7 +276,7 @@ namespace MyPuckMod
             if (!NetworkRoles.IsServer) return;
             if (_state == GlobalState.Idle)
             {
-                Feedback(callerId, "No skeeball duel running.");
+                Feedback(callerId, "No skeeball minigame running.");
                 return;
             }
             bool isParticipant = _players.ContainsKey(callerId);
@@ -276,8 +288,8 @@ namespace MyPuckMod
                 return;
             }
 
-            Announce("Skeeball duel cancelled.");
-            if (!isParticipant) Feedback(callerId, "Skeeball duel cancelled.");
+            Announce("Skeeball minigame cancelled.");
+            if (!isParticipant) Feedback(callerId, "Skeeball minigame cancelled.");
             FinalizeDuel();
         }
 
@@ -289,7 +301,7 @@ namespace MyPuckMod
         {
             if (!NetworkRoles.IsServer) return;
             if (_state == GlobalState.Idle) return;
-            Announce("Skeeball duel cancelled (world teardown).");
+            Announce("Skeeball minigame cancelled (world teardown).");
             FinalizeDuel();
         }
 
@@ -389,6 +401,21 @@ namespace MyPuckMod
                 return;
             }
 
+            // Cross-cutting "last-touch in queue" gate.  Reject scoring
+            // shots whose owner's last touch happened outside the
+            // skeeball queue volume — closes the chase-and-tap exploit
+            // where a player nudges a slow puck into a high-value zone
+            // after release.  Retry semantics: silently void this score,
+            // don't consume cooldown, HUD-flash the offender.
+            if (!LastTouchGate.Passes(puck, ownerId, MyPuckMod.Lobby.LobbyKind.SkeeballDuel))
+            {
+                entry.RetryFlashUntilAbs = Time.time + ScoreFlashSec;
+                _nextHudBroadcastAbs = 0f;
+                Debug.Log("[OWP] SkeeballDuel hit voided by LastTouchGate — owner " + ownerId
+                          + " last touched the puck outside the queue.");
+                return;
+            }
+
             // PvP gate: only the active turn's player can score.  Off-turn
             // pucks still trigger the zone (we can't prevent throws) but
             // they're silently dropped — keeps the rotation honest and
@@ -460,7 +487,7 @@ namespace MyPuckMod
                     }
                     else if (now >= _outOfAreaCancelAtAbs)
                     {
-                        Announce("Skeeball duel cancelled. Everyone left the queue area.");
+                        Announce("Skeeball minigame cancelled. Everyone left the queue area.");
                         FinalizeDuel();
                         return;
                     }
@@ -584,7 +611,11 @@ namespace MyPuckMod
                     Net.PlayerRecords.UpdateSkeeball(e.ClientId, _mode, recordedScore);
                 }
             }
-            catch (System.Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.UpdateSkeeball failed: " + ex.Message); }
+            // ERROR (not warning): the PB write is the *only* place the
+            // result is persisted on the dedicated server.  A swallowed
+            // failure means the player's best score is silently lost — log
+            // loudly so it shows up in server-side log scrapes.
+            catch (System.Exception ex) { Debug.LogError("[OWP] PlayerRecords.UpdateSkeeball failed — PB not persisted: " + ex); }
 
             _state               = GlobalState.Ending;
             _resultsEndAbs       = Time.time + ResultsLingerSec;
@@ -605,9 +636,20 @@ namespace MyPuckMod
                 catch { }
             }
 
-            // Clear the active-activity flag so the UI's RUNNING row
-            // disappears and the queue prompt re-enables.
-            try { OpenWorldNetworkSync.BroadcastActiveActivity(OpenWorldNetworkSync.ActiveActivityNone); } catch { }
+            // Clear our active-activity bit so the UI's RUNNING row for
+            // this kind disappears.  Then notify the lobby manager so
+            // any queued same-kind lobby can start its match-ready
+            // countdown.
+            try { OpenWorldNetworkSync.SetActivityActive(MyPuckMod.Lobby.LobbyKind.SkeeballDuel, false); } catch { }
+            try { MyPuckMod.Lobby.ActivityLobby.OnActivityEnded(MyPuckMod.Lobby.LobbyKind.SkeeballDuel); } catch { }
+
+            // Drop the activity-kind mark on any pucks still tracked
+            // for skeeball.  The lock itself stays (the puck's
+            // colliders are still ignored vs every body) — the
+            // participant's puck will respawn fresh on the next
+            // /owp_spawn, which is the cleanest way to restore
+            // body-puck collisions without per-pair restoration.
+            PuckPlayerCollisionLock.ClearForKind(MyPuckMod.Lobby.LobbyKind.SkeeballDuel);
 
             _players.Clear();
             _playerCooldownUntil.Clear();
@@ -681,7 +723,11 @@ namespace MyPuckMod
             }
             else
             {
-                timeText = "FINAL";
+                // Match the darts + curling ending label so all three
+                // games' results banner reads identically: "FINAL · Xs"
+                // with the countdown to teardown.
+                int secs = Mathf.CeilToInt(Mathf.Max(0f, _resultsEndAbs - now));
+                timeText = "FINAL · " + secs + "s";
             }
 
             foreach (var entry in _players.Values)
@@ -734,6 +780,13 @@ namespace MyPuckMod
                 if (secs < 0) secs = 0;
                 return "<color=#FF5252>RETURN TO AREA · " + secs + "s</color>";
             }
+
+            // Cross-cutting last-touch-in-queue gate flash.  Sits between
+            // out-of-area (kept top — round is forfeiting) and the
+            // normal score banners so a voided hit is visible mid-play
+            // but doesn't drown the more urgent forfeit warning.
+            if (Time.time < self.RetryFlashUntilAbs)
+                return "<color=#FF8800>RETRY — last touch outside queue</color>";
 
             int score = self.Score;
             bool ending = _state == GlobalState.Ending;
@@ -792,7 +845,10 @@ namespace MyPuckMod
                 else if (isLeaderEnd && tiedAtTop)
                     lead = "<color=#FFD43B>TIED · " + score + "</color>";
                 else
-                    lead = "<color=#999999>LOST · " + leader.Name + " won " + leader.Score + "</color>";
+                    // Red (not grey) for the loss line — matches
+                    // the darts + curling ending palette so the
+                    // losing side is unmistakable across every game.
+                    lead = "<color=#FF5252>LOST · " + leader.Name + " won " + leader.Score + "</color>";
                 string others = JoinOthersScores(self);
                 return string.IsNullOrEmpty(others) ? lead : lead + " · " + others;
             }

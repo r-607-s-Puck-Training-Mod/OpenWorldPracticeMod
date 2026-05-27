@@ -89,6 +89,10 @@ namespace MyPuckMod
             // winning checkout so the persistent "fewest darts to win" PB
             // reflects the real dart count, not just hits.
             public int    DartsThrown;
+            // Cross-cutting last-touch-in-queue gate flash — when in
+            // the future, the HUD overrides this viewer's phase line
+            // with an orange RETRY banner instead of normal text.
+            public float  RetryFlashUntilAbs;
         }
         private static readonly List<Entry> _players = new List<Entry>();
         private static int _currentPlayerIdx;        // index into _players
@@ -125,6 +129,42 @@ namespace MyPuckMod
         public static readonly Vector3 ThrowSpotA = new Vector3(-86.857f, 0.338f, -71.113f);
         public static readonly Vector3 ThrowSpotB = new Vector3(-89.572f, 1.342f, -71.043f);
 
+        // Seconds of /owp_spawn cooldown imposed on the active thrower
+        // during a darts duel.  Without it, players could spam the
+        // spawn key to retry a shot mid-flight (teleporting the puck
+        // back to the throw spot before the throw resolved).
+        public const float SpawnCooldownSec = 1.0f;
+        // How far PAST the dartboard (along the throw axis) a puck has
+        // to travel before we count the throw as a MISS.  Lowered to
+        // 0.3 m after reports that pucks lobbed over the board never
+        // reached the 1 m threshold before falling out of the world.
+        // Buffer is still > 0 so a puck mid-collision that briefly
+        // protrudes behind the board face doesn't pre-emptively
+        // register MISS.
+        public const float PastBoardMissDistance = 0.3f;
+        // Additional safety net: if the puck dropped meaningfully
+        // below the throw-spot Y, count as MISS too.  The throw-spot
+        // sits at Y ≈ 0.34 (platform top) and a puck that misses the
+        // dartboard rolls off the platform edge to Y ≈ 0.05 (~0.29 m
+        // drop, captured in the user's in-world repro at
+        // (-88.674, 0.050, -50.726) compared to the stand at
+        // (-88.540, 0.335, -68.286)).  0.15 m delta puts the trigger
+        // just below the platform surface but well above the
+        // fall-off floor, so a puck rolling around on the platform
+        // doesn't spuriously MISS but one that's left the board
+        // tumbling into the void does within a frame.
+        public const float FallOffYDelta = 0.15f;
+        // When did each participant last spawn their puck via
+        // /owp_spawn?  Used by <see cref="ShouldBlockSpawn"/> for the
+        // cooldown gate; cleared on Reset.
+        private static readonly Dictionary<ulong, float> _lastSpawnAtAbs = new Dictionary<ulong, float>();
+        // Per-thrower "already counted as MISS this throw" gate, so
+        // the per-frame past-board check doesn't fire OnScoringHit(0)
+        // every tick a puck spends behind the board.  Reset when the
+        // player calls /owp_spawn (next throw) or on Reset / turn
+        // advance.
+        private static readonly HashSet<ulong> _missCountedForThrower = new HashSet<ulong>();
+
         public static bool IsActive  => _state == State.Active || _state == State.Ending;
         public static bool IsPending => _state == State.PendingChallenge;
 
@@ -155,6 +195,49 @@ namespace MyPuckMod
             return -1;
         }
 
+        /// <summary>True if <paramref name="clientId"/> is currently a
+        /// participant in an active darts duel.  Matches the
+        /// IsParticipant convention used by the other duel managers
+        /// (CurlingDuel, SkeeballDuel, TimeTrial) so the
+        /// "in-an-activity" gate can ask each one uniformly.</summary>
+        public static bool IsParticipant(ulong clientId) =>
+            IsActive && FindEntryIndex(clientId) >= 0;
+
+        /// <summary>
+        /// True if <paramref name="clientId"/>'s /owp_spawn should be
+        /// blocked by the darts spawn cooldown.  Returns the seconds
+        /// remaining in <paramref name="remainingSec"/> so the caller
+        /// can surface a "wait Xs" chat message.  Non-participants
+        /// and players who haven't thrown yet (no recorded last spawn)
+        /// pass through immediately.
+        /// </summary>
+        public static bool ShouldBlockSpawn(ulong clientId, out float remainingSec)
+        {
+            remainingSec = 0f;
+            if (_state != State.Active) return false;
+            if (FindEntryIndex(clientId) < 0) return false;
+            if (!_lastSpawnAtAbs.TryGetValue(clientId, out var lastAt)) return false;
+            float elapsed = Time.time - lastAt;
+            if (elapsed >= SpawnCooldownSec) return false;
+            remainingSec = SpawnCooldownSec - elapsed;
+            return true;
+        }
+
+        /// <summary>
+        /// Record that <paramref name="clientId"/> just successfully
+        /// spawned a puck (called from the /owp_spawn handler after
+        /// SpawnInFront returned true).  Resets the per-thrower
+        /// miss-counted flag so the next throw can fire a fresh MISS
+        /// when it passes the dartboard.
+        /// </summary>
+        public static void NoteSpawn(ulong clientId)
+        {
+            if (_state != State.Active) return;
+            if (FindEntryIndex(clientId) < 0) return;
+            _lastSpawnAtAbs[clientId] = Time.time;
+            _missCountedForThrower.Remove(clientId);
+        }
+
         // ── Public API (server-side; chat command handlers call these) ──
 
         public static void Challenge(ulong challengerId, string challengerName,
@@ -166,7 +249,7 @@ namespace MyPuckMod
             {
                 Feedback(challengerId,
                     _state == State.Active || _state == State.Ending
-                        ? "A duel is already in progress."
+                        ? "A minigame is already in progress."
                         : "A challenge is already pending.");
                 return;
             }
@@ -200,8 +283,8 @@ namespace MyPuckMod
             Player pB = pm?.GetPlayerByClientId(_pendingOpponentId);
             if (pA == null || pB == null)
             {
-                Feedback(_pendingChallengerId, "Couldn't resolve both players. Duel cancelled.");
-                Feedback(_pendingOpponentId,   "Couldn't resolve both players. Duel cancelled.");
+                Feedback(_pendingChallengerId, "Couldn't resolve both players. Minigame cancelled.");
+                Feedback(_pendingOpponentId,   "Couldn't resolve both players. Minigame cancelled.");
                 Reset();
                 return;
             }
@@ -213,8 +296,8 @@ namespace MyPuckMod
                 string reason = (teamA == PlayerTeam.None || teamB == PlayerTeam.None)
                     ? "both players must have picked a team (Blue or Red) first"
                     : "both players are on the same team. Pick opposite teams";
-                Feedback(_pendingChallengerId, "Duel can't start: " + reason + ".");
-                Feedback(_pendingOpponentId,   "Duel can't start: " + reason + ".");
+                Feedback(_pendingChallengerId, "Minigame can't start: " + reason + ".");
+                Feedback(_pendingOpponentId,   "Minigame can't start: " + reason + ".");
                 try { OpenWorldNetworkSync.SendDartsChallengePopupToClient(_pendingOpponentId, false, null); } catch { }
                 Reset();
                 return;
@@ -261,7 +344,7 @@ namespace MyPuckMod
             {
                 foreach (var p in participants)
                     Feedback(p.id, _state == State.Active || _state == State.Ending
-                        ? "A duel is already in progress."
+                        ? "A minigame is already in progress."
                         : "A challenge is already pending.");
                 return;
             }
@@ -300,7 +383,7 @@ namespace MyPuckMod
             _nextHudBroadcastAbs     = 0f;
             _resultsEndAbs           = 0f;
 
-            try { OpenWorldNetworkSync.BroadcastActiveActivity((byte)MyPuckMod.Lobby.LobbyKind.DartsDuel); } catch { }
+            try { OpenWorldNetworkSync.SetActivityActive(MyPuckMod.Lobby.LobbyKind.DartsDuel, true); } catch { }
 
             // Wipe any lingering markers from a previous duel
             // BEFORE the new game starts.  A recently-cancelled or
@@ -311,11 +394,20 @@ namespace MyPuckMod
 
             TeleportParticipants(useTeamSpots);
 
+            // Mark every participant's puck so PuckPlayerCollisionLock
+            // makes it body-untouchable once the dart leaves the
+            // darts queue area.  Stops anyone (including the thrower)
+            // from intercepting the flight with their body.
+            var pids = new List<ulong>(_players.Count);
+            foreach (var entry in _players) pids.Add(entry.ClientId);
+            PuckPlayerCollisionLock.MarkParticipantsForActivity(
+                MyPuckMod.Lobby.LobbyKind.DartsDuel, pids);
+
             string modeLabel = ModeShortName(mode);
             string opener = _players.Count == 1
                 ? ("Solo darts. 501 " + modeLabel + ". 3 darts per turn. /darts cancel to end.")
                 : (_players.Count == 2
-                    ? ("Duel started. 501 " + modeLabel + ". " + _players[0].Name + " throws first.")
+                    ? ("Minigame started. 501 " + modeLabel + ". " + _players[0].Name + " throws first.")
                     : ("Darts started. " + _players.Count + " players, 501 " + modeLabel + ". "
                        + _players[0].Name + " throws first."));
             Announce(opener);
@@ -368,7 +460,7 @@ namespace MyPuckMod
         public static void Cancel(ulong callerId)
         {
             if (!NetworkRoles.IsServer) return;
-            if (_state == State.Idle) { Feedback(callerId, "No duel to cancel."); return; }
+            if (_state == State.Idle) { Feedback(callerId, "No minigame to cancel."); return; }
 
             bool isParticipant = (_state == State.PendingChallenge)
                 ? (callerId == _pendingChallengerId || callerId == _pendingOpponentId)
@@ -377,11 +469,11 @@ namespace MyPuckMod
             try { isAdmin = PuckAttackBehaviour.IsHostOrAdminPublic(callerId); } catch { }
             if (!isParticipant && !isAdmin)
             {
-                Feedback(callerId, "Only the duellists or an admin can cancel.");
+                Feedback(callerId, "Only the players or an admin can cancel.");
                 return;
             }
 
-            Announce("Duel cancelled.");
+            Announce("Minigame cancelled.");
             try { DartBoardSticker.ClearDuelMarkers(); } catch { }
             if (_state == State.PendingChallenge)
             {
@@ -415,6 +507,13 @@ namespace MyPuckMod
             if (leavingIdx < 0) return;
             string leaverName = _players[leavingIdx].Name;
             Announce(leaverName + " disconnected.");
+            // Clear the leaver's HUD before pulling them from the
+            // _players list — ClearAllHuds below iterates _players,
+            // so without an explicit per-leaver End the player who
+            // just went spectator would keep seeing the darts score
+            // banner forever.  Cheap CMM send; idempotent if they
+            // already disconnected hard.
+            try { OpenWorldNetworkSync.SendActivityToClient(clientId, false, null, 0f); } catch { }
             _players.RemoveAt(leavingIdx);
 
             if (_players.Count == 0)
@@ -466,6 +565,23 @@ namespace MyPuckMod
                 return;
             }
 
+            _nextHudBroadcastAbs = 0f;
+        }
+
+        /// <summary>
+        /// Cross-cutting last-touch-in-queue gate failure hook.  Called
+        /// from <see cref="DartBoardSticker"/> when an active-turn
+        /// player's hit gets voided because their last own touch of
+        /// the puck happened outside the darts queue area.  Sets a
+        /// 2-second HUD flash on the offender and forces an immediate
+        /// HUD push so the banner lands the same tick.
+        /// </summary>
+        public static void FireRetryFlash(ulong throwerId)
+        {
+            if (!NetworkRoles.IsServer) return;
+            int idx = FindEntryIndex(throwerId);
+            if (idx < 0) return;
+            _players[idx].RetryFlashUntilAbs = Time.time + ScoreFlashSec;
             _nextHudBroadcastAbs = 0f;
         }
 
@@ -590,6 +706,12 @@ namespace MyPuckMod
             _throwsRemainingThisTurn = ThrowsPerTurn;
             _startOfTurnRemaining    = _players[_currentPlayerIdx].Remaining;
 
+            // New thrower's slate clear of spawn-cooldown + miss-counted
+            // state so their first dart can fire its own MISS detection
+            // if it sails past.
+            _lastSpawnAtAbs.Clear();
+            _missCountedForThrower.Clear();
+
             var up = _players[_currentPlayerIdx];
             Announce("─── " + up.Name + "'s turn: " + up.Remaining + " left ───");
             _nextHudBroadcastAbs = 0f;
@@ -628,7 +750,7 @@ namespace MyPuckMod
                     }
                     else if (now >= _outOfAreaCancelAtAbs)
                     {
-                        Announce("Duel cancelled. Everyone left the throw area.");
+                        Announce("Minigame cancelled. Everyone left the throw area.");
                         try { DartBoardSticker.ClearDuelMarkers(); } catch { }
                         ClearAllHuds();
                         Reset();
@@ -642,9 +764,71 @@ namespace MyPuckMod
                 }
             }
 
+            // Miss-on-passthrough: if the active thrower's puck has
+            // sailed past the dartboard without sticking, count it as
+            // a 0-point dart (MISS) — same effect as a non-scoring
+            // segment hit (consumes a dart, advances if it was the
+            // last in the turn).  Gated to fire once per throw via
+            // _missCountedForThrower so a puck rolling around behind
+            // the board doesn't drain the rest of the turn.
+            if (_state == State.Active)
+                TickMissDetection();
+
             if (now < _nextHudBroadcastAbs) return;
             _nextHudBroadcastAbs = now + HudBroadcastInterval;
             BroadcastHud(now);
+        }
+
+        /// <summary>
+        /// Per-frame check: if the active thrower's puck has crossed
+        /// past the dartboard (along the throw axis from
+        /// <see cref="ThrowSpotA"/>) by more than
+        /// <see cref="PastBoardMissDistance"/> and hasn't stuck
+        /// (Rigidbody not kinematic), fire OnScoringHit(0, false)
+        /// once.  The miss-counted flag prevents re-firing for the
+        /// same puck on subsequent frames.
+        /// </summary>
+        private static void TickMissDetection()
+        {
+            var current = CurrentEntry();
+            if (current == null) return;
+            if (_throwsRemainingThisTurn <= 0) return;
+            if (_missCountedForThrower.Contains(current.ClientId)) return;
+
+            var board = PuckAttackBehaviour.DartBoardServerObj;
+            if (board == null) return;
+
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) return;
+            var player = pm.GetPlayerByClientId(current.ClientId);
+            if (player == null) return;
+
+            var puck = PerPlayerConfigManager.TryGetPuck(player);
+            if (puck == null || puck.Rigidbody == null) return;
+            // A kinematic puck means DartBoardSticker already stuck it
+            // (real scoring hit handled).  Skip — no miss to fire.
+            if (puck.Rigidbody.isKinematic) return;
+
+            Vector3 boardPos = board.transform.position;
+            Vector3 throwSpot = ThrowSpotA;        // both spots stack at A in lobby launches
+            Vector3 throwDir = boardPos - throwSpot;
+            throwDir.y = 0f;
+            if (throwDir.sqrMagnitude < 0.01f) return;
+            throwDir.Normalize();
+            Vector3 puckPos = puck.Rigidbody.position;
+            Vector3 fromBoard = puckPos - boardPos;
+            fromBoard.y = 0f;
+            float projection = Vector3.Dot(fromBoard, throwDir);
+            bool pastBoard = projection > PastBoardMissDistance;
+            bool fellOff   = puckPos.y < throwSpot.y - FallOffYDelta;
+            if (!pastBoard && !fellOff) return;
+
+            _missCountedForThrower.Add(current.ClientId);
+            Debug.Log("[OWP] DartsDuel — puck "
+                      + (fellOff ? "fell off the platform" : "passed the dartboard")
+                      + " without scoring (proj=" + projection.ToString("0.00")
+                      + ", y=" + puckPos.y.ToString("0.00") + "); counting as MISS.");
+            OnScoringHit(current.ClientId, 0, isDouble: false);
         }
 
         // True when every resolvable participant is more than
@@ -774,8 +958,11 @@ namespace MyPuckMod
             // EndDuelByDefault and intentionally don't count toward the
             // persistent stat (the player didn't actually finish on a dart).
             // PB metric is FEWEST darts thrown to win (lower is better).
+            // ERROR (not warning): see SkeeballDuel — server-side PB writes
+            // are the only persistence, so a swallowed failure must surface
+            // loudly in dedicated-server logs.
             try { Net.PlayerRecords.UpdateDartsCheckout(winner.ClientId, _mode, winner.DartsThrown); }
-            catch (System.Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.UpdateDartsCheckout failed: " + ex.Message); }
+            catch (System.Exception ex) { Debug.LogError("[OWP] PlayerRecords.UpdateDartsCheckout failed — PB not persisted: " + ex); }
 
             _state         = State.Ending;
             _resultsEndAbs = Time.time + ResultsLingerSec;
@@ -799,7 +986,19 @@ namespace MyPuckMod
         private static void BroadcastHud(float now)
         {
             if (_state != State.Active && _state != State.Ending) return;
-            string time = _state == State.Ending ? "FINAL" : ("501 " + ModeHudTag(_mode));
+            string time;
+            if (_state == State.Ending)
+            {
+                // Match the curling + skeeball ending label so the
+                // results banner reads identically across games:
+                // "FINAL · Xs" with the countdown to teardown.
+                int secs = Mathf.CeilToInt(Mathf.Max(0f, _resultsEndAbs - now));
+                time = "FINAL · " + secs + "s";
+            }
+            else
+            {
+                time = "501 " + ModeHudTag(_mode);
+            }
             foreach (var e in _players)
             {
                 string phase = BuildPhase(e.ClientId, now);
@@ -830,6 +1029,13 @@ namespace MyPuckMod
                 return "<color=#FF5252>RETURN TO AREA · " + secs + "s</color>";
             }
 
+            // Cross-cutting last-touch-in-queue gate flash.  Sits below
+            // the out-of-area warning (forfeit is more urgent) but
+            // above every other status line so a voided throw is
+            // unmistakable.
+            if (now < viewer.RetryFlashUntilAbs)
+                return "<color=#FF8800>RETRY — last touch outside queue</color>";
+
             // ── Ending state ─────────────────────────────────────────
             if (_state == State.Ending)
             {
@@ -838,7 +1044,9 @@ namespace MyPuckMod
                 if (viewerIdx == _winnerIdx)
                     return "<color=#33FF66>WIN!</color> · " + JoinAllScores(viewerIdx);
                 string winnerName = (_winnerIdx >= 0 && _winnerIdx < _players.Count) ? _players[_winnerIdx].Name : "?";
-                return "<color=#999999>LOST · " + winnerName + " checked out</color> · "
+                // Red (not grey) for the loss readout so it's
+                // unmistakable at a glance which side dropped.
+                return "<color=#FF5252>LOST · " + winnerName + " checked out</color> · "
                        + JoinAllScores(viewerIdx);
             }
 
@@ -885,7 +1093,7 @@ namespace MyPuckMod
                 youSegment = "<color=#33FF66>YOU " + viewer.Remaining + "</color>";
             }
 
-            string others = JoinOthersScores(viewerIdx);
+            string others = JoinOthersScores(viewerIdx, now);
             string body   = string.IsNullOrEmpty(others) ? youSegment : youSegment + " · " + others;
 
             string turnTag = yourTurn
@@ -902,15 +1110,35 @@ namespace MyPuckMod
         // Current thrower's name is yellow-highlighted to track turn
         // order visually.  Viewer themselves are excluded (covered by
         // the "YOU N" segment).
-        private static string JoinOthersScores(int viewerIdx)
+        //
+        // While the score flash is active for a non-viewer thrower,
+        // their entry surfaces the "-X" deduction so every viewer
+        // sees who just scored and how much.  Without this only the
+        // scorer saw their own deduction — opponents had no visual
+        // feedback that the dart had counted, which made spectating
+        // a multi-player match feel disconnected.
+        private static string JoinOthersScores(int viewerIdx, float now)
         {
             if (_players.Count <= 1) return "";
             var parts = new List<string>(_players.Count - 1);
+            bool flashing = now < _scoreFlashUntilAbs;
             for (int i = 0; i < _players.Count; i++)
             {
                 if (i == viewerIdx) continue;
-                string seg = _players[i].Name + " " + _players[i].Remaining;
-                if (i == _currentPlayerIdx) seg = "<color=#FFD43B>" + seg + "</color>";
+                var other = _players[i];
+                string seg;
+                if (flashing && other.ClientId == _lastScorerId)
+                {
+                    string verb = _lastScoreEarned > 0
+                        ? (_lastScoreWasDouble ? "-" + _lastScoreEarned + " (D)" : "-" + _lastScoreEarned)
+                        : "MISS";
+                    seg = "<color=#33FF66>" + other.Name + " " + verb + " → " + other.Remaining + "</color>";
+                }
+                else
+                {
+                    seg = other.Name + " " + other.Remaining;
+                    if (i == _currentPlayerIdx) seg = "<color=#FFD43B>" + seg + "</color>";
+                }
                 parts.Add(seg);
             }
             return string.Join(" · ", parts);
@@ -975,9 +1203,17 @@ namespace MyPuckMod
             _nextHudBroadcastAbs     = 0f;
             _resultsEndAbs           = 0f;
             _outOfAreaCancelAtAbs    = 0f;
+            _lastSpawnAtAbs.Clear();
+            _missCountedForThrower.Clear();
             if (wasActive)
             {
-                try { OpenWorldNetworkSync.BroadcastActiveActivity(OpenWorldNetworkSync.ActiveActivityNone); } catch { }
+                try { OpenWorldNetworkSync.SetActivityActive(MyPuckMod.Lobby.LobbyKind.DartsDuel, false); } catch { }
+                try { MyPuckMod.Lobby.ActivityLobby.OnActivityEnded(MyPuckMod.Lobby.LobbyKind.DartsDuel); } catch { }
+                // Drop the activity-kind mark on any darts still in
+                // play.  Stuck darts on the board are about to be
+                // cleared by DartBoardSticker; freshly-spawned pucks
+                // post-Finalize won't carry the mark.
+                PuckPlayerCollisionLock.ClearForKind(MyPuckMod.Lobby.LobbyKind.DartsDuel);
             }
         }
 

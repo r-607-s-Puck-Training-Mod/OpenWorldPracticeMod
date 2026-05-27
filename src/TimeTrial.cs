@@ -300,12 +300,16 @@ namespace MyPuckMod
             // Cleared in FinalizeTrial regardless of mode (safe — Normal
             // mode never sets it, so clearing it is a no-op there).
             if (_mode == TimeTrialMode.Hard)
-                PerPlayerConfigManager.SpawnBlocked = true;
+            {
+                var blockedIds = new List<ulong>();
+                foreach (var kv in _players) blockedIds.Add(kv.Key);
+                PerPlayerConfigManager.SetSpawnBlockedFor(MyPuckMod.Lobby.LobbyKind.TimeTrial, blockedIds);
+            }
 
-            // Tell every client the trial is now active — drives the
-            // "RUNNING — Time Trial — CANCEL" row in the lobby UI and
-            // suppresses the queue-area host/join prompt for everyone.
-            try { OpenWorldNetworkSync.BroadcastActiveActivity((byte)MyPuckMod.Lobby.LobbyKind.TimeTrial); } catch { }
+            // Set the active-activity bit so the lobby UI shows a
+            // "TIME TRIAL IN PROGRESS — CANCEL" row.  Other plots stay
+            // interactive; any new same-kind launch queues server-side.
+            try { OpenWorldNetworkSync.SetActivityActive(MyPuckMod.Lobby.LobbyKind.TimeTrial, true); } catch { }
 
             string opener = _mode == TimeTrialMode.Hard
                 ? "Time Trial. HARD mode, no puck respawn. Get ready!"
@@ -449,8 +453,10 @@ namespace MyPuckMod
                 entry.State = PlayerState.Finished;
                 entry.FinishTimeAbs = Time.time;
                 Announce(entry.Name + " finished in " + FormatTime(entry.Elapsed(Time.time)) + ".");
+                // ERROR (not warning): see SkeeballDuel — server-side PB
+                // writes are the only persistence.  Surface failures loudly.
                 try { Net.PlayerRecords.UpdateTimeTrial(entry.ClientId, _mode, entry.Elapsed(Time.time)); }
-                catch (System.Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.UpdateTimeTrial failed: " + ex.Message); }
+                catch (System.Exception ex) { Debug.LogError("[OWP] PlayerRecords.UpdateTimeTrial failed — PB not persisted: " + ex); }
                 CheckAllDone();
             }
             else if (!entry.CheckpointPassed)
@@ -858,16 +864,18 @@ namespace MyPuckMod
                 try { OpenWorldNetworkSync.SendActivityToClient(entry.ClientId, false, null, 0f); } catch { }
             }
 
-            // Trial fully torn down — clear the active-activity flag so
-            // the queue prompt re-enables and the side panel's RUNNING
-            // row disappears for everyone.
-            try { OpenWorldNetworkSync.BroadcastActiveActivity(OpenWorldNetworkSync.ActiveActivityNone); } catch { }
+            // Trial fully torn down — clear our active-activity bit so
+            // the side panel's RUNNING row disappears for everyone, and
+            // release any queued same-kind lobby into its match-ready
+            // countdown.
+            try { OpenWorldNetworkSync.SetActivityActive(MyPuckMod.Lobby.LobbyKind.TimeTrial, false); } catch { }
+            try { MyPuckMod.Lobby.ActivityLobby.OnActivityEnded(MyPuckMod.Lobby.LobbyKind.TimeTrial); } catch { }
 
             // Release the puck-spawn block (set by Hard mode in Start).
-            // Always clear regardless of mode — a stuck SpawnBlocked
-            // would lock spawning for every future activity, and
-            // clearing it when it was never set is a free no-op.
-            PerPlayerConfigManager.SpawnBlocked = false;
+            // Always clear regardless of mode — Clear is idempotent for
+            // kinds that never blocked, so this is a free no-op for
+            // Normal mode.
+            PerPlayerConfigManager.ClearSpawnBlockFor(MyPuckMod.Lobby.LobbyKind.TimeTrial);
 
             _players.Clear();
             _state                = GlobalState.Idle;
@@ -996,9 +1004,11 @@ namespace MyPuckMod
             }
 
             // Wrong-way warning is the next-most actionable thing — show
-            // it regardless of phase until cleared.
+            // it regardless of phase until cleared.  Same red as every
+            // other "danger" banner across the HUDs (RETURN TO AREA /
+            // LOST / BUST / INVALID).
             if (self.WrongWay && !self.IsDone)
-                return "<color=#FF3333>Wrong way!</color>";
+                return "<color=#FF5252>Wrong way!</color>";
 
             // Finished gets a celebratory green title + the finish time
             // baked in, since the TIME slot alone is easy to miss in the

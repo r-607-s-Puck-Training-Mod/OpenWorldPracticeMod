@@ -77,6 +77,19 @@ namespace MyPuckMod
         private readonly Dictionary<int, float> _lastHitTimeByPuck = new Dictionary<int, float>();
         private const float REHIT_IGNORE_SECONDS = 0.15f;
 
+        // No-target-zone grace timer.  When the owner walks into the
+        // entertainment / time-trial zone with this target active, give
+        // them <see cref="NO_TARGET_GRACE_SECONDS"/> to walk back out
+        // before despawning.  Cancelled (warning cleared on the HUD)
+        // if they leave the zone before the deadline.  -1 = no grace
+        // window currently running.
+        public const float NO_TARGET_GRACE_SECONDS = 10f;
+        private float _noTargetGraceExpiresAt = -1f;
+        // Throttle for the per-second warning re-send so the HUD's
+        // countdown text ticks down even though Update writes happen
+        // every frame on the server.
+        private float _nextNoTargetWarnSendAt = 0f;
+
         void Start()
         {
             spawnTime       = Time.time;
@@ -463,6 +476,48 @@ namespace MyPuckMod
 
             if (Vector3.Distance(transform.position, pos) > 25f)
                 Respawn();
+
+            // No-target-zone grace timer.  If the owner is currently in
+            // the entertainment / time-trial zone with this target
+            // active, give them NO_TARGET_GRACE_SECONDS to leave; if
+            // they're still inside when the timer expires, despawn.
+            // The HUD warning is re-sent at most once a second so the
+            // countdown text reads smoothly without flooding CMM.
+            bool inZone = NoTargetZones.Contains(pos, out _);
+            if (inZone)
+            {
+                if (_noTargetGraceExpiresAt < 0f)
+                {
+                    _noTargetGraceExpiresAt = Time.time + NO_TARGET_GRACE_SECONDS;
+                    _nextNoTargetWarnSendAt = 0f;       // force immediate first push
+                }
+                float graceRemaining = _noTargetGraceExpiresAt - Time.time;
+                if (graceRemaining <= 0f)
+                {
+                    // Grace elapsed inside the zone — despawn + report.
+                    Despawn(reportToOwner: true);
+                    return;
+                }
+                if (Time.time >= _nextNoTargetWarnSendAt)
+                {
+                    _nextNoTargetWarnSendAt = Time.time + 0.5f;
+                    try
+                    {
+                        OpenWorldNetworkSync.SendWarningToClient(
+                            ownerClientId, "WARNING! NO TARGET ZONE", graceRemaining);
+                    }
+                    catch { /* HUD is cosmetic — don't break the timer on send failure */ }
+                }
+            }
+            else if (_noTargetGraceExpiresAt >= 0f)
+            {
+                // Owner walked back out — clear the grace timer and the
+                // HUD warning so the target session continues normally.
+                _noTargetGraceExpiresAt = -1f;
+                _nextNoTargetWarnSendAt = 0f;
+                try { OpenWorldNetworkSync.SendWarningClearToClient(ownerClientId); }
+                catch { }
+            }
 
             // Active duration is measured from the moment the countdown
             // ended, NOT from initial spawn — so the player gets the full

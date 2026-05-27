@@ -465,6 +465,20 @@ namespace MyPuckMod
             if (targetPrefab == null) return;
             if (caller == null || caller.PlayerBody == null) return;
 
+            // Reject spawns inside the entertainment / time-trial zones —
+            // the target's pass-back logic fires pucks across the area
+            // and players standing in the activity slots can't move
+            // freely without bumping each other's colliders.  Feedback
+            // only; do not despawn any existing target the caller has
+            // (they may have spawned it outside the zone and just
+            // walked in to try to /target a second one).
+            if (NoTargetZones.Contains(caller.PlayerBody.transform.position, out string zoneName))
+            {
+                SendOwpFeedback("Can't spawn a target in the " + zoneName + " zone.",
+                    caller.OwnerClientId);
+                return;
+            }
+
             // Despawn previous target for this owner (if any).  Send the
             // report so the player sees their stats for the session they
             // just abandoned by re-spawning.

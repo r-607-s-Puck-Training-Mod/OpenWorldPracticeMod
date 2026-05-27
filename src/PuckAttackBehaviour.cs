@@ -458,6 +458,7 @@ namespace MyPuckMod
                 try { DartsDuel.OnClientDisconnect(cid); } catch { }
                 try { SkeeballDuel.OnClientDisconnect(cid); } catch { }
                 try { TimeTrial.OnClientDisconnect(cid); } catch { }
+                try { CurlingDuel.OnClientDisconnect(cid); } catch { }
                 try { MyPuckMod.Lobby.ActivityLobby.OnClientDisconnect(cid); } catch { }
             }
         }
@@ -482,6 +483,30 @@ namespace MyPuckMod
                 // results-linger that fires FinalizeDuel.  No-op while
                 // Idle / PendingChallenge.
                 DartsDuel.Update_Server();
+                // Curling duel ticks the throw flow, settle window,
+                // spin-curl + sweep effects, HUD broadcasts.  No-op
+                // while Idle.
+                CurlingDuel.Update_Server();
+                // Drain lobby-action + server-command CMM messages onto
+                // the main thread BEFORE TickServer / Broadcast*.
+                // Without this, dedicated-server CMM callbacks invoke
+                // ApplyLobbyActionServerSide / HandleOwpBindCommand
+                // from a reentrant CMM-handler context, and the
+                // chained BroadcastLobbySnapshot's SendNamedMessage
+                // refused to deliver from inside another handler —
+                // host-only lobbies would land but dedicated-server
+                // clients never saw their own hosted lobby on the
+                // side panel (chat-feedback arrived because vanilla
+                // chat uses a separate RPC transport).
+                OpenWorldNetworkSync.DrainPendingLobbyActions();
+                OpenWorldNetworkSync.DrainPendingServerCommands();
+
+                // Drain queued-lobby match-ready countdowns: when a
+                // lobby's countdown hits zero, fires its auto-launch.
+                // Also re-broadcasts the snapshot at ~0.5s cadence
+                // while any countdown is active so clients see the
+                // "STARTS IN Ns" label tick down.
+                MyPuckMod.Lobby.ActivityLobby.TickServer();
                 // Periodic theatre-screen video sync so every viewer's
                 // VideoPlayer converges on the same timestamp.  Cheap
                 // throttle; no-op while ServerOpenWorldActive is false.
@@ -492,6 +517,12 @@ namespace MyPuckMod
                 // in the rotation just stalls the activity waiting for
                 // input they can't produce.  Throttled to ~2 Hz.
                 TickSpectatorChecks();
+                // Per-frame check: any activity puck that has left its
+                // queue area becomes body-untouchable for every player
+                // on the server.  Stops bystanders (or the thrower's
+                // own body) from bumping curling stones / darts /
+                // skeeball pucks mid-flight and skewing the score.
+                PuckPlayerCollisionLock.Tick();
             }
 
             // Drive the post-spawn retry window for the theatre video screen,
@@ -566,6 +597,12 @@ namespace MyPuckMod
                     case OpenWorldNetworkSync.ActivityKind.ScoreDisplay:
                         OpenWorldNetworkSync.ApplyScoreActivityLocally(a.Label, a.TimeLine);
                         break;
+                    case OpenWorldNetworkSync.ActivityKind.Warning:
+                        OpenWorldNetworkSync.ApplyWarningLocally(a.Label, a.DurationSeconds);
+                        break;
+                    case OpenWorldNetworkSync.ActivityKind.WarningClear:
+                        OpenWorldNetworkSync.ApplyWarningClearLocally();
+                        break;
                 }
             }
 
@@ -603,6 +640,34 @@ namespace MyPuckMod
                 var s = OpenWorldNetworkSync.PendingConfigPresets.Dequeue();
                 PerPlayerConfigManager.ApplyClientConfigPreset(s.PuckId, s.Preset, s.PuckScale);
             }
+
+            // Client-side puck-vs-player collision lock state.  The
+            // server's IgnoreCollision pairs don't propagate through
+            // NGO — each client needs to apply / restore them
+            // locally so its predicted physics matches the server's
+            // authoritative state.  No-op on the server (early
+            // return inside DrainClientPuckLocks).
+            PuckPlayerCollisionLock.DrainClientPuckLocks();
+
+            // Curling-stone visual broadcasts.  The CMM packet can
+            // arrive before the puck's NetworkObject has replicated to
+            // this client, so dequeuing once and giving up loses the
+            // visual permanently when the spawn lands a frame later.
+            // Move every incoming packet into a retry map keyed by
+            // puckId; ApplyPendingCurlingVisuals walks it every frame
+            // and removes entries on successful apply or after a short
+            // timeout window.
+            while (OpenWorldNetworkSync.PendingCurlingStones.Count > 0)
+            {
+                var cs = OpenWorldNetworkSync.PendingCurlingStones.Dequeue();
+                _pendingCurlingVisuals[cs.PuckId] = new PendingCurlingVisual
+                {
+                    Tint    = new Color(cs.R, cs.G, cs.B, 1f),
+                    Scale   = cs.Scale,
+                    GiveUpAt = Time.unscaledTime + 5f,
+                };
+            }
+            ApplyPendingCurlingVisuals();
 
             // Theatre-screen sync from server.  Apply on main thread so
             // VideoPlayer.time writes happen on the rendering thread.
@@ -711,6 +776,63 @@ namespace MyPuckMod
             }, SettingsManager.Units, false);
         }
 
+        // Pending curling-stone visuals waiting on the puck's
+        // NetworkObject to replicate to this client.  Keyed by
+        // puckId; ApplyPendingCurlingVisuals drains it as pucks
+        // appear.  Entries are dropped after GiveUpAt expires so a
+        // missed broadcast can't leak the map indefinitely.
+        private struct PendingCurlingVisual
+        {
+            public Color Tint;
+            public float Scale;
+            public float GiveUpAt;     // Time.unscaledTime
+        }
+        private readonly System.Collections.Generic.Dictionary<ushort, PendingCurlingVisual>
+            _pendingCurlingVisuals = new System.Collections.Generic.Dictionary<ushort, PendingCurlingVisual>();
+
+        /// <summary>
+        /// Walk <see cref="_pendingCurlingVisuals"/> and apply each
+        /// entry whose puck has finally appeared on this client.
+        /// Drops timed-out entries so a lost-puck packet can't keep
+        /// the map growing across rounds.
+        /// </summary>
+        private void ApplyPendingCurlingVisuals()
+        {
+            if (_pendingCurlingVisuals.Count == 0) return;
+            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            if (pm == null) return;
+
+            System.Collections.Generic.List<ushort> done = null;
+            float now = Time.unscaledTime;
+            foreach (var kv in _pendingCurlingVisuals)
+            {
+                Puck target = null;
+                foreach (var puck in pm.GetPucks())
+                {
+                    if (puck == null) continue;
+                    if ((ushort)puck.NetworkObjectId != kv.Key) continue;
+                    target = puck;
+                    break;
+                }
+                if (target != null)
+                {
+                    target.transform.localScale = Vector3.one * kv.Value.Scale;
+                    foreach (var r in target.GetComponentsInChildren<Renderer>(true))
+                    {
+                        if (r == null || r.material == null) continue;
+                        try { r.material.color = kv.Value.Tint; } catch { }
+                    }
+                    (done ?? (done = new System.Collections.Generic.List<ushort>())).Add(kv.Key);
+                }
+                else if (now >= kv.Value.GiveUpAt)
+                {
+                    (done ?? (done = new System.Collections.Generic.List<ushort>())).Add(kv.Key);
+                }
+            }
+            if (done != null)
+                foreach (var id in done) _pendingCurlingVisuals.Remove(id);
+        }
+
         private void ScrollChatToBottom()
         {
             var uiChat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
@@ -725,5 +847,53 @@ namespace MyPuckMod
             yield return new WaitForSeconds(0.2f);
             SpawnPuckInFront();
         }
+
+        /// <summary>
+        /// Deferred /owp_spawn used during an active darts duel.
+        /// Pressing the spawn key starts a 1-second timer; if a second
+        /// press arrives while a deferred spawn is already pending for
+        /// the same player, the second press is silently dropped.
+        /// After the timer fires, calls
+        /// <see cref="Net.PerPlayerConfigManager.SpawnInFront"/> and
+        /// stamps <see cref="DartsDuel.NoteSpawn"/> so the
+        /// miss-counted flag clears for the next throw.
+        /// </summary>
+        internal IEnumerator DeferredSpawnInFront(Player player, bool overStick)
+        {
+            if (player == null) yield break;
+            ulong clientId = player.OwnerClientId;
+            if (_pendingDartsSpawn.Contains(clientId)) yield break;
+            _pendingDartsSpawn.Add(clientId);
+
+            yield return new WaitForSeconds(DartsSpawnDelaySec);
+            _pendingDartsSpawn.Remove(clientId);
+
+            // Bail if state changed during the delay — duel ended,
+            // player disconnected / went spectator, etc.
+            if (player == null || player.PlayerBody == null) yield break;
+            if (!DartsDuel.IsActive) yield break;
+            if (!DartsDuel.IsParticipant(clientId)) yield break;
+
+            bool spawned = PerPlayerConfigManager.SpawnInFront(player, overStick);
+            if (spawned)
+            {
+                DartsDuel.NoteSpawn(clientId);
+                // Mirror the immediate /owp_spawn feedback so the
+                // deferred path doesn't go silent — without this the
+                // player presses spawn and 0.5 s later the puck just
+                // appears with no chat confirmation.
+                SendOwpFeedbackPublic(overStick ? "Puck spawned over stick" : "Puck spawned", clientId);
+            }
+        }
+
+        // 0.5-second deferred-spawn window during darts.  Long enough
+        // for a fast throw to land or pass the board before the puck
+        // teleports back; short enough that the player isn't waiting
+        // long between attempts.  Per-throw user-tunable.
+        private const float DartsSpawnDelaySec = 0.5f;
+        // Active deferred-spawn ids so a second press during the wait
+        // window doesn't queue another timer for the same player.
+        private readonly System.Collections.Generic.HashSet<ulong> _pendingDartsSpawn
+            = new System.Collections.Generic.HashSet<ulong>();
     }
 }

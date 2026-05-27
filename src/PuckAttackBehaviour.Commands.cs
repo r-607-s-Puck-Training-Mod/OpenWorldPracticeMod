@@ -397,17 +397,40 @@ CTRL+CapsLock - Teleport to Spawn Point
                 case "/owp_spawn":
                 {
                     bool overStick = parts.Length > 1 && string.Equals(parts[1], "stick", System.StringComparison.OrdinalIgnoreCase);
-                    PerPlayerConfigManager.SpawnInFront(player, overStick);
-                    feedback = overStick ? "Puck spawned over stick" : "Puck spawned";
-                    // If this player has an active target session, count
-                    // the manual spawn toward their session puck-spawn tally
-                    // so the end-of-session report reflects total activity.
-                    var inst = Instance;
-                    if (inst != null
-                        && inst._targetsByPlayer.TryGetValue(clientId, out var activeTarget)
-                        && activeTarget != null)
+                    // In an active darts duel, defer the actual
+                    // teleport by 1s — gives the in-flight dart time
+                    // to land or pass the board before the puck warps
+                    // back to the throw spot.  Without the delay,
+                    // pressing the spawn key mid-flight instantly
+                    // teleported the puck and the previous throw
+                    // never resolved.
+                    if (DartsDuel.IsActive && DartsDuel.IsParticipant(clientId))
                     {
-                        activeTarget.NotifyManualPuckSpawn();
+                        var inst2 = Instance;
+                        if (inst2 != null && inst2.isActiveAndEnabled)
+                            inst2.StartCoroutine(inst2.DeferredSpawnInFront(player, overStick));
+                        break;
+                    }
+                    // Only echo "Puck spawned" when SpawnInFront actually
+                    // spawned.  When the per-participant activity block
+                    // is set, SpawnInFront returns false and already
+                    // chatted "Can't spawn a puck, activity in progress."
+                    // — overwriting with a contradicting "Puck spawned"
+                    // confused users into thinking both happened.
+                    bool spawned = PerPlayerConfigManager.SpawnInFront(player, overStick);
+                    if (spawned)
+                    {
+                        feedback = overStick ? "Puck spawned over stick" : "Puck spawned";
+                        // If this player has an active target session, count
+                        // the manual spawn toward their session puck-spawn tally
+                        // so the end-of-session report reflects total activity.
+                        var inst = Instance;
+                        if (inst != null
+                            && inst._targetsByPlayer.TryGetValue(clientId, out var activeTarget)
+                            && activeTarget != null)
+                        {
+                            activeTarget.NotifyManualPuckSpawn();
+                        }
                     }
                     break;
                 }
@@ -505,6 +528,15 @@ CTRL+CapsLock - Teleport to Spawn Point
                     // or admin can stop an in-flight skeeball duel
                     // (otherwise it just times out at DurationSeconds).
                     SkeeballDuel.Cancel(clientId);
+                    break;
+                case "/owp_curling_cancel":
+                    // Curling rounds don't time out — they end when
+                    // everyone's out of throws.  Without a cancel path
+                    // the LIVE row in the lobby UI was a dead end
+                    // (CANCEL button did nothing).  Same participant /
+                    // admin check pattern as the others — CurlingDuel
+                    // gates it server-side.
+                    CurlingDuel.Cancel(clientId);
                     break;
                 case "/owp_timetrial_diag":
                     // Dumps current gate world positions, collider bounds,

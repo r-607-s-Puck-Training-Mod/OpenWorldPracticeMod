@@ -21,11 +21,21 @@ namespace MyPuckMod
         public static readonly Vector3 Skeeball_Body         = new Vector3(-67.847f,  0.162f, -72.359f);
         public static readonly Vector3 Skeeball_Blade        = new Vector3(-70.315f,  1.141f, -73.702f);
 
-        // ── Curling — two throwers (one per pair) ──
+        // ── Curling — two thrower stand positions (one per pair) ──
         public static readonly Vector3 CurlingA_Body         = new Vector3(-101.069f, 0.338f, -64.358f);
         public static readonly Vector3 CurlingA_Blade        = new Vector3(-103.802f, 1.302f, -65.532f);
         public static readonly Vector3 CurlingB_Body         = new Vector3(-102.550f, 0.338f, -61.391f);
         public static readonly Vector3 CurlingB_Blade        = new Vector3(-105.146f, 1.146f, -62.690f);
+
+        // ── Curling — target house (button + outer-ring sample) ──
+        // Captured in-world 2026-05-26 via /owp_coords.  Center is the
+        // dartboard-style button at the heart of the house; Edge is one
+        // sampled point on the outer ring used to derive HouseRadius.
+        // The Y delta between the two (0.338 vs 1.502) is the capture
+        // probe's stick-hover height — ignored for scoring (stones rest
+        // on the sheet plane and XZ distance is what matters).
+        public static readonly Vector3 CurlingHouseCenter    = new Vector3(-115.159f, 0.338f, -39.179f);
+        public static readonly Vector3 CurlingHouseEdge      = new Vector3(-116.876f, 1.502f, -36.646f);
 
         // ── Time Trials — four start positions ──
         // Re-captured 2026-05-25 — authored Transforms supplied by level

@@ -190,6 +190,19 @@ namespace MyPuckMod.Net
                 Stick stick = aStick ? stickA : stickB;
                 if (stick == null) continue;
 
+                // ── Last-touch stamp + curling invalid-touch ────────────
+                // Every stick→puck contact updates the puck's PuckExtras
+                // so the cross-cutting last-touch-in-queue gate (and the
+                // CurlingDuel released-stone rule) can read who-touched-
+                // me-where-when at scoring time.  Cheap: lazy GetComponent
+                // + four field writes per contact.
+                int  puckId = aPuck ? pair.colliderInstanceID : pair.otherColliderInstanceID;
+                Puck puck   = _puckColliders.TryGetValue(puckId, out var pk) ? pk : null;
+                if (puck != null)
+                {
+                    NotifyStickPuckContact(puck, stick);
+                }
+
                 float invMassScale = ResolveInverseMassScaleForStick(stick);
                 if (invMassScale <= 0f) continue; // Vanilla preset → leave alone.
 
@@ -206,6 +219,41 @@ namespace MyPuckMod.Net
                 }
                 pair.massProperties = newMass;
                 pairs[i] = pair;
+            }
+        }
+
+        /// <summary>
+        /// Per-contact server-side hook.  Lazily attaches
+        /// <see cref="PuckExtras"/> to the puck if missing, stamps the
+        /// last-touch fields, and forwards to <see cref="CurlingDuel"/>
+        /// so an active round can apply the released-stone invalidation
+        /// rule.  Wrapped in try/catch so a per-contact exception can't
+        /// break the contact-modify pipeline for unrelated pairs.
+        /// </summary>
+        private static void NotifyStickPuckContact(Puck puck, Stick stick)
+        {
+            try
+            {
+                if (puck == null || puck.Rigidbody == null) return;
+                if (stick == null) return;
+                var stickPlayer = stick.Player;
+                if (stickPlayer == null) return;
+
+                var extras = puck.GetComponent<PuckExtras>();
+                if (extras == null) extras = puck.gameObject.AddComponent<PuckExtras>();
+
+                Vector3 puckPos = puck.Rigidbody.position;
+                float   now     = Time.time;
+                extras.StampLastTouch(stickPlayer.OwnerClientId, puckPos, now);
+
+                // Curling integration — the round controller decides
+                // whether to flip the stone invalid (released + post-grace)
+                // and whether to fire the HUD flash for the toucher.
+                CurlingDuel.OnStickPuckContact(puck, extras, stickPlayer.OwnerClientId, now);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] NotifyStickPuckContact threw: " + ex.Message);
             }
         }
 
