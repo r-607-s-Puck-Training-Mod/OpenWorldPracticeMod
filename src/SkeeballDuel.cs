@@ -663,6 +663,20 @@ namespace MyPuckMod
             if (_state != GlobalState.Running || !_players.ContainsKey(player.OwnerClientId))
                 return false;
 
+            // Turn-based (PvP) round: only the active thrower may
+            // (re)spawn their puck.  Co-Op + Solo are simultaneous —
+            // everyone's always "up", so no gate.  Without this, an
+            // off-turn PvP opponent could spam /owp_spawn and drop a
+            // fresh puck onto the stand while another player is mid-
+            // attempt.
+            if (IsTurnBasedRound
+                && _turnOrder.Count > 0
+                && _turnOrder[_currentTurnIdx] != player.OwnerClientId)
+            {
+                Feedback(player.OwnerClientId, "Not your turn.");
+                return false;
+            }
+
             // Spawn a FRESH puck rather than teleporting the old one, so
             // tracking state resets cleanly.  A skeeball shot is counted
             // the instant the puck leaves the queue, so despawning a

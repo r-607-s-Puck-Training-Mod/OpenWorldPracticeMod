@@ -166,6 +166,15 @@ namespace MyPuckMod
             public ulong  ClientId;
             public string Name;
             public int    Team;              // 0 = A, 1 = B (Teams mode only); else 0
+            // Cached thrower stand for this player (CurlingA_Body or
+            // CurlingB_Body).  Snapshotted at Start after the format
+            // is decided so every caller — stone spawn, body teleport,
+            // past-tee math — reads the same answer regardless of
+            // Dictionary iteration order (undocumented on .NET
+            // Framework, and shown to flake under some conditions —
+            // 4-player rounds landed all participants at the same
+            // stand before this cache existed).
+            public Vector3 StandPos;
             public int    ThrowsRemaining;
             public int    LastEndScore;      // points scored in the most recent end
             public int    CumulativeScore;   // sum across ends (currently single-end)
@@ -184,6 +193,14 @@ namespace MyPuckMod
         }
 
         private static readonly Dictionary<ulong, Entry> _players = new Dictionary<ulong, Entry>();
+        // Stable insertion-order snapshot taken at Start.  Avoids the
+        // Dictionary-enumeration-order gotcha: MSDN doesn't promise
+        // insertion order, and in 4-player rounds we observed
+        // ResolveStandPos returning the same stand for everyone when
+        // called multiple times in quick succession.  Drives both the
+        // stand assignment (in AssignStands) and throw rotation
+        // (BuildThrowOrder).  Cleared in FinalizeDuel.
+        private static readonly List<ulong> _memberOrder = new List<ulong>();
         // Insertion-order rotation — re-derived to mode-specific shape
         // in BuildThrowOrder.  Drives "who's up next".
         private static readonly List<ulong> _throwOrder = new List<ulong>();
@@ -292,6 +309,7 @@ namespace MyPuckMod
             }
 
             _players.Clear();
+            _memberOrder.Clear();
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             int idx = 0;
             foreach (var id in participantIds)
@@ -315,6 +333,7 @@ namespace MyPuckMod
                     Team = idx < 2 ? 0 : 1,
                     ThrowsRemaining = ThrowsPerPlayer,
                 };
+                _memberOrder.Add(id);
                 idx++;
             }
             if (_players.Count == 0)
@@ -331,6 +350,14 @@ namespace MyPuckMod
                 case 3:  _format = Format.FFA;   break;
                 default: _format = Format.Teams; break;
             }
+
+            // Snapshot StandPos on each entry now that the format is
+            // known.  Teams (2v2): teammates share a stand (Team 0 → A,
+            // Team 1 → B) so the visual + throw-direction pairing
+            // matches.  Other formats alternate stands by insertion
+            // order (idx 0 → A, idx 1 → B, idx 2 → A …) so a 1v1 still
+            // faces off across opposite stands.
+            AssignStands();
 
             BuildThrowOrder();
 
@@ -961,33 +988,80 @@ namespace MyPuckMod
             _nextHudBroadcastAbs = 0f;
         }
 
+        /// <summary>
+        /// Snapshot each participant's thrower stand onto Entry.StandPos
+        /// in stable order (uses <see cref="_memberOrder"/>, not
+        /// Dictionary enumeration which is undocumented-stable on .NET
+        /// Framework).  Format-aware:
+        ///   * Teams (2v2) — teammates SHARE a stand (Team 0 → A,
+        ///     Team 1 → B), matching real curling where teams stand
+        ///     together at one end.
+        ///   * Solo / Duel / FFA — stands ALTERNATE by member order so
+        ///     a 1v1 faces off across opposite ends and a 3-way FFA
+        ///     spreads across both stands.
+        /// </summary>
+        private static void AssignStands()
+        {
+            for (int i = 0; i < _memberOrder.Count; i++)
+            {
+                ulong id = _memberOrder[i];
+                if (!_players.TryGetValue(id, out var entry)) continue;
+                bool useA = (_format == Format.Teams)
+                    ? (entry.Team == 0)
+                    : (i % 2 == 0);
+                entry.StandPos = useA
+                    ? ActivityTeleports.CurlingA_Body
+                    : ActivityTeleports.CurlingB_Body;
+            }
+        }
+
         private static void TeleportParticipants()
         {
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             if (pm == null) return;
-            int idx = 0;
-            foreach (var entry in _players.Values)
+            // Per-stand counter so multiple players going to the same
+            // stand (Teams teammates, or odd-numbered formats) land
+            // SIDE-BY-SIDE rather than stacking on the same world
+            // point.  Without this, the previous-frame physics had four
+            // players appearing as one cluster at game launch — they
+            // were teleported into each other and the cleanup push
+            // happened over the next few frames.
+            int countA = 0, countB = 0;
+            for (int i = 0; i < _memberOrder.Count; i++)
             {
-                Player p = pm.GetPlayerByClientId(entry.ClientId);
-                if (p == null) { idx++; continue; }
-                Vector3 stand = ResolveStandPos(entry.ClientId);
-                TeleportPlayerBodyTo(p, stand);
-                idx++;
+                ulong id = _memberOrder[i];
+                if (!_players.TryGetValue(id, out var entry)) continue;
+                Player p = pm.GetPlayerByClientId(id);
+                if (p == null) continue;
+
+                bool atA = entry.StandPos == ActivityTeleports.CurlingA_Body;
+                int slot = atA ? countA++ : countB++;
+
+                // Lateral spread perpendicular to the stand → house
+                // axis.  Slots 0, 1, 2 → offsets 0m, +1.5m, -1.5m so
+                // up to three players per stand stay on the throwing
+                // line without overlapping.
+                Vector3 toHouse = ActivityTeleports.CurlingHouseCenter - entry.StandPos;
+                toHouse.y = 0f;
+                Vector3 sideways = toHouse.sqrMagnitude > 1e-4f
+                    ? Vector3.Cross(Vector3.up, toHouse.normalized)
+                    : Vector3.right;
+                float lateral = (slot == 0) ? 0f
+                              : (slot == 1) ? 1.5f
+                              : -1.5f;
+                Vector3 spot = entry.StandPos + sideways * lateral;
+                TeleportPlayerBodyTo(p, spot);
             }
         }
 
         private static Vector3 ResolveStandPos(ulong clientId)
         {
-            // Two thrower stands; alternate by membership order.
-            int memberIdx = 0;
-            foreach (var k in _players.Keys)
-            {
-                if (k == clientId) break;
-                memberIdx++;
-            }
-            return (memberIdx % 2 == 0)
-                ? ActivityTeleports.CurlingA_Body
-                : ActivityTeleports.CurlingB_Body;
+            // Reads the cached StandPos snapshotted at Start.  Fail-safe
+            // default (Stand A) if the lookup misses, so a stray call
+            // for a disconnected player doesn't NRE.
+            if (_players.TryGetValue(clientId, out var entry))
+                return entry.StandPos;
+            return ActivityTeleports.CurlingA_Body;
         }
 
         private static void TeleportPlayerBodyTo(Player player, Vector3 pos)
@@ -1201,7 +1275,24 @@ namespace MyPuckMod
                 if (pl == null || pl.Stick == null) continue;
                 var stickRb = pl.Stick.Rigidbody;
                 if (stickRb == null) continue;
-                if (stickRb.linearVelocity.magnitude < SweepMinStickSpeed) continue;
+                // Sample the BLADE point velocity relative to the body —
+                // that's the sweep GESTURE, not the player's skating.
+                // stickRb.linearVelocity returns the rigidbody centre
+                // (the shaft handle near the grip), which:
+                //   * barely moves during a real swing (the handle is the
+                //     pivot — the blade tip is what swings), so genuine
+                //     sweeps fail the gate, AND
+                //   * tracks the player's skating speed when the stick is
+                //     held still, so just skating past the stone trips
+                //     the gate without any sweep gesture at all.
+                // GetPointVelocity at BladeHandlePosition minus body
+                // velocity isolates the swing — same pattern as the
+                // shot-speed sampler in PlayerConfigPatches.cs.
+                Vector3 bladeTipVel = stickRb.GetPointVelocity(pl.Stick.BladeHandlePosition);
+                Vector3 bodyVel = (pl.PlayerBody != null && pl.PlayerBody.Rigidbody != null)
+                                  ? pl.PlayerBody.Rigidbody.linearVelocity
+                                  : Vector3.zero;
+                if ((bladeTipVel - bodyVel).magnitude < SweepMinStickSpeed) continue;
 
                 // Opposing-team gate.  If we know who threw the stone
                 // and the sweeper isn't on their side, the stone must
@@ -1269,17 +1360,28 @@ namespace MyPuckMod
         }
 
         /// <summary>
-        /// True if the sweeper shares a team with the thrower, by
-        /// real-curling rules: Teams format pairs by curling-internal
-        /// entry.Team (which is itself derived from vanilla PlayerTeam
-        /// when populated), Solo / Duel / FFA treat every other
-        /// player as an opponent.  The thrower is always "on their
-        /// own team" with themselves.
+        /// True if the sweeper counts as a teammate of the thrower for
+        /// the defensive-sweep gate (opposing-team sweepers can only
+        /// brush a stone after it passes the tee).  Cases:
+        ///   * Same player                — always a teammate of self.
+        ///   * Teams format               — pairs by curling-internal
+        ///                                  entry.Team (derived from
+        ///                                  vanilla PlayerTeam when set).
+        ///   * Solo / Duel / FFA          — no formal teams exist, so
+        ///                                  everyone counts as a
+        ///                                  teammate.  Without this,
+        ///                                  the past-tee gate blocks
+        ///                                  every non-thrower from
+        ///                                  sweeping; in practice the
+        ///                                  thrower is parked at the
+        ///                                  stand mid-throw, so the
+        ///                                  net result was "nobody can
+        ///                                  sweep before the house".
         /// </summary>
         private static bool IsSweeperOnThrowerTeam(ulong throwerId, ulong sweeperId)
         {
             if (throwerId == sweeperId) return true;
-            if (_format != Format.Teams) return false;
+            if (_format != Format.Teams) return true;
             if (!_players.TryGetValue(throwerId, out var t)) return false;
             if (!_players.TryGetValue(sweeperId, out var s)) return false;
             return t.Team == s.Team;
@@ -1480,6 +1582,7 @@ namespace MyPuckMod
                 }
             }
             _throwOrder.Clear();
+            _memberOrder.Clear();
             _throwOrderIdx             = 0;
             _activeStone               = null;
             _activeStoneSettleStartAbs = 0f;
@@ -1551,8 +1654,15 @@ namespace MyPuckMod
             //
             // We only store one rotation cycle.  TickThrowFlow walks
             // _throwOrderIdx modulo Count, gated by ThrowsRemaining.
+            // Build the per-team sub-lists in stable member-join order
+            // (NOT Dictionary enumeration, which is undocumented-stable
+            // on .NET Framework — see _memberOrder).
             var byTeam = new List<List<ulong>> { new List<ulong>(), new List<ulong>() };
-            foreach (var e in _players.Values) byTeam[e.Team].Add(e.ClientId);
+            for (int i = 0; i < _memberOrder.Count; i++)
+            {
+                if (_players.TryGetValue(_memberOrder[i], out var e))
+                    byTeam[e.Team].Add(e.ClientId);
+            }
 
             if (_format == Format.Teams)
             {
@@ -1565,7 +1675,8 @@ namespace MyPuckMod
             }
             else
             {
-                foreach (var e in _players.Values) _throwOrder.Add(e.ClientId);
+                for (int i = 0; i < _memberOrder.Count; i++)
+                    _throwOrder.Add(_memberOrder[i]);
             }
         }
 
@@ -1621,6 +1732,23 @@ namespace MyPuckMod
         {
             try
             {
+                // In Teams format the round runs as a deterministic 2v2
+                // (first two joiners → curling Team 0 / blue, next two
+                // → Team 1 / red — see the Entry-build loop in Start).
+                // Use that curling-internal assignment for the stone
+                // colour so the on-sheet visual always splits 2 blue /
+                // 2 red regardless of which vanilla hockey teams the
+                // players happen to be on (was previously reading
+                // p.Team, which could yield 4 blue stones / 4 red /
+                // 3-1 splits if hockey teams didn't line up with the
+                // curling pairing).  Other formats fall back to the
+                // vanilla PlayerTeam so a Blue-team Duel player still
+                // throws blue stones.
+                if (_format == Format.Teams
+                    && _players.TryGetValue(clientId, out var entry))
+                {
+                    return entry.Team == 0 ? StoneColorBlue : StoneColorRed;
+                }
                 var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
                 var p  = pm != null ? pm.GetPlayerByClientId(clientId) : null;
                 if (p == null) return StoneColorNeutral;

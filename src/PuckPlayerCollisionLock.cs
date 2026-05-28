@@ -211,6 +211,19 @@ namespace MyPuckMod
                     // a single throw latches the lock for the rest of
                     // the round — darts/skeeball use the SAME
                     // per-player puck across throws.
+                    //
+                    // EXCEPTION: curling stones are SINGLE-USE — each
+                    // throw spawns a fresh stone via PuckManager.
+                    // A stone deflected back through the queue area
+                    // after a takeout (the 6 m queue centred between
+                    // stands A and B is well within takeout splash
+                    // range) would otherwise un-lock and become
+                    // touchable again, letting any player bump that
+                    // specific stone freely while the rest of the
+                    // sheet stayed protected.  Once locked, curling
+                    // stones stay locked until ClearForKind at round
+                    // end.
+                    if (kind == LobbyKind.CurlingDuel) continue;
                     if (insideQueue)
                     {
                         RestoreCollisionsForAllPlayers(puck);

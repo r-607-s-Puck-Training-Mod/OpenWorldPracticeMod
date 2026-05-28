@@ -48,7 +48,14 @@ namespace MyPuckMod
     public static class TimeTrial
     {
         public const float DNFTimeoutSeconds  = 300f;   // 5-minute total cap
-        public const float CountdownSeconds   = 11f;    // 10..1-GO window
+        // Countdown is 10 numbers (10, 9, ..., 1) at 1 sec each.  The
+        // "GO!" text is shown AFTER the transition to Running for
+        // GoDisplaySeconds so it coincides EXACTLY with the unfreeze /
+        // timer start — previous design held GO! in the Countdown HUD
+        // for an extra second while players were still frozen, which
+        // felt like a 1-second lag between "GO!" and being able to move.
+        public const float CountdownSeconds   = 10f;
+        public const float GoDisplaySeconds   = 1f;
         public const int   MaxPlayers         = 4;
         // Puck-too-far penalty: if a participant's body and puck drift
         // further than this apart during a run, add PenaltySeconds and
@@ -202,6 +209,27 @@ namespace MyPuckMod
 
         public static bool IsActive       => _state != GlobalState.Idle;
         public static bool IsParticipant(ulong clientId) => _players.ContainsKey(clientId);
+
+        /// <summary>
+        /// Puck-shield collector: while the trial is in Countdown or
+        /// Running, add every still-racing participant so their puck is
+        /// made untouchable by other players' bodies + sticks (see
+        /// <see cref="TimeTrialPuckShield"/>).  Finished / DNF runners
+        /// are skipped — their run is over and there's nothing to
+        /// protect.  Unlike the turn-immunity collectors used by the
+        /// turn-based activities, this protects the PUCK only — racers
+        /// can still bump into each other physically.
+        /// </summary>
+        public static void CollectProtectedRunners(System.Collections.Generic.HashSet<ulong> set)
+        {
+            if (set == null) return;
+            if (_state != GlobalState.Countdown && _state != GlobalState.Running) return;
+            foreach (var kvp in _players)
+            {
+                if (kvp.Value == null || kvp.Value.IsDone) continue;
+                set.Add(kvp.Key);
+            }
+        }
 
         // ── Public API ──────────────────────────────────────────────
 
@@ -502,6 +530,13 @@ namespace MyPuckMod
                     _state = GlobalState.Running;
                     _trialEndAbs        = now + DNFTimeoutSeconds;
                     _runningStartedAtAbs = now;
+                    // Force-broadcast the GO! frame so the HUD doesn't
+                    // sit on the last "1" for up to one throttle window
+                    // (250 ms) before swapping in.  Matches the
+                    // force-broadcast pattern used by every other
+                    // edge-trigger in this file (out-of-area arm/clear,
+                    // Ending entry).
+                    _nextHudBroadcastAbs = 0f;
                     Debug.Log("[OWP] TimeTrial state → Running (countdown finished). "
                               + "Timers started; head for the checkpoint.");
                 }
@@ -916,10 +951,26 @@ namespace MyPuckMod
 
                 if (_state == GlobalState.Countdown)
                 {
+                    // CeilToInt(left) on 10..0 → shows 10, 9, ..., 1
+                    // each for exactly 1 sec.  "GO!" intentionally does
+                    // NOT appear here — it's shown in the Running
+                    // branch below so the visual GO! coincides with the
+                    // unfreeze (was previously 1 sec out of sync,
+                    // making GO! feel laggy).
                     float left = _countdownEndAbs - now;
-                    if (left > 1f) phase = Mathf.CeilToInt(left - 1f).ToString();
-                    else            phase = "GO!";
+                    phase = Mathf.Max(1, Mathf.CeilToInt(left)).ToString();
                     time = "GET READY";
+                }
+                else if (_state == GlobalState.Running
+                         && now - _runningStartedAtAbs < GoDisplaySeconds)
+                {
+                    // GO! linger window — players are already unfrozen
+                    // and timers are ticking (started at the transition
+                    // tick).  Keeps the GO! cue visible on the HUD for
+                    // a beat while racers push off, then falls through
+                    // to the per-player objective.
+                    phase = "GO!";
+                    time  = BuildTimeForEntry(entry, now);
                 }
                 else
                 {

@@ -1842,6 +1842,15 @@ namespace MyPuckMod
                 // force-cancels above already restored the puck-side via
                 // each activity's ClearForKind.
                 try { TurnImmunity.Clear(); } catch { }
+                // Drop any TimeTrial puck-shield pairs so a re-enter
+                // doesn't leave a stale ignore-collision against a
+                // collider whose owning GameObject is about to be
+                // destroyed.
+                try { TimeTrialPuckShield.Clear(); } catch { }
+                // Drop any puck-puck / stick-stick disable pairs so a
+                // re-enter starts from clean physics (and no stale
+                // pair survives a collider GO destruction).
+                try { MinigameContactDisabler.Clear(); } catch { }
 
                 // Re-enable the rink colliders we disabled in
                 // SpawnOpenWorldServerSide (Boards/Ice/Goal layers via

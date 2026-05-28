@@ -537,6 +537,25 @@ namespace MyPuckMod
                 CurlingDuel.CollectProtectedThrowers(_turnImmunityScratch);
                 TurnImmunity.Tick(_turnImmunityScratch);
 
+                // TimeTrial puck shield: each active racer's PUCK is
+                // made untouchable by every OTHER player's body + stick
+                // so bystanders can't shoot or knock the puck off-
+                // course mid-run.  The racer's own contact is left
+                // intact (they need to handle the puck through gates).
+                // Reuses _turnImmunityScratch — TurnImmunity.Tick is
+                // done with it by here.
+                _turnImmunityScratch.Clear();
+                TimeTrial.CollectProtectedRunners(_turnImmunityScratch);
+                TimeTrialPuckShield.Tick(_turnImmunityScratch);
+
+                // Puck-puck and stick-stick disabler — while any
+                // minigame is active, pucks pass through other pucks
+                // and sticks pass through other sticks so opponents
+                // can't deflect each other.  Curling stones stay
+                // collidable with each other (takeouts) — see the
+                // exception in MinigameContactDisabler.Tick.
+                MinigameContactDisabler.Tick();
+
                 // Per-frame check: any activity puck that has left its
                 // queue area becomes body-untouchable for every player
                 // on the server.  Stops bystanders (or the thrower's

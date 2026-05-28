@@ -242,6 +242,19 @@ namespace MyPuckMod
             ulong clientId = player.OwnerClientId;
             if (_state != State.Active || FindEntryIndex(clientId) < 0) return false;
 
+            // Off-turn spawn is blocked — only the active thrower can
+            // (re)spawn their puck.  Without this, a darts opponent
+            // could spam /owp_spawn while the other player is at the
+            // stand, dropping pucks onto the throw area and disrupting
+            // the active attempt.  IsThrowersTurn returns true iff
+            // this player is _players[_currentPlayerIdx] and the round
+            // is Active.
+            if (!IsThrowersTurn(clientId))
+            {
+                Feedback(clientId, "Not your turn.");
+                return false;
+            }
+
             // Teleport-back on an unresolved attempt = MISS.  OnScoringHit
             // no-ops unless this player is the current thrower AND the puck
             // is still a valid unresolved attempt, so this only fires for a
