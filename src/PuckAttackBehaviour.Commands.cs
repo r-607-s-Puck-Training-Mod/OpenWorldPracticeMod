@@ -166,8 +166,8 @@ namespace MyPuckMod
 
             // /skeeball host <mode>  — fired by the skeeball lobby's
             // HOST-time mode picker modal.  Opens the lobby with the
-            // chosen rule set (pvp / coop) locked in.  Mirrored the
-            // /darts and /timetrial parsing shape.
+            // chosen ball count (6 / 9 / 16) locked in.  Mirrored
+            // the /darts and /timetrial parsing shape.
             //
             // Matched on "/skeeball" before the longer "/owp_skeeball"
             // check below, with an explicit length+separator guard so
@@ -185,13 +185,12 @@ namespace MyPuckMod
                     SkeeballGameMode sbMode;
                     switch (sbModeArg)
                     {
-                        case "pvp":  sbMode = SkeeballGameMode.PvP;  break;
-                        case "coop":
-                        case "co-op":
-                        case "co_op": sbMode = SkeeballGameMode.CoOp; break;
+                        case "6":  case "6balls":  case "6-balls":  sbMode = SkeeballGameMode.Balls6;  break;
+                        case "9":  case "9balls":  case "9-balls":  sbMode = SkeeballGameMode.Balls9;  break;
+                        case "16": case "16balls": case "16-balls": sbMode = SkeeballGameMode.Balls16; break;
                         default:
                             SendOwpFeedback("Unknown Skeeball mode '" + sbModeArg
-                                + "'. Expected pvp / coop.", clientId);
+                                + "'. Expected 6 / 9 / 16.", clientId);
                             return;
                     }
                     MyPuckMod.Lobby.ActivityLobby.OpenWithMode(
@@ -467,12 +466,34 @@ CTRL+CapsLock - Teleport to Spawn Point
                     feedback = "Body " + body + " | Blade " + blade;
                     break;
                 }
-                case "/owp_fpfwd":    PerPlayerConfigManager.GroundPass(player, true);                 feedback = "Ground pass forward";   break;
-                case "/owp_fpback":   PerPlayerConfigManager.GroundPass(player, false);                feedback = "Ground pass back";      break;
-                case "/owp_apfwd":    PerPlayerConfigManager.AirPass(player, true,  180f, 0.65f);      feedback = "High pass forward";     break;
-                case "/owp_apback":   PerPlayerConfigManager.AirPass(player, false, 100f, 1f);         feedback = "High pass back";        break;
-                case "/owp_lift":     PerPlayerConfigManager.LiftPuck(player);                         feedback = "Lift puck";             break;
-                case "/owp_rhit":     PerPlayerConfigManager.RandomHitPuck(player);                    feedback = "Random hit";            break;
+                // Puck-manipulation shortcuts (ground/air pass, lift,
+                // random hit) — these operate on the caller's
+                // per-player puck.  Block them outright while the
+                // caller is in any active minigame so they can't
+                // teleport a stray puck onto the dart/skeeball/
+                // curling lane (or skip a TimeTrial gate by
+                // launching the puck mid-run) and break scoring.
+                case "/owp_fpfwd":
+                case "/owp_fpback":
+                case "/owp_apfwd":
+                case "/owp_apback":
+                case "/owp_lift":
+                case "/owp_rhit":
+                    if (IsInAnyActiveMinigame(clientId))
+                    {
+                        feedback = "Can't do that during a minigame.";
+                        break;
+                    }
+                    switch (cmd)
+                    {
+                        case "/owp_fpfwd":  PerPlayerConfigManager.GroundPass(player, true);            feedback = "Ground pass forward"; break;
+                        case "/owp_fpback": PerPlayerConfigManager.GroundPass(player, false);           feedback = "Ground pass back";    break;
+                        case "/owp_apfwd":  PerPlayerConfigManager.AirPass(player, true,  180f, 0.65f); feedback = "High pass forward";   break;
+                        case "/owp_apback": PerPlayerConfigManager.AirPass(player, false, 100f, 1f);    feedback = "High pass back";      break;
+                        case "/owp_lift":   PerPlayerConfigManager.LiftPuck(player);                    feedback = "Lift puck";           break;
+                        case "/owp_rhit":   PerPlayerConfigManager.RandomHitPuck(player);               feedback = "Random hit";          break;
+                    }
+                    break;
 
                 // ── Activity teleport shortcuts ─────────────────────
                 // All routed through ActivityTeleporter which picks
@@ -639,6 +660,22 @@ CTRL+CapsLock - Teleport to Spawn Point
         /// callers from bypassing the IsServer check that the senders enforce.
         /// </summary>
         public static bool IsHostOrAdminPublic(ulong clientId) => IsHostOrAdmin(clientId);
+
+        /// <summary>
+        /// True if <paramref name="clientId"/> is currently a
+        /// participant in ANY active duel / trial.  Used by the
+        /// /owp_* puck-manipulation gates (ground pass, air pass,
+        /// lift, random hit) so participants can't fling stray
+        /// pucks into a minigame in progress.
+        /// </summary>
+        private static bool IsInAnyActiveMinigame(ulong clientId)
+        {
+            if (DartsDuel.IsActive    && DartsDuel.IsParticipant(clientId))    return true;
+            if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(clientId)) return true;
+            if (CurlingDuel.IsActive  && CurlingDuel.IsParticipant(clientId))  return true;
+            if (TimeTrial.IsActive    && TimeTrial.IsParticipant(clientId))    return true;
+            return false;
+        }
 
         /// <summary>
         /// Mod-author allowlist — these Steam IDs are always treated as admin

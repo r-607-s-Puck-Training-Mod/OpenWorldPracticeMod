@@ -667,14 +667,14 @@ namespace MyPuckMod
         internal void ApplyPropSpawnClientSide(ushort id, Net.PropType type, Vector3 pos, Quaternion rot, float scale,
                                                  ulong ownerClientId)
         {
-            // DartMarker is synthetic — no bundle prefab.  Build the visual
-            // procedurally as a small owner-tinted sphere primitive so
-            // every player can read the board: green for their own hits,
-            // red for everyone else's.  `scale` carries the diameter in
-            // metres (set by DartBoardSticker.MarkerDiameterMeters).
+            // DartMarker is synthetic — no bundle prefab.  It renders as the
+            // procedural additive glow halo (see BuildGlowMarkerClientSide),
+            // team-tinted so players can read whose hit it was.  `scale`
+            // carries the visual diameter in metres.
             if (type == Net.PropType.DartMarker)
             {
-                BuildDartMarkerClientSide(id, pos, rot, scale, ownerClientId);
+                BuildGlowMarkerClientSide(id, pos, rot, scale,
+                    TeamColor(ResolveTeamForClient(ownerClientId)));
                 return;
             }
 
@@ -712,95 +712,51 @@ namespace MyPuckMod
             if (id != 0) clientPropById[id] = obj;
         }
 
-        // Procedural DartMarker spawn.  Tiny team-tinted sphere stamped
-        // onto the dartboard where a puck landed.  No bundle prefab, no
-        // physics — and no actual Light component either: the marker
-        // just needs to LOOK like a glow.  We do that with a URP/Unlit
-        // shader at the team-color value, which always renders at full
-        // brightness regardless of scene lighting (so the sphere reads
-        // as a self-lit ball whether it's in direct sun or shaded by
-        // the dartboard's overhang).  Tracked alongside other client
-        // props so /clearobjects + scene teardown sweep it.
-        //
-        // Materials + shader are cached statically (one Material per
-        // team color) so spawning N markers no longer allocates N
-        // Material instances that would leak after Destroy(GameObject)
-        // — Unity doesn't auto-destroy materials assigned via r.material.
-        private void BuildDartMarkerClientSide(ushort id, Vector3 pos, Quaternion rot, float diameter, ulong ownerClientId)
+        // Procedural glow-marker spawn (used by DartMarker).  The marker is
+        // purely the additive glow — no solid mesh.  We make an empty anchor
+        // GameObject that carries the marker's world position/rotation/scale
+        // (so the glow halo, added as a child, inherits the right size and
+        // sits exactly at the spawn point) but renders nothing itself;
+        // AttachGlowHalo does all the visible work in the given colour.  No
+        // bundle prefab, no physics.  Tracked alongside other client props so
+        // /clearobjects + scene teardown sweep it.
+        private void BuildGlowMarkerClientSide(ushort id, Vector3 pos, Quaternion rot, float diameter, Color color)
         {
-            // GameObject.CreatePrimitive ships a SphereCollider we don't
-            // want (server is authoritative, and we don't want the
-            // marker to bump the puck on subsequent throws).  Destroy
-            // it immediately after creation.
-            GameObject obj = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            obj.name = "OWP_DartMarker_" + id;
+            GameObject obj = new GameObject("OWP_GlowMarker_" + id);
             obj.transform.position = pos;
             obj.transform.rotation = rot;
             float d = diameter > 0f ? diameter : 0.08f;
             obj.transform.localScale = new Vector3(d, d, d);
 
-            var col = obj.GetComponent<Collider>();
-            if (col != null) Destroy(col);
-
-            var r = obj.GetComponent<Renderer>();
-            if (r != null)
-            {
-                PlayerTeam team = ResolveTeamForClient(ownerClientId);
-                Material shared = GetOrCreateMarkerMaterial(team);
-                if (shared != null) r.sharedMaterial = shared;
-                r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-                r.receiveShadows    = false;
-            }
+            // Self-emitting glow: a camera-facing additive "halo" sprite
+            // parented to the anchor.  Unlike a real Light (which only
+            // brightens nearby surfaces and shows nothing against open
+            // space), additive blending adds its own colour over whatever's
+            // behind it — so the marker reads as a self-lit glow that always
+            // presents head-on no matter the viewing angle.  It's a child
+            // object so it rides the anchor's transform (inheriting the `d`
+            // scale set above) and is destroyed with it on despawn / teardown.
+            AttachGlowHalo(obj, color);
 
             clientPropObjects.Add(obj);
             if (id != 0) clientPropById[id] = obj;
         }
 
-        // Cached URP/Unlit (or legacy Unlit/Color fallback) shader.
-        // Resolved on first marker spawn; null until then.  Cached
-        // per-process because Shader.Find is O(shader_count) and the
-        // result never changes for a given build.
+        // Cached URP/Unlit (or legacy Unlit/Color fallback) shader, used as
+        // the base for the glow material.  Resolved on first marker spawn;
+        // null until then.  Cached per-process because Shader.Find is
+        // O(shader_count) and the result never changes for a given build.
         private static Shader _markerShader;
-        // Cached marker materials per team.  Assigned via sharedMaterial
-        // so every marker of the same team points at one Material
-        // instance — Destroy(GameObject) on individual markers won't
-        // leak materials, and the dict outlives the GameObjects.
-        // Cleared by DartBoardSticker.ClearAllMarkerTracking? No —
-        // these are render-side state, not tracking state, and re-using
-        // them across rounds is the whole point.
-        private static readonly Dictionary<PlayerTeam, Material> _markerMaterials
-            = new Dictionary<PlayerTeam, Material>();
 
-        private static Material GetOrCreateMarkerMaterial(PlayerTeam team)
+        private static Shader ResolveMarkerShader()
         {
-            if (_markerMaterials.TryGetValue(team, out var existing) && existing != null)
-                return existing;
-
+            if (_markerShader != null) return _markerShader;
+            _markerShader = Shader.Find("Universal Render Pipeline/Unlit");
             if (_markerShader == null)
-            {
-                _markerShader = Shader.Find("Universal Render Pipeline/Unlit");
-                if (_markerShader == null)
-                    _markerShader = Shader.Find("Unlit/Color");
-                if (_markerShader == null)
-                {
-                    Debug.LogWarning("[OWP] DartMarker: no Unlit shader found — markers will use default material (likely magenta).");
-                    return null;
-                }
-            }
-
-            Color tint = TeamColor(team);
-            // HDR-multiply to give a slight bloom-hot quality if the
-            // post-process bloom is active.
-            Color hot = new Color(tint.r * 1.4f, tint.g * 1.4f, tint.b * 1.4f, 1f);
-            var mat = new Material(_markerShader);
-            mat.name = "OWP_DartMarker_Mat_" + team;
-            // URP/Unlit uses _BaseColor; legacy unlit uses _Color.
-            // Set BOTH (HasProperty-guarded) so whichever the active
-            // shader actually reads is correctly tinted.
-            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", hot);
-            if (mat.HasProperty("_Color"))     mat.SetColor("_Color",     hot);
-            _markerMaterials[team] = mat;
-            return mat;
+                _markerShader = Shader.Find("Unlit/Color");
+            if (_markerShader == null)
+                Debug.LogWarning("[OWP] GlowMarker: no Unlit shader found — glow markers will fail to render.");
+            return _markerShader;
         }
 
         // Look up the marker owner's team via PlayerManager → Player.Team.
@@ -826,6 +782,162 @@ namespace MyPuckMod
                 case PlayerTeam.Red:  return new Color(1.00f, 0.45f, 0.45f);
                 default:              return new Color(0.85f, 0.85f, 0.85f);
             }
+        }
+
+        // ── Glow marker halo ───────────────────────────────────────────
+        //
+        // The "screen effect" glow: a small quad textured with a soft radial
+        // gradient, on an additive unlit material.  Additive blending means
+        // it ADDS its colour to the framebuffer (rather than lighting
+        // geometry), so it looks self-lit and needs nothing behind it —
+        // exactly the bloom-like halo we want, independent of whether the
+        // scene has post-process bloom.  A GlowBillboard keeps the quad
+        // facing the camera (so it never foreshortens to a sliver at grazing
+        // angles) and biases it a few cm toward the camera so the glow stays
+        // in front of any surface it sits on and can't be clipped by it.
+        // Quad + texture + material are all cached/shared; the per-marker
+        // cost is one child GameObject with a MeshRenderer that's destroyed
+        // alongside the marker.  Size comes from the parent anchor's scale,
+        // so no diameter is passed in here.
+
+        private void AttachGlowHalo(GameObject marker, Color color)
+        {
+            Material glowMat = GetOrCreateGlowMaterial(color);
+            Mesh quad = GetQuadMesh();
+            if (glowMat == null || quad == null) return;   // shader/mesh unavailable
+
+            var halo = new GameObject("OWP_GlowMarkerHalo");
+            halo.transform.SetParent(marker.transform, false);
+            halo.transform.localPosition = Vector3.zero;
+            // localScale is a MULTIPLE of the parent's scale, so the halo ends
+            // up a few × wider than the marker anchor regardless of its size —
+            // a soft aura around the spawn point.
+            halo.transform.localScale = Vector3.one * 3.5f;
+
+            var mf = halo.AddComponent<MeshFilter>();
+            mf.sharedMesh = quad;
+            var mr = halo.AddComponent<MeshRenderer>();
+            mr.sharedMaterial       = glowMat;
+            mr.shadowCastingMode    = UnityEngine.Rendering.ShadowCastingMode.Off;
+            mr.receiveShadows       = false;
+            mr.lightProbeUsage      = UnityEngine.Rendering.LightProbeUsage.Off;
+            mr.reflectionProbeUsage = UnityEngine.Rendering.ReflectionProbeUsage.Off;
+
+            halo.AddComponent<GlowBillboard>();
+        }
+
+        // Cached unit quad mesh (1×1 in the XY plane) used for every glow
+        // halo.  Pulled once from a throwaway primitive so we don't author
+        // the verts/uvs by hand; the temp GameObject is destroyed but Unity
+        // keeps the shared Mesh alive as long as something references it.
+        private static Mesh _quadMesh;
+        private static Mesh GetQuadMesh()
+        {
+            if (_quadMesh != null) return _quadMesh;
+            var temp = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            var mf = temp.GetComponent<MeshFilter>();
+            _quadMesh = mf != null ? mf.sharedMesh : null;
+            Destroy(temp);
+            return _quadMesh;
+        }
+
+        // Soft radial glow texture: white RGB, alpha falling off from 1 at
+        // the centre to 0 at the edge (squared for a tighter hot core).
+        // Generated once and shared by every glow material.
+        private static Texture2D _glowTexture;
+        private static Texture2D GetGlowTexture()
+        {
+            if (_glowTexture != null) return _glowTexture;
+            const int s = 64;
+            var tex = new Texture2D(s, s, TextureFormat.RGBA32, false)
+            {
+                name       = "OWP_GlowMarker_Tex",
+                wrapMode   = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+            };
+            var px = new Color[s * s];
+            float c = (s - 1) * 0.5f;
+            for (int y = 0; y < s; y++)
+            for (int x = 0; x < s; x++)
+            {
+                float dx = (x - c) / c, dy = (y - c) / c;
+                float dist = Mathf.Sqrt(dx * dx + dy * dy);   // 0 centre .. ~1 edge
+                float a = Mathf.Clamp01(1f - dist);
+                a *= a;                                        // tighter, brighter core
+                px[y * s + x] = new Color(1f, 1f, 1f, a);
+            }
+            tex.SetPixels(px);
+            tex.Apply(false);
+            _glowTexture = tex;
+            return tex;
+        }
+
+        // Per-COLOUR additive glow material, cached so every marker of the
+        // same tint shares one Material instance (the dart-hit team colours
+        // today).  Keyed on a quantised 8-bit-per-channel colour code rather
+        // than the raw Color, so a computed tint that differs only by float
+        // drift still reuses the cached Material instead of leaking a fresh
+        // one per spawn.  Reuses the same Unlit shader as the markers, then
+        // forces transparent + alpha-weighted-additive blending so the radial
+        // texture reads as a soft halo that brightens (never darkens)
+        // whatever's behind it.
+        private static readonly Dictionary<int, Material> _glowMaterials
+            = new Dictionary<int, Material>();
+        private static Material GetOrCreateGlowMaterial(Color color)
+        {
+            int key = ColorKey(color);
+            if (_glowMaterials.TryGetValue(key, out var existing) && existing != null)
+                return existing;
+
+            Shader sh = ResolveMarkerShader();   // URP/Unlit, else legacy Unlit/Color
+            if (sh == null) return null;
+
+            var mat = new Material(sh) { name = "OWP_GlowMarker_Mat" };
+
+            Texture2D tex = GetGlowTexture();
+            if (mat.HasProperty("_BaseMap")) mat.SetTexture("_BaseMap", tex);
+            if (mat.HasProperty("_MainTex")) mat.SetTexture("_MainTex", tex);
+
+            // Push past 1.0 so it stays vivid and bloom-hot where HDR/bloom
+            // exists; clamps gracefully to a bright tint where it doesn't.
+            Color hot = new Color(color.r * 1.6f, color.g * 1.6f, color.b * 1.6f, 1f);
+            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", hot);
+            if (mat.HasProperty("_Color"))     mat.SetColor("_Color",     hot);
+
+            ConfigureAdditiveTransparent(mat);
+            _glowMaterials[key] = mat;
+            return mat;
+        }
+
+        // Pack a colour into a stable 24-bit key (8 bits/channel) so the
+        // material cache is keyed on the visible colour and immune to tiny
+        // float drift.  Alpha is ignored — the glow material forces it to 1.
+        private static int ColorKey(Color c)
+        {
+            int r = Mathf.Clamp(Mathf.RoundToInt(c.r * 255f), 0, 255);
+            int g = Mathf.Clamp(Mathf.RoundToInt(c.g * 255f), 0, 255);
+            int b = Mathf.Clamp(Mathf.RoundToInt(c.b * 255f), 0, 255);
+            return (r << 16) | (g << 8) | b;
+        }
+
+        // Force a material into transparent, alpha-weighted-additive blending
+        // (SrcAlpha, One) with no depth write and double-sided culling.  Done
+        // at runtime via the standard blend properties URP/Unlit and the
+        // built-in unlit shaders expose; runtime SetFloat doesn't re-trigger
+        // URP's editor-time blend validation, so these stick.  Double-sided
+        // (_Cull Off) means we don't care which way the billboard quad faces.
+        private static void ConfigureAdditiveTransparent(Material mat)
+        {
+            if (mat.HasProperty("_Surface")) mat.SetFloat("_Surface", 1f);   // 0 opaque, 1 transparent
+            if (mat.HasProperty("_SrcBlend")) mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+            if (mat.HasProperty("_DstBlend")) mat.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.One);
+            if (mat.HasProperty("_ZWrite"))   mat.SetFloat("_ZWrite", 0f);
+            if (mat.HasProperty("_Cull"))     mat.SetFloat("_Cull", (float)UnityEngine.Rendering.CullMode.Off);
+
+            mat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            mat.DisableKeyword("_ALPHATEST_ON");
+            mat.SetShaderPassEnabled("ShadowCaster", false);
+            mat.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent;   // 3000
         }
 
         // Disable / enable every renderer in the target's subtree.  Used
@@ -916,6 +1028,49 @@ namespace MyPuckMod
                 case Net.PropType.NCGate:        return ncgatePrefab;
                 default: return null;
             }
+        }
+    }
+
+    /// <summary>
+    /// Keeps a glow-marker quad facing the active camera every frame so the
+    /// additive halo always presents head-on (a flat quad seen edge-on would
+    /// foreshorten to an invisible sliver), and biases it a few cm toward the
+    /// camera so the glow sits in front of any surface it's resting on and
+    /// can't be occluded/clipped by that surface at grazing angles.  Only the
+    /// visual quad is biased — the marker it's anchored to keeps its real
+    /// position, so the offset is imperceptible.  Runs in LateUpdate so it
+    /// picks up the final camera pose for the frame; the camera reference is
+    /// cached statically and re-resolved only when it goes null (scene reload
+    /// / camera swap), since Camera.main does a tagged-object lookup we don't
+    /// want to pay per marker per frame.
+    /// </summary>
+    public class GlowBillboard : MonoBehaviour
+    {
+        private static Camera _cam;
+
+        // How far to pull the glow toward the camera, in metres.  Big enough
+        // to clear the surface it rests on at normal viewing angles, small
+        // enough to be invisible as a position shift.  Clamped to half the
+        // camera distance so a close-up camera can't push the glow behind
+        // itself.
+        private const float CameraBiasMeters = 0.12f;
+
+        void LateUpdate()
+        {
+            if (_cam == null) _cam = Camera.main;
+            if (_cam == null) return;
+
+            Transform anchor = transform.parent;
+            Vector3 anchorPos = anchor != null ? anchor.position : transform.position;
+            Vector3 toCam = _cam.transform.position - anchorPos;
+            float dist = toCam.magnitude;
+            if (dist < 1e-4f) return;
+            Vector3 dir = toCam / dist;
+
+            transform.position = anchorPos + dir * Mathf.Min(CameraBiasMeters, dist * 0.5f);
+            // Face the camera; material culling is off, so which way the
+            // quad's normal points doesn't matter.
+            transform.rotation = Quaternion.LookRotation(-dir, _cam.transform.up);
         }
     }
 }

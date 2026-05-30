@@ -479,5 +479,58 @@ namespace MyPuckMod.Net
             GoalieTurnDrag                    = 3f,
             GoaliePositionerOutputMax         = 1000f,
         };
+
+        // ── Curling Stone starter ─────────────────────────────────────
+        // A *fun* puck-feel starter exposed only inside the Custom config
+        // panel (NOT a top-level preset chip): the player loads it as a
+        // starting point, then tweaks + saves it like any other Custom
+        // config.  Reproduces the in-activity curling-stone feel rather
+        // than inventing one: the CurlingDuel minigame makes its stones
+        // heavy + big and otherwise leaves the puck's normal drag / speed
+        // intact (see CurlingDuel.ForcedPuckMass / ForcedPuckScale and
+        // SpawnNextStone — it sets ONLY mass + scale).  So we clone Ponce's
+        // known-good feel and override only PuckMass + PuckScale to match.
+        //
+        // An earlier version also slashed PuckDrag to 0.05 and turned off
+        // speed-dependent drag — that's what made it feel weightless and
+        // frictionless (0.05 is ~6x slicker than the 0.3 Ponce/PHL use, and
+        // mass alone reads as "no weight" when the stone never slows down).
+        // Keep Ponce's drag.  PuckMass 2.5 needs the F1 UI / Sanitize cap at
+        // >= 2.5 (raised to 3.0).  Declared AFTER Ponce for static-init order.
+        public static readonly PresetValues CurlingStone = MakeCurlingStone();
+
+        private static PresetValues MakeCurlingStone()
+        {
+            var v = Clone(Ponce);
+            v.PuckScale = 1.5f;   // match CurlingDuel.ForcedPuckScale — big stone
+            v.PuckMass  = 2.5f;   // match CurlingDuel.ForcedPuckMass — real heft
+            // Everything else (drag, max speed, speed-dependent drag, stick
+            // inverse mass) stays at Ponce's values so the stone glides with
+            // normal friction and slows to a stop like the minigame stones.
+            return v;
+        }
+
+        /// <summary>
+        /// A baked, named PresetValues bundle.  Used for the built-in
+        /// starters listed in the Custom config panel — the player LOADs
+        /// one into their editable Custom values, then tweaks / saves it.
+        /// </summary>
+        public readonly struct NamedPreset
+        {
+            public readonly string Name;
+            public readonly PresetValues Values;
+            public NamedPreset(string name, PresetValues values) { Name = name; Values = values; }
+        }
+
+        /// <summary>
+        /// Built-in starters surfaced inside the Custom config panel (load
+        /// buttons), kept deliberately separate from the user's saved
+        /// slots so they can't be deleted and always reappear.  Declared
+        /// after <see cref="CurlingStone"/> for static-init ordering.
+        /// </summary>
+        public static readonly NamedPreset[] BuiltInPresets =
+        {
+            new NamedPreset("Curling Stone", CurlingStone),
+        };
     }
 }

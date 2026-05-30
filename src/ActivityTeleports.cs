@@ -17,15 +17,42 @@ namespace MyPuckMod
     /// </summary>
     public static class ActivityTeleports
     {
-        // ── Skeeball — single thrower ──
+        // ── Skeeball — legacy single thrower stand + eight lobby slots ──
+        // Skeeball_Body is the original single stand; kept for the
+        // out-of-area centroid and legacy single-player paths.  The
+        // eight Skeeball{1..4}_{Body,Blade} positions were captured
+        // 2026-05-28 (Discord) as 4 (body, blade) pairs.  As with
+        // darts, the "blade" coords are ALSO body-teleport spots, so
+        // all eight are interchangeable body landing positions used
+        // by SkeeballDuel.LobbySpots to spread up to 4 participants
+        // without stacking.
         public static readonly Vector3 Skeeball_Body         = new Vector3(-67.847f,  0.162f, -72.359f);
         public static readonly Vector3 Skeeball_Blade        = new Vector3(-70.315f,  1.141f, -73.702f);
+        public static readonly Vector3 Skeeball1_Body        = new Vector3(-71.644f,  0.162f, -74.141f);
+        public static readonly Vector3 Skeeball1_Blade       = new Vector3(-72.717f,  1.095f, -71.611f);
+        public static readonly Vector3 Skeeball2_Body        = new Vector3(-71.560f,  0.162f, -70.106f);
+        public static readonly Vector3 Skeeball2_Blade       = new Vector3(-68.982f,  1.096f, -69.156f);
+        public static readonly Vector3 Skeeball3_Body        = new Vector3(-67.285f,  0.162f, -69.507f);
+        public static readonly Vector3 Skeeball3_Blade       = new Vector3(-66.180f,  1.097f, -72.023f);
+        public static readonly Vector3 Skeeball4_Body        = new Vector3(-67.427f,  0.162f, -74.098f);
+        public static readonly Vector3 Skeeball4_Blade       = new Vector3(-69.949f,  1.096f, -75.189f);
 
-        // ── Curling — two thrower stand positions (one per pair) ──
-        public static readonly Vector3 CurlingA_Body         = new Vector3(-101.069f, 0.338f, -64.358f);
-        public static readonly Vector3 CurlingA_Blade        = new Vector3(-103.802f, 1.302f, -65.532f);
-        public static readonly Vector3 CurlingB_Body         = new Vector3(-102.550f, 0.338f, -61.391f);
-        public static readonly Vector3 CurlingB_Blade        = new Vector3(-105.146f, 1.146f, -62.690f);
+        // ── Curling — eight thrower stand positions ──
+        // Captured 2026-05-28 (Discord) as 4 (body, blade) pairs.
+        // As with darts and skeeball, the "blade" coords are ALSO
+        // body-teleport spots, so all eight are interchangeable
+        // body landing positions used by CurlingDuel.LobbySpots to
+        // spread up to 4 lobby-launched participants without
+        // stacking.  StandCentroid (computed in CurlingDuel) drives
+        // the out-of-area + queue-area centre.
+        public static readonly Vector3 Curling1_Body         = new Vector3(-103.171f, 0.338f, -68.133f);
+        public static readonly Vector3 Curling1_Blade        = new Vector3(-104.220f, 0.821f, -65.815f);
+        public static readonly Vector3 Curling2_Body         = new Vector3(-105.671f, 0.338f, -63.844f);
+        public static readonly Vector3 Curling2_Blade        = new Vector3(-106.799f, 1.033f, -61.471f);
+        public static readonly Vector3 Curling3_Body         = new Vector3(-103.687f, 0.338f, -61.493f);
+        public static readonly Vector3 Curling3_Blade        = new Vector3(-102.689f, 1.033f, -63.923f);
+        public static readonly Vector3 Curling4_Body         = new Vector3(-101.394f, 0.338f, -60.142f);
+        public static readonly Vector3 Curling4_Blade        = new Vector3(-100.322f, 1.033f, -62.541f);
 
         // ── Curling — target house (button + outer-ring sample) ──
         // Captured in-world 2026-05-26 via /owp_coords.  Center is the
@@ -36,6 +63,23 @@ namespace MyPuckMod
         // on the sheet plane and XZ distance is what matters).
         public static readonly Vector3 CurlingHouseCenter    = new Vector3(-115.159f, 0.338f, -39.179f);
         public static readonly Vector3 CurlingHouseEdge      = new Vector3(-116.876f, 1.502f, -36.646f);
+
+        // ── Darts — eight thrower stand positions ──
+        // Captured 2026-05-28 (Discord) as 4 (body, blade) pairs.  The
+        // "blade" coords are ALSO body-teleport spots, not a blade
+        // reference — so all eight are interchangeable body landing
+        // positions, used to spread up to 4 lobby-launched participants
+        // across distinct slots (no stacking).  The legacy
+        // DartsDuel.ThrowSpotA / ThrowSpotB stays in DartsDuel.cs for
+        // the chat /darts 1v1 team-aligned path (Blue → A, Red → B).
+        public static readonly Vector3 Darts1_Body            = new Vector3(-91.638f,  0.338f, -71.815f);
+        public static readonly Vector3 Darts1_Blade           = new Vector3(-91.079f,  1.436f, -69.026f);
+        public static readonly Vector3 Darts2_Body            = new Vector3(-84.006f,  0.338f, -72.154f);
+        public static readonly Vector3 Darts2_Blade           = new Vector3(-84.312f,  1.490f, -69.399f);
+        public static readonly Vector3 Darts3_Body            = new Vector3(-86.642f,  0.338f, -68.243f);
+        public static readonly Vector3 Darts3_Blade           = new Vector3(-89.358f,  1.259f, -68.268f);
+        public static readonly Vector3 Darts4_Body            = new Vector3(-86.597f,  0.338f, -73.115f);
+        public static readonly Vector3 Darts4_Blade           = new Vector3(-89.311f,  1.259f, -72.999f);
 
         // ── Time Trials — four start positions ──
         // Re-captured 2026-05-25 — authored Transforms supplied by level

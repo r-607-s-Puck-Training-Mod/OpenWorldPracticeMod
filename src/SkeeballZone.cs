@@ -12,10 +12,10 @@ namespace MyPuckMod
     ///
     /// <see cref="PuckAttackBehaviour.SpawnSkeeballZonesServer"/> spawns a
     /// hidden server-side copy of platformnc and walks every Renderer:
-    /// when it finds a sharedMaterial whose name maps to a point value
-    /// (see <see cref="PointsForMaterialName"/>) it replaces any
-    /// pre-existing collider with a convex trigger MeshCollider sourced
-    /// from the same mesh and attaches this component.  The rest of the
+    /// when it finds one whose GameObject name maps to a point value
+    /// (see <see cref="PointsForName"/>) it replaces any pre-existing
+    /// collider with a convex trigger MeshCollider sourced from the
+    /// same mesh and attaches this component.  The rest of the
     /// platformnc instance stays inert (no colliders, renderers off).
     ///
     /// Forwards hits to <see cref="SkeeballDuel.OnPuckHit"/>, which gates
@@ -27,21 +27,20 @@ namespace MyPuckMod
         public int Points;
 
         /// <summary>
-        /// Map an authored name (GameObject OR material) to its point
-        /// value.  EXACT match (case-insensitive, "(Instance)" suffix
-        /// stripped) on the keyword: "pink"/"blue"/"green" or "1000"/
-        /// "5000"/"10000".  Substring matching was too permissive —
-        /// a board frame material called "GreenFrame" or a parent GO
-        /// named "ScoreZones_Green" would match "green" and wire the
-        /// whole board as a single 10000 trigger.  Returns 0 for non-
+        /// Map a GameObject name to its point value.  EXACT match
+        /// (case-insensitive, "(Instance)" suffix stripped) on the
+        /// keyword: "pink"/"blue"/"green" or "1000"/"5000"/"10000".
+        /// Substring matching was too permissive — a parent GO named
+        /// "ScoreZones_Green" would match "green" and wire the whole
+        /// board as a single 10000 trigger.  Returns 0 for non-
         /// matches; caller treats that as "not a scoring zone".
         /// </summary>
         public static int PointsForName(string name)
         {
             if (string.IsNullOrEmpty(name)) return 0;
             string n = name.Trim().ToLowerInvariant();
-            // Strip Unity's runtime "(Instance)" suffix on cloned
-            // materials and any trailing whitespace it leaves behind.
+            // Strip Unity's runtime "(Instance)" suffix in case the
+            // GameObject ended up cloned with that suffix appended.
             if (n.EndsWith(" (instance)"))
                 n = n.Substring(0, n.Length - 11).TrimEnd();
             switch (n)
@@ -52,10 +51,6 @@ namespace MyPuckMod
             }
             return 0;
         }
-
-        // Back-compat alias — used to be the only mapper before we
-        // added GameObject-name matching.
-        public static int PointsForMaterialName(string matName) => PointsForName(matName);
 
         void OnTriggerEnter(Collider other)
         {

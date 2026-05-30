@@ -6,19 +6,19 @@ namespace MyPuckMod
 {
     /// <summary>
     /// Game-mode rule sets for multi-player skeeball.  Picked at launch
-    /// via the lobby's mode modal.  Solo (1 player) ignores this — it
-    /// always runs the time-based personal-best loop.
+    /// via the lobby's mode modal.  All modes are turn-based PvP — the
+    /// only difference is shot count per player (see
+    /// <see cref="SkeeballDuel.ShotsForMode"/>).  Solo (1 player) uses
+    /// the chosen mode's shot count but skips the win/loss framing.
     /// </summary>
     public enum SkeeballGameMode
     {
-        /// Turn-based: players rotate; each gets a <see cref="SkeeballDuel.TurnSeconds"/>
-        /// shot clock to throw before the turn passes.  Off-turn pucks
-        /// don't score.  Highest individual total at round end wins.
-        PvP  = 0,
-        /// Simultaneous: everyone throws at once and every player's score
-        /// folds into a single team total.  Collaborative best-effort —
-        /// no win / lose readout, just the combined number.
-        CoOp = 1,
+        /// 6-ball PvP: 6 shots per player, fastest round.
+        Balls6  = 0,
+        /// 9-ball PvP: 9 shots per player (the legacy default round size).
+        Balls9  = 1,
+        /// 16-ball PvP: 16 shots per player, longest round.
+        Balls16 = 2,
     }
 
     /// <summary>
@@ -28,12 +28,11 @@ namespace MyPuckMod
     /// owns that enters one of the three coloured scoring zones (see
     /// <see cref="SkeeballZone"/>) awards them the matching point value.
     ///
-    /// Three rule profiles, picked at launch:
-    ///   * Solo (1 player)    — time-based personal-best, no mode picker.
-    ///   * Multi PvP          — turn-based round-robin, 10s shot clock,
-    ///                          off-turn hits don't score, highest wins.
-    ///   * Multi Co-op        — simultaneous, all scores sum into a team
-    ///                          total, no win / lose just FINAL readout.
+    /// Three mode profiles, all turn-based PvP, differing only in
+    /// shots-per-player:
+    ///   * Balls6   — 6 shots per player, fast round.
+    ///   * Balls9   — 9 shots per player (legacy default).
+    ///   * Balls16  — 16 shots per player, long round.
     ///
     /// HUD: per-participant score-display CMM, pushed every ~250 ms.
     ///   Phase  → position-aware status (see <see cref="BuildPhase"/>)
@@ -55,9 +54,22 @@ namespace MyPuckMod
         // out of the queue with speed, see ShotDetector), instead of a
         // round timer.  The round ends once every player has used all
         // their shots.  A shot is consumed on a valid throw, on a
-        // teleport-back of an unresolved throw, or (PvP) on a turn-clock
-        // timeout.
-        public const int   ShotsPerPlayer        = 9;
+        // teleport-back of an unresolved throw, or on a turn-clock
+        // timeout.  ShotsPerPlayer is set per-round from the chosen
+        // SkeeballGameMode in Start (see ShotsForMode below) — was a
+        // hard-coded const (9) before the 6/9/16 mode picker.
+        public static int  ShotsPerPlayer       { get; private set; } = 9;
+        /// <summary>Per-mode shot-count lookup.</summary>
+        public static int ShotsForMode(SkeeballGameMode m)
+        {
+            switch (m)
+            {
+                case SkeeballGameMode.Balls6:  return 6;
+                case SkeeballGameMode.Balls16: return 16;
+                case SkeeballGameMode.Balls9:
+                default:                       return 9;
+            }
+        }
         // Brief window after the LAST shot is taken during which in-flight
         // pucks can still reach a zone and score before the round tallies.
         public const float ShotDrainGraceSec      = 4f;
@@ -113,13 +125,43 @@ namespace MyPuckMod
         // chances to score in the round.
         public const float TurnSeconds           = 10f;
 
+        // Lobby-launched spread: one slot per join index (idx 0 → [0],
+        // idx 1 → [1], …).  Four "body" coords first (ice-level
+        // stands) then four "blade" coords (slightly elevated
+        // positions) — all eight are body-teleport destinations.
+        // Mirrors the DartsDuel.LobbySpots pattern; with MaxPlayers=4
+        // only the first four are used in practice.
+        public static readonly Vector3[] LobbySpots = new[]
+        {
+            ActivityTeleports.Skeeball1_Body,
+            ActivityTeleports.Skeeball2_Body,
+            ActivityTeleports.Skeeball3_Body,
+            ActivityTeleports.Skeeball4_Body,
+            ActivityTeleports.Skeeball1_Blade,
+            ActivityTeleports.Skeeball2_Blade,
+            ActivityTeleports.Skeeball3_Blade,
+            ActivityTeleports.Skeeball4_Blade,
+        };
+        // Every valid skeeball thrower stand: the legacy single
+        // Skeeball_Body + every LobbySpots entry.  Used by /owp_spawn
+        // stand-proximity check so a thrower at any known slot is
+        // recognised as "near a stand".
+        public static readonly Vector3[] AllStands = BuildAllStands();
+        private static Vector3[] BuildAllStands()
+        {
+            var arr = new Vector3[1 + LobbySpots.Length];
+            arr[0] = ActivityTeleports.Skeeball_Body;
+            for (int i = 0; i < LobbySpots.Length; i++) arr[1 + i] = LobbySpots[i];
+            return arr;
+        }
+
         private enum GlobalState { Idle, Running, Ending }
         private static GlobalState _state = GlobalState.Idle;
         // Rule set for the CURRENT round.  Set once in Start and read
         // throughout Update_Server / OnPuckHit / BuildPhase.  Solo
         // (1 participant) ignores this — the solo branch in every code
         // path falls through to the time-based path regardless of mode.
-        private static SkeeballGameMode _mode = SkeeballGameMode.PvP;
+        private static SkeeballGameMode _mode = SkeeballGameMode.Balls9;
 
         private class Entry
         {
@@ -150,6 +192,9 @@ namespace MyPuckMod
         private static float _drainUntilAbs;
         private static float _resultsEndAbs;     // Time.time results-linger expiry
         private static float _nextHudBroadcastAbs;
+        // Wall-clock at which the round went Running — drives the lobby
+        // panel's LIVE-card "elapsed" readout (see TryGetRunningSnapshot).
+        private static float _startTimeAbs;
         // Per-PLAYER score-cooldown table.  Keyed by client id — the
         // value is the wall-clock at which that player becomes eligible
         // for scoring again.  See the PlayerCooldownSec comment for why
@@ -173,21 +218,41 @@ namespace MyPuckMod
         private static readonly List<ulong> _turnOrder = new List<ulong>();
         private static int   _currentTurnIdx;
         private static float _turnEndAbs;
-        // True iff the current round is multi-player PvP (turn-based) —
+        // True iff the current round is multi-player (turn-based) —
         // shorthand the HUD + OnPuckHit + Update_Server all gate on.
-        // Solo and Co-op evaluate this false so they keep simultaneous
-        // free-form play.
+        // Solo (1 player) evaluates this false so it keeps free-form
+        // play; all multi-player rounds are now turn-based regardless
+        // of mode (Co-op was removed when the 6/9/16 ball-count modes
+        // landed — they're all PvP variants).
         private static bool IsTurnBasedRound =>
             _state == GlobalState.Running
-            && _mode == SkeeballGameMode.PvP
             && _players.Count > 1;
 
         public static bool IsActive => _state != GlobalState.Idle;
         public static bool IsParticipant(ulong clientId) => _players.ContainsKey(clientId);
 
         /// <summary>
-        /// Turn-immunity collector.  PvP (turn-based): only the active
-        /// turn's player is protected.  Solo / co-op (no rotation):
+        /// Lobby-panel LIVE-card data for a running skeeball round.
+        /// Returns false when Idle.  <paramref name="scoreText"/> is a
+        /// short standings line ("Alice 120 · Bob 80"); names are the
+        /// participants; mode is the SkeeballGameMode byte.
+        /// </summary>
+        public static bool TryGetRunningSnapshot(out byte mode, out int elapsedSec,
+            out List<string> names, out string scoreText)
+        {
+            mode = (byte)_mode; elapsedSec = 0; names = null; scoreText = null;
+            if (_state == GlobalState.Idle) return false;
+            elapsedSec = _startTimeAbs > 0f ? Mathf.Max(0, Mathf.FloorToInt(Time.time - _startTimeAbs)) : 0;
+            names = new List<string>(_players.Count);
+            var parts = new List<string>(_players.Count);
+            foreach (var e in _players.Values) { names.Add(e.Name); parts.Add(e.Name + " " + e.Score); }
+            scoreText = string.Join(" · ", parts);
+            return true;
+        }
+
+        /// <summary>
+        /// Turn-immunity collector.  Multi-player (turn-based): only
+        /// the active turn's player is protected.  Solo (no rotation):
         /// everyone is "up", so every participant is protected from
         /// outside interference.  No-op unless the round is running.
         /// </summary>
@@ -203,7 +268,7 @@ namespace MyPuckMod
         // ── Public API ──────────────────────────────────────────────
 
         public static void Start(IList<ulong> participantIds,
-                                  SkeeballGameMode mode = SkeeballGameMode.PvP)
+                                  SkeeballGameMode mode = SkeeballGameMode.Balls9)
         {
             if (!NetworkRoles.IsServer) return;
             if (_state != GlobalState.Idle)
@@ -245,6 +310,7 @@ namespace MyPuckMod
             }
 
             _mode = mode;
+            ShotsPerPlayer = ShotsForMode(mode);
 
             // Teleport everyone to the skeeball lane.  ActivityTeleporter
             // spawns a fresh per-player puck via SpawnInFront as part of
@@ -271,20 +337,22 @@ namespace MyPuckMod
                 MyPuckMod.Lobby.LobbyKind.SkeeballDuel, _players.Keys);
 
             _state               = GlobalState.Running;
+            _startTimeAbs        = Time.time;
             _drainUntilAbs       = 0f;
             // Schedule first throttled broadcast just past now so the
             // direct BroadcastHud below doesn't double-fire next tick.
             _nextHudBroadcastAbs = Time.time + HudBroadcastInterval;
 
-            // PvP turn rotation — only spun up for multi-player PvP.
-            // Solo + Co-op leave the list empty; IsTurnBasedRound gates
-            // every code path that reads turn state, so empty list is
-            // safe.  First turn assigned to the first participant in
+            // Turn rotation — spun up for every multi-player round
+            // (all modes are PvP now; Co-op was removed).  Solo
+            // leaves the list empty; IsTurnBasedRound gates every
+            // code path that reads turn state, so empty list is safe.
+            // First turn assigned to the first participant in
             // insertion order (deterministic across hosts).
             _turnOrder.Clear();
             _currentTurnIdx = 0;
             _turnEndAbs     = 0f;
-            if (_mode == SkeeballGameMode.PvP && _players.Count > 1)
+            if (_players.Count > 1)
             {
                 foreach (var id in _players.Keys) _turnOrder.Add(id);
                 _turnEndAbs = Time.time + TurnSeconds;
@@ -299,11 +367,6 @@ namespace MyPuckMod
             {
                 opener = "Skeeball practice. " + ShotsPerPlayer
                        + " shots. Aim for the green zone!";
-            }
-            else if (_mode == SkeeballGameMode.CoOp)
-            {
-                opener = "Skeeball CO-OP. " + ShotsPerPlayer
-                       + " shots each. Combined team score — go!";
             }
             else
             {
@@ -356,6 +419,14 @@ namespace MyPuckMod
             if (_state == GlobalState.Idle) return;
             if (!_players.TryGetValue(clientId, out var leaving)) return;
             string leavingName = leaving.Name;
+            // Clear the leaver's HUD BEFORE pulling them from _players.
+            // FinalizeDuel and the throttled HUD push both iterate
+            // _players, so once removed the leaver would never receive the
+            // teardown — a player who switched to spectator (or soft-
+            // disconnected) mid-round, most visibly during the FINAL
+            // results linger, would keep the skeeball score / FINAL banner
+            // stuck on screen forever.  Mirrors DartsDuel.OnClientDisconnect.
+            try { OpenWorldNetworkSync.SendActivityToClient(clientId, false, null, 0f); } catch { }
             _players.Remove(clientId);
             if (_players.Count == 0)
             {
@@ -663,12 +734,12 @@ namespace MyPuckMod
             if (_state != GlobalState.Running || !_players.ContainsKey(player.OwnerClientId))
                 return false;
 
-            // Turn-based (PvP) round: only the active thrower may
-            // (re)spawn their puck.  Co-Op + Solo are simultaneous —
-            // everyone's always "up", so no gate.  Without this, an
-            // off-turn PvP opponent could spam /owp_spawn and drop a
-            // fresh puck onto the stand while another player is mid-
-            // attempt.
+            // Multi-player (turn-based) round: only the active
+            // thrower may (re)spawn their puck.  Solo (1-player) has
+            // no turn rotation — everyone's always "up", so no gate.
+            // Without this, an off-turn opponent could spam
+            // /owp_spawn and drop a fresh puck onto the stand while
+            // another player is mid-attempt.
             if (IsTurnBasedRound
                 && _turnOrder.Count > 0
                 && _turnOrder[_currentTurnIdx] != player.OwnerClientId)
@@ -687,23 +758,104 @@ namespace MyPuckMod
             PerPlayerConfigManager.DespawnPuckFor(player.OwnerClientId);
 
             bool inside = PerPlayerConfigManager.IsSpawnNearStand(
-                player, overStick, StandSpawnRadius, ActivityTeleports.Skeeball_Body);
+                player, overStick, StandSpawnRadius, AllStands);
             if (inside) return PerPlayerConfigManager.SpawnInFront(player, overStick);
 
+            // Wandered off the lane — drop the puck at the player's
+            // NEAREST known stand so the next throw is a normal valid
+            // attempt.  Walks AllStands (the legacy Skeeball_Body +
+            // every LobbySpots entry) so a lobby-launched thrower at
+            // Skeeball3_Body still gets repositioned to their own slot.
+            Vector3 stand = NearestStandTo(player);
             PerPlayerConfigManager.TeleportPuck(player,
-                ActivityTeleports.Skeeball_Body + Vector3.up * 0.5f, Vector3.zero, Vector3.zero);
+                stand + Vector3.up * 0.5f, Vector3.zero, Vector3.zero);
             return true;
+        }
+
+        // Walk AllStands and return the slot whose XZ distance to the
+        // player's body is smallest.  Falls back to the legacy
+        // Skeeball_Body when the body is missing.  Y ignored so the
+        // elevated "blade" slots aren't filtered out.
+        private static Vector3 NearestStandTo(Player player)
+        {
+            if (player == null || player.PlayerBody == null)
+                return ActivityTeleports.Skeeball_Body;
+            Vector3 bp = player.PlayerBody.transform.position;
+            Vector3 best = AllStands[0];
+            float bestSq = float.MaxValue;
+            for (int i = 0; i < AllStands.Length; i++)
+            {
+                Vector3 s = AllStands[i];
+                float dx = bp.x - s.x;
+                float dz = bp.z - s.z;
+                float d2 = dx * dx + dz * dz;
+                if (d2 < bestSq) { bestSq = d2; best = s; }
+            }
+            return best;
         }
 
         private static void TeleportParticipants()
         {
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             if (pm == null) return;
-            foreach (var entry in _players.Values)
+
+            // Per-spot facing toward the skeeball goal.  We don't have
+            // an authored goal position, so derive a throw-direction
+            // target from the original (single-stand) body→blade
+            // vector and project it ~20 m forward.  Each lobby spot
+            // then SafeYawLooks at that target so all four throwers
+            // are aimed roughly at the same goal regardless of which
+            // slot they're in.
+            Vector3 throwDir = ActivityTeleports.Skeeball_Blade - ActivityTeleports.Skeeball_Body;
+            throwDir.y = 0f;
+            if (throwDir.sqrMagnitude < 1e-4f) throwDir = Vector3.forward;
+            else throwDir.Normalize();
+            Vector3 goalTarget = ActivityTeleports.Skeeball_Body + throwDir * 20f;
+
+            var ordered = new List<ulong>(_players.Keys);
+            for (int i = 0; i < ordered.Count; i++)
             {
-                Player p = pm.GetPlayerByClientId(entry.ClientId);
+                Player p = pm.GetPlayerByClientId(ordered[i]);
                 if (p == null) continue;
-                ActivityTeleporter.TeleportTo(p, ActivityKind.Skeeball);
+                Vector3 spot = LobbySpots[i % LobbySpots.Length];
+                Vector3 toGoal = goalTarget - spot;
+                toGoal.y = 0f;
+                Quaternion look = toGoal.sqrMagnitude > 1e-4f
+                    ? Quaternion.LookRotation(toGoal.normalized)
+                    : Quaternion.identity;
+                TeleportPlayerBody(p, spot, look);
+                // Refresh the per-player puck so it spawns in front
+                // of the new location — same pattern ActivityTeleporter
+                // uses, so a leftover puck at the old spot doesn't
+                // confuse the round.
+                PerPlayerConfigManager.SpawnInFront(p);
+                PuckStickGrace.Apply(PerPlayerConfigManager.TryGetPuck(p), PuckStickGrace.DefaultSeconds);
+            }
+        }
+
+        // Same reflective Server_Teleport → Rigidbody fallback pattern
+        // DartsDuel and CurlingDuel use.  Lifts the body 1 m above the
+        // slot so it settles onto the ice instead of clipping.
+        private static void TeleportPlayerBody(Player player, Vector3 pos, Quaternion rot)
+        {
+            if (player == null || player.PlayerBody == null) return;
+            Quaternion yOnly = Quaternion.Euler(0f, rot.eulerAngles.y, 0f);
+            Vector3 lifted   = pos + Vector3.up * 1f;
+            try
+            {
+                var mi = player.PlayerBody.GetType().GetMethod(
+                    "Server_Teleport",
+                    new[] { typeof(Vector3), typeof(Quaternion) });
+                if (mi != null) { mi.Invoke(player.PlayerBody, new object[] { lifted, yOnly }); return; }
+            }
+            catch { }
+            var rb = player.PlayerBody.GetComponent<Rigidbody>();
+            if (rb != null)
+            {
+                rb.position = lifted;
+                rb.rotation = yOnly;
+                rb.linearVelocity  = Vector3.zero;
+                rb.angularVelocity = Vector3.zero;
             }
         }
 
@@ -725,19 +877,6 @@ namespace MyPuckMod
                 // player on the lane.
                 Announce("Skeeball complete. Final score " + sorted[0].Score + ".");
             }
-            else if (_mode == SkeeballGameMode.CoOp)
-            {
-                // Co-op: one number, every contribution called out, no
-                // winner / loser framing.  Mirrors the "team's best run"
-                // feel the user described — the round is a collaborative
-                // score chase, not a duel.
-                int total = 0;
-                foreach (var e in sorted) total += e.Score;
-                Announce("─── Skeeball Co-op Results ───");
-                Announce("TEAM TOTAL: " + total);
-                foreach (var e in sorted)
-                    Announce("• " + e.Name + ": " + e.Score);
-            }
             else
             {
                 Announce("─── Skeeball Results ───");
@@ -755,20 +894,13 @@ namespace MyPuckMod
                     Announce("Tie at " + top + ": " + string.Join(", ", winners));
             }
 
-            // Record everyone's final score to the server-side PB file.
-            // PvP keeps each player's individual score; CoOp stores the
-            // team total against every participant so they all share the
-            // best team round they were part of.
+            // Record everyone's individual score to the server-side PB
+            // file, partitioned by mode (Balls6 / Balls9 / Balls16) so
+            // each ball-count has its own leaderboard slot.
             try
             {
-                int coopTotal = 0;
-                if (_mode == SkeeballGameMode.CoOp)
-                    foreach (var e in sorted) coopTotal += e.Score;
                 foreach (var e in sorted)
-                {
-                    int recordedScore = (_mode == SkeeballGameMode.CoOp) ? coopTotal : e.Score;
-                    Net.PlayerRecords.UpdateSkeeball(e.ClientId, _mode, recordedScore);
-                }
+                    Net.PlayerRecords.UpdateSkeeball(e.ClientId, _mode, e.Score);
             }
             // ERROR (not warning): the PB write is the *only* place the
             // result is persisted on the dedicated server.  A swallowed
@@ -812,7 +944,7 @@ namespace MyPuckMod
             _turnOrder.Clear();
             _currentTurnIdx       = 0;
             _turnEndAbs           = 0f;
-            _mode                 = SkeeballGameMode.PvP;   // default for the next round's chat-cmd path
+            _mode                 = SkeeballGameMode.Balls9; // default for the next round's chat-cmd path
             _state                = GlobalState.Idle;
             _drainUntilAbs        = 0f;
             _resultsEndAbs        = 0f;
@@ -851,9 +983,9 @@ namespace MyPuckMod
         /// with speed (see <see cref="ShotDetector"/>), and drive the
         /// PvP turn rollover.
         ///
-        ///   * Solo / Co-op (free-form): every shot is accepted — the
-        ///     flag simply gates scoring in <see cref="OnPuckHit"/>.
-        ///   * PvP (turn-based): only the ACTIVE player's shot is
+        ///   * Solo (free-form, 1 player): every shot is accepted —
+        ///     the flag simply gates scoring in <see cref="OnPuckHit"/>.
+        ///   * Multi (turn-based): only the ACTIVE player's shot is
         ///     accepted; an off-turn throw is vetoed (ShotValid stays
         ///     false so it can't score) and the turn does NOT advance.
         ///     Taking your shot ends your turn immediately — the puck
@@ -880,11 +1012,11 @@ namespace MyPuckMod
                     continue;
 
                 // Shot cap — a player who's used all their shots can't
-                // take more.  PvP is already protected by AdvanceTurn
-                // skipping finished players, but solo / co-op have no turn
-                // rotation, so without this guard a finished player could
-                // keep throwing (and scoring) during the end-of-round
-                // drain window and push Shots past the cap.
+                // take more.  Multi-player is already protected by
+                // AdvanceTurn skipping finished players, but solo has
+                // no turn rotation, so without this guard a finished
+                // player could keep throwing (and scoring) during the
+                // end-of-round drain window and push Shots past the cap.
                 if (entry.Shots >= ShotsPerPlayer) continue;
 
                 // PvP off-turn veto — only the active player's throw is a
@@ -983,8 +1115,6 @@ namespace MyPuckMod
         //   multi PvP + running         → "<green>YOUR TURN 1500</green> · Alice 5000* · Bob 800" (* leader)
         //                                  off-turn viewers: "<yellow>Alice's turn · YOU 1500</yellow> · ..."
         //   multi PvP + ending, win/tie/loss as before.
-        //   multi Co-op + running       → "<cyan>TEAM 7300</cyan> · YOU 1500 · Alice 5000 · Bob 800"
-        //   multi Co-op + ending        → "<cyan>TEAM FINAL 7300</cyan> · YOU 1500 · ..."
         private static string BuildPhase(Entry self, Entry leader, bool multi)
         {
             // Out-of-area warning takes priority over normal phase text
@@ -1017,37 +1147,6 @@ namespace MyPuckMod
                 return ending
                     ? "<color=#33FF66>FINAL · " + score + "</color>"
                     : "Score · " + score;
-            }
-
-            // ── Co-op branch (multi) ─────────────────────────────────
-            // Everyone collaborates; HUD leads with the team total so
-            // it's the headline number, then lists individual
-            // contributions for context.
-            if (_mode == SkeeballGameMode.CoOp)
-            {
-                int teamTotal = 0;
-                foreach (var e in _players.Values) teamTotal += e.Score;
-                string head = ending
-                    ? "<color=#33CCFF>TEAM FINAL " + teamTotal + "</color>"
-                    : "<color=#33CCFF>TEAM " + teamTotal + "</color>";
-                // Per-player breakdown — viewer's own slot in green
-                // (with optional score-flash), others plain.
-                var parts = new List<string>(_players.Count);
-                foreach (var e in _players.Values)
-                {
-                    if (e == self)
-                    {
-                        if (!ending && now < self.ScoreFlashUntilAbs && self.LastScoreEarned > 0)
-                            parts.Add("<color=#33FF66>YOU +" + self.LastScoreEarned + " → " + score + "</color>");
-                        else
-                            parts.Add("<color=#33FF66>YOU " + score + "</color>");
-                    }
-                    else
-                    {
-                        parts.Add(e.Name + " " + e.Score);
-                    }
-                }
-                return head + " · " + string.Join(" · ", parts);
             }
 
             // ── Ending state (multi PvP) ─────────────────────────────

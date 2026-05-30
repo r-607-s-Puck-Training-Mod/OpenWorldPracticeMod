@@ -3,13 +3,32 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Text;
 using MyPuckMod.Net;
 using UnityEngine;
 
 namespace MyPuckMod.UI
 {
+    /// <summary>
+    /// One user-saved Custom config: a full <see cref="PresetValues"/>
+    /// bundle stored under a player-chosen name.  Persisted in
+    /// <see cref="OWPKeybindConfig.SavedCustomConfigs"/> so saved configs
+    /// survive a restart; LOADing a slot copies its values into the live
+    /// <see cref="OWPKeybindConfig.CustomValues"/>.  [Serializable] so
+    /// JsonUtility can round-trip it as a list element (nested PresetValues
+    /// serialises fine as a public field).
+    /// </summary>
+    [Serializable]
+    public sealed class NamedCustomConfig
+    {
+        public string Name;
+        public PresetValues Values;
+    }
+
     [Serializable]
     public class OWPKeybindConfig
     {
@@ -36,17 +55,34 @@ namespace MyPuckMod.UI
         // to the server via OWPMOD/CustomConfig.  Seeded from Ponce on first
         // use via OWPKeybindManager.GetOrCreateCustomValues.
         //
-        // IMPORTANT: this can't be left null and lazy-seeded purely on null
-        // checks — Unity's JsonUtility cannot represent null for nested
-        // [Serializable] reference types.  On the first SaveConfig (which
-        // happens the moment the user toggles any setting), JsonUtility
-        // writes `"CustomValues":{...all-zeros...}` to disk, and the next
-        // LoadConfig returns a non-null PresetValues with every field at 0.
-        // GetOrCreateCustomValues uses the bool Initialized sentinel on the
-        // bundle itself (set true by ConfigPresets.Clone) to detect the
-        // JsonUtility-default round-trip — robust against any user value
-        // choice, including PuckMass = 0 (the old sentinel field).
-        public PresetValues CustomValues;
+        // [NonSerialized] + a flat string mirror (CustomValuesText below):
+        // Unity's JsonUtility does NOT serialise a nested PresetValues field —
+        // it silently DROPS it from the output entirely (verified in-game: a
+        // Custom config with a non-null CustomValues still wrote no
+        // "CustomValues" key).  The old comment here assumed it round-tripped
+        // as {all-zeros}; it never did, so Custom values never actually
+        // persisted.  We keep this as the in-memory model only and persist it
+        // through PresetValuesText (see SaveConfig / LoadConfig).
+        [NonSerialized] public PresetValues CustomValues;
+
+        // Named, user-saved Custom presets ("SAVE CURRENT AS").  Same story:
+        // JsonUtility won't serialise a List<NamedCustomConfig> (custom element
+        // type), so this is the in-memory model and the flat SavedConfigNames /
+        // SavedConfigValues lists below are what actually persist.
+        [NonSerialized] public List<NamedCustomConfig> SavedCustomConfigs = new List<NamedCustomConfig>();
+
+        // ── Flat string mirrors that JsonUtility CAN persist ─────────────
+        // JsonUtility reliably serialises string + List<string> but drops
+        // nested custom-class fields.  SaveConfig encodes CustomValues /
+        // SavedCustomConfigs into these via PresetValuesText before writing;
+        // LoadConfig decodes them back.  CustomValuesText is empty when the
+        // player has never authored Custom values.  Saved slots use two
+        // index-matched List<string> (name + encoded preset) rather than one
+        // list with an in-band separator — keeps any fragile char out of the
+        // JSON string values entirely.
+        public string CustomValuesText;
+        public List<string> SavedConfigNames  = new List<string>();
+        public List<string> SavedConfigValues = new List<string>();
 
         // ── Custom minimap (open-world reskin of UIMinimap) ──────────────
         // Minimap parameters used to live here as tunable fields backed by
@@ -81,6 +117,88 @@ namespace MyPuckMod.UI
         // (TheatreVideoScreen / WorkingSpeakerAudio AUDIO_VOLUME constants),
         // so 0 mutes and 1 reproduces the vintage authored balance.
         public float ShowcaseVolume = 1f;
+
+        // ── Open-world day/night lighting (client-side / visual) ─────────
+        // Where the cycle gets its time: Server (host clock, broadcast over
+        // CMM so the whole lobby matches), Local (this machine's clock), or
+        // Manual (pinned to ManualHour via the F1 slider).  Server/Local track
+        // the real clock 1:1.  JsonUtility serialises enums/floats fine, so
+        // pre-existing configs load and default in.  Read by DayNightCycle.
+        public DayNightSource LightingSource = DayNightSource.Server;
+        // Manual time of day in hours [0,24): 0 = midnight, 12 = noon.  Only
+        // used when LightingSource == Manual.
+        public float ManualHour = 12f;
+
+        // When true, player bodies cast a shadow from the sun/moon in the open
+        // world (your own body stays hidden in first person — only the shadow
+        // shows).  Off restores the base-game look (no body shadow).  Client-
+        // side only; applied/reverted by DayNightCycle.
+        public bool BodyShadows = true;
+    }
+
+    /// <summary>
+    /// Flat text codec for <see cref="PresetValues"/>.  Unity's JsonUtility
+    /// silently refuses to serialise a nested PresetValues field, so the
+    /// keybind config persists Custom values as a string produced here
+    /// instead.  Format is "field=value;field=value;…" over every public
+    /// instance field (float / bool / int) — order-independent (decoded by
+    /// name) and culture-invariant, so adding fields later stays backward
+    /// compatible (unknown names are skipped, missing names keep defaults).
+    /// </summary>
+    internal static class PresetValuesText
+    {
+        private const char PairSep   = ';';
+        private const char KeyValSep = '=';
+
+        public static string Serialize(PresetValues v)
+        {
+            if (v == null) return "";
+            var sb = new StringBuilder();
+            foreach (var f in typeof(PresetValues).GetFields(
+                         BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (sb.Length > 0) sb.Append(PairSep);
+                sb.Append(f.Name).Append(KeyValSep);
+                object val = f.GetValue(v);
+                if (val is float fl)     sb.Append(fl.ToString("R", CultureInfo.InvariantCulture));
+                else if (val is bool b)  sb.Append(b ? '1' : '0');
+                else if (val is int i)   sb.Append(i.ToString(CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
+        }
+
+        public static PresetValues Deserialize(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return null;
+            var v = new PresetValues();
+            var map = new Dictionary<string, FieldInfo>();
+            foreach (var f in typeof(PresetValues).GetFields(
+                         BindingFlags.Public | BindingFlags.Instance))
+                map[f.Name] = f;
+
+            foreach (var pair in s.Split(PairSep))
+            {
+                int eq = pair.IndexOf(KeyValSep);
+                if (eq <= 0) continue;
+                string name = pair.Substring(0, eq);
+                string raw  = pair.Substring(eq + 1);
+                if (!map.TryGetValue(name, out var f)) continue;
+                try
+                {
+                    if (f.FieldType == typeof(float))
+                        f.SetValue(v, float.Parse(raw, NumberStyles.Float, CultureInfo.InvariantCulture));
+                    else if (f.FieldType == typeof(bool))
+                        f.SetValue(v, raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (f.FieldType == typeof(int))
+                        f.SetValue(v, int.Parse(raw, CultureInfo.InvariantCulture));
+                }
+                catch { /* skip a malformed field, keep the rest */ }
+            }
+            // Anything that round-trips through here is real authored data, so
+            // flag it — GetOrCreateCustomValues won't mistake it for a default.
+            v.Initialized = true;
+            return v;
+        }
     }
 
     public static class OWPKeybindManager
@@ -131,6 +249,57 @@ namespace MyPuckMod.UI
                 else
                     Config.CustomValues = ConfigPresets.Clone(ConfigPresets.Ponce);
             }
+            return Config.CustomValues;
+        }
+
+        // ── Named Custom save slots ────────────────────────────────────
+
+        /// <summary>The user's saved Custom-config slots (never null).</summary>
+        public static List<NamedCustomConfig> SavedCustomConfigs
+            => Config.SavedCustomConfigs ?? (Config.SavedCustomConfigs = new List<NamedCustomConfig>());
+
+        /// <summary>
+        /// Save a deep copy of the current live Custom values under
+        /// <paramref name="name"/>.  Overwrites an existing slot with the
+        /// same name (case-insensitive); otherwise appends.  No-op on a
+        /// blank name.  Persists to disk immediately.
+        /// </summary>
+        public static void SaveCurrentCustomAs(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return;
+            name = name.Trim();
+            var snapshot = ConfigPresets.Clone(GetOrCreateCustomValues());
+            var list = SavedCustomConfigs;
+            var existing = list.Find(s => s != null
+                && string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (existing != null) existing.Values = snapshot;
+            else                  list.Add(new NamedCustomConfig { Name = name, Values = snapshot });
+            SaveConfig();
+        }
+
+        /// <summary>Delete the saved slot named <paramref name="name"/> (case-insensitive).</summary>
+        public static void DeleteSavedCustom(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return;
+            string trimmed = name.Trim();
+            SavedCustomConfigs.RemoveAll(s => s == null
+                || string.Equals(s.Name, trimmed, StringComparison.OrdinalIgnoreCase));
+            SaveConfig();
+        }
+
+        /// <summary>
+        /// Replace the live Custom values with a deep copy of
+        /// <paramref name="src"/> and persist.  Used by both built-in
+        /// starters and saved-slot LOAD.  Caller is responsible for pushing
+        /// the result to the server and refreshing the UI.  Returns the new
+        /// live bundle (a fresh clone, so mutating it later won't disturb
+        /// the saved slot it came from).
+        /// </summary>
+        public static PresetValues LoadCustomValues(PresetValues src)
+        {
+            if (src == null) return GetOrCreateCustomValues();
+            Config.CustomValues = ConfigPresets.Clone(src);
+            SaveConfig();
             return Config.CustomValues;
         }
 
@@ -220,6 +389,28 @@ namespace MyPuckMod.UI
                     Config = JsonUtility.FromJson<OWPKeybindConfig>(File.ReadAllText(BindsPath)) ?? new OWPKeybindConfig();
                 if (Config == null) Config = new OWPKeybindConfig();
                 if (Config.commandBinds == null) Config.commandBinds = new List<string>();
+                if (Config.SavedConfigNames == null)  Config.SavedConfigNames  = new List<string>();
+                if (Config.SavedConfigValues == null) Config.SavedConfigValues = new List<string>();
+
+                // Decode the flat string mirrors back into the in-memory model.
+                // JsonUtility populated the *Text fields (string / List<string>),
+                // never the nested CustomValues / SavedCustomConfigs, so rebuild
+                // those from the text here.
+                Config.CustomValues = string.IsNullOrEmpty(Config.CustomValuesText)
+                    ? null
+                    : PresetValuesText.Deserialize(Config.CustomValuesText);
+
+                Config.SavedCustomConfigs = new List<NamedCustomConfig>();
+                int slotCount = Math.Min(Config.SavedConfigNames.Count, Config.SavedConfigValues.Count);
+                for (int i = 0; i < slotCount; i++)
+                {
+                    string slotName = Config.SavedConfigNames[i];
+                    if (string.IsNullOrEmpty(slotName)) continue;
+                    var slotVals = PresetValuesText.Deserialize(Config.SavedConfigValues[i]);
+                    if (slotVals == null) continue;
+                    Config.SavedCustomConfigs.Add(new NamedCustomConfig { Name = slotName, Values = slotVals });
+                }
+
                 // Push the persisted volume into the theatre's static master
                 // gain so any already-attached AudioSources pick it up.  New
                 // attaches read MasterVolume during Setup, so this also covers
@@ -237,6 +428,33 @@ namespace MyPuckMod.UI
         {
             try
             {
+                // Seed the live Custom bundle when the player is on Custom so
+                // their selection always persists with real values (not empty).
+                if (Config.Preset == ConfigPreset.Custom && Config.CustomValues == null)
+                    Config.CustomValues = ConfigPresets.Clone(ConfigPresets.Ponce);
+
+                // JsonUtility silently drops the nested PresetValues / list
+                // fields, so mirror them into the flat string fields it CAN
+                // serialise.  These mirrors are the authoritative on-disk copy;
+                // LoadConfig decodes them straight back.
+                Config.CustomValuesText = Config.CustomValues != null
+                    ? PresetValuesText.Serialize(Config.CustomValues)
+                    : "";
+
+                if (Config.SavedConfigNames == null)  Config.SavedConfigNames  = new List<string>();
+                if (Config.SavedConfigValues == null) Config.SavedConfigValues = new List<string>();
+                Config.SavedConfigNames.Clear();
+                Config.SavedConfigValues.Clear();
+                if (Config.SavedCustomConfigs != null)
+                {
+                    foreach (var slot in Config.SavedCustomConfigs)
+                    {
+                        if (slot == null || string.IsNullOrEmpty(slot.Name)) continue;
+                        Config.SavedConfigNames.Add(slot.Name);
+                        Config.SavedConfigValues.Add(PresetValuesText.Serialize(slot.Values));
+                    }
+                }
+
                 Directory.CreateDirectory(OWPConfigDir);
                 AtomicWrite(BindsPath, JsonUtility.ToJson(Config, true));
                 RebuildLookups();

@@ -1524,6 +1524,40 @@ namespace MyPuckMod.UI
                     MinimapToggle.ApplyPoiVisibility();
                 }));
 
+            // Day/night lighting source.  SERVER / LOCAL follow a real clock
+            // 1:1; MANUAL reveals the time-of-day slider below so you can scrub
+            // the sun across the sky and pin any look (day / dusk / night).
+            // Applies live to the spawned DayNightCycle if one is active.
+            _settingsSectionVE.Add(BuildChipChoiceRow(
+                "DAY / NIGHT LIGHTING",
+                "SERVER matches the host's clock so everyone sees the same sky. "
+              + "LOCAL uses your own machine's time. MANUAL lets you set the "
+              + "time of day with the slider below.",
+                ("SERVER", () => OWPKeybindManager.Config.LightingSource == DayNightSource.Server,
+                           () => SetLightingSource(DayNightSource.Server)),
+                ("LOCAL",  () => OWPKeybindManager.Config.LightingSource == DayNightSource.Local,
+                           () => SetLightingSource(DayNightSource.Local)),
+                ("MANUAL", () => OWPKeybindManager.Config.LightingSource == DayNightSource.Manual,
+                           () => SetLightingSource(DayNightSource.Manual))));
+
+            // Manual time-of-day slider — only shown while MANUAL is selected.
+            _dayNightSliderVE = new UITK.VisualElement();
+            _settingsSectionVE.Add(_dayNightSliderVE);
+            RebuildDayNightSlider();
+
+            _settingsSectionVE.Add(BuildToggleRow(
+                "PLAYER BODY SHADOWS",
+                "Cast a shadow from each skater in the open world. Your own body "
+              + "stays hidden in first person — only the shadow shows. Off keeps "
+              + "the base-game look (no body shadow).",
+                () => OWPKeybindManager.Config.BodyShadows,
+                v =>
+                {
+                    OWPKeybindManager.Config.BodyShadows = v;
+                    OWPKeybindManager.SaveConfig();
+                    DayNightCycle.RefreshBodyShadowsNow();
+                }));
+
             _settingsSectionVE.Add(BuildSliderRow(
                 "SHOWCASE VOLUME",
                 "Master gain for the theatre screen audio and the working speakers. "
@@ -1678,7 +1712,7 @@ namespace MyPuckMod.UI
             F("Puck",     "PuckMaxSpeed",                  "PUCK MAX SPEED",           "Hard cap on the puck's velocity.",                                      0f, 100f, 0.5f),
             F("Puck",     "PuckScale",                     "PUCK SCALE",               "Visual size of your puck (1.0 = vanilla).",                             0.5f, 1.5f, 0.01f),
             F("Puck",     "PuckDrag",                      "PUCK DRAG",                "Linear drag (base).",                                                   0f,  2f, 0.01f),
-            F("Puck",     "PuckMass",                      "PUCK MASS",                "Rigidbody mass of your puck.",                                          0f,  2f, 0.005f, "0.000"),
+            F("Puck",     "PuckMass",                      "PUCK MASS",                "Rigidbody mass of your puck (2.5 = curling stone).",                    0f,  3f, 0.005f, "0.000"),
             F("Puck",     "PuckStickTensorX",              "STICK TENSOR X",           "Inertia tensor for puck-on-stick contact (X axis).",                    0f, 0.05f, 0.0005f, "0.0000"),
             F("Puck",     "PuckStickTensorY",              "STICK TENSOR Y",           "Inertia tensor for puck-on-stick contact (Y axis).",                    0f, 0.05f, 0.0005f, "0.0000"),
             F("Puck",     "PuckStickTensorZ",              "STICK TENSOR Z",           "Inertia tensor for puck-on-stick contact (Z axis).",                    0f, 0.05f, 0.0005f, "0.0000"),
@@ -1759,6 +1793,12 @@ namespace MyPuckMod.UI
             ForceUIFont(banner);
             _customFieldsSectionVE.Add(banner);
 
+            // Save / load slots live above the per-field rows: load a
+            // built-in starter or one of your saved configs into the
+            // editable values below, or save the current values under a
+            // name to switch back to later.
+            _customFieldsSectionVE.Add(BuildSavedConfigsSection());
+
             string currentCategory = null;
             foreach (var def in _customFields)
             {
@@ -1768,6 +1808,257 @@ namespace MyPuckMod.UI
                     _customFieldsSectionVE.Add(MakeSectionHeader(currentCategory.ToUpperInvariant()));
                 }
                 _customFieldsSectionVE.Add(BuildCustomFieldRow(def, editable: true));
+            }
+        }
+
+        // ── Saved Custom configs (named save slots) ────────────────────
+
+        /// <summary>
+        /// The save / load block shown at the top of the Custom panel:
+        /// built-in starters (LOAD only), the player's saved slots
+        /// (LOAD + DELETE), and a "SAVE CURRENT AS" name field.  Only ever
+        /// built while the active preset is Custom (called from
+        /// <see cref="RebuildCustomFieldsSection"/>), so loading / saving
+        /// always targets the live editable values.
+        /// </summary>
+        private UITK.VisualElement BuildSavedConfigsSection()
+        {
+            var wrap = new UITK.VisualElement();
+            wrap.style.marginBottom = 10;
+
+            wrap.Add(MakeSectionHeader("SAVED CONFIGS",
+                "Load a built-in starter or one of your saved configs into the editable "
+              + "values below, or save the current values under a name to switch back to later."));
+
+            // Built-in starters — LOAD only (can't be deleted; always present).
+            foreach (var preset in ConfigPresets.BuiltInPresets)
+                wrap.Add(BuildSavedConfigRow(preset.Name, preset.Values, builtIn: true));
+
+            // User-saved slots — LOAD + DELETE.
+            var saved = OWPKeybindManager.SavedCustomConfigs;
+            int shown = 0;
+            foreach (var slot in saved)
+            {
+                if (slot == null || string.IsNullOrEmpty(slot.Name)) continue;
+                wrap.Add(BuildSavedConfigRow(slot.Name, slot.Values, builtIn: false));
+                shown++;
+            }
+            if (shown == 0)
+            {
+                var none = new UITK.Label("No saved configs yet — tune the values below, then save them with a name.");
+                none.style.fontSize = 10;
+                none.style.color = TextDim;
+                none.style.marginTop = 2; none.style.marginBottom = 4; none.style.marginLeft = 2;
+                none.style.whiteSpace = UITK.WhiteSpace.Normal;
+                ForceUIFont(none);
+                wrap.Add(none);
+            }
+
+            // SAVE CURRENT AS [name] [SAVE]
+            var saveRow = new UITK.VisualElement();
+            saveRow.style.flexDirection = UITK.FlexDirection.Row;
+            saveRow.style.alignItems = UITK.Align.Center;
+            saveRow.style.marginTop = 6;
+
+            var saveLabel = new UITK.Label("SAVE CURRENT AS");
+            saveLabel.style.fontSize = 11;
+            saveLabel.style.color = TextMuted;
+            saveLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
+            saveLabel.style.letterSpacing = 1;
+            saveLabel.style.marginRight = 8;
+            saveLabel.style.flexShrink = 0;
+            ForceUIFont(saveLabel);
+            saveRow.Add(saveLabel);
+
+            var nameField = new UITK.TextField();
+            nameField.style.flexGrow = 1; nameField.style.flexShrink = 1; nameField.style.minWidth = 0;
+            nameField.style.height = 28;
+            nameField.style.fontSize = 12;
+            nameField.style.marginRight = 8;
+            nameField.style.backgroundColor = new UITK.StyleColor(TextFieldBg);
+            ForceUIFont(nameField);
+            var innerName = nameField.Q(className: "unity-text-element");
+            if (innerName != null)
+            {
+                innerName.style.color = TextPrimary;
+                innerName.style.backgroundColor = new UITK.StyleColor(TextFieldBg);
+            }
+            saveRow.Add(nameField);
+
+            var saveBtn = new UITK.Button() { text = "SAVE" };
+            StyleSlotButton(saveBtn, destructive: false);
+            void DoSave()
+            {
+                string nm = nameField.value;
+                if (string.IsNullOrWhiteSpace(nm)) return;
+                OWPKeybindManager.SaveCurrentCustomAs(nm);
+                ScheduleCustomFieldsRebuild();
+            }
+            saveBtn.clicked += DoSave;
+            // Enter in the name field commits the save too.
+            nameField.RegisterCallback<UITK.KeyDownEvent>(evt =>
+            {
+                if (evt.keyCode == KeyCode.Return || evt.keyCode == KeyCode.KeypadEnter)
+                {
+                    DoSave();
+                    evt.StopPropagation();
+                }
+            });
+            saveRow.Add(saveBtn);
+
+            wrap.Add(saveRow);
+            return wrap;
+        }
+
+        /// <summary>
+        /// One saved-config / starter row: name on the left, LOAD (and,
+        /// for user slots, DELETE) on the right.  LOAD copies a deep clone
+        /// of <paramref name="values"/> into the live Custom values, pushes
+        /// to the server, and rebuilds the panel so the sliders below
+        /// reflect the loaded config.
+        /// </summary>
+        private UITK.VisualElement BuildSavedConfigRow(string name, PresetValues values, bool builtIn)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 6;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 14; row.style.paddingRight = 10;
+            row.style.paddingTop = 6; row.style.paddingBottom = 6;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 12;
+
+            var title = new UITK.Label(name);
+            title.style.fontSize = 12;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            title.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+            title.style.overflow = UITK.Overflow.Hidden;
+            ForceUIFont(title);
+            textCol.Add(title);
+
+            if (builtIn)
+            {
+                var tag = new UITK.Label("BUILT-IN STARTER");
+                tag.style.fontSize = 9;
+                tag.style.color = TextDim;
+                tag.style.letterSpacing = 1;
+                tag.style.marginTop = 1;
+                ForceUIFont(tag);
+                textCol.Add(tag);
+            }
+            row.Add(textCol);
+
+            var loadBtn = new UITK.Button() { text = "LOAD" };
+            StyleSlotButton(loadBtn, destructive: false);
+            loadBtn.clicked += () => LoadCustomFromValues(values);
+            row.Add(loadBtn);
+
+            if (!builtIn)
+            {
+                var delBtn = new UITK.Button() { text = "DEL" };
+                StyleSlotButton(delBtn, destructive: true);
+                delBtn.style.marginLeft = 6;
+                delBtn.clicked += () =>
+                {
+                    OWPKeybindManager.DeleteSavedCustom(name);
+                    RebuildCustomFieldsSection();
+                };
+                row.Add(delBtn);
+            }
+
+            return row;
+        }
+
+        /// <summary>
+        /// Copy <paramref name="src"/> into the live Custom values, persist,
+        /// push to the server (hot-applied while on Custom), and rebuild the
+        /// Custom panel so the sliders show the loaded values.
+        /// </summary>
+        private void LoadCustomFromValues(PresetValues src)
+        {
+            var loaded = OWPKeybindManager.LoadCustomValues(src);
+            try { OpenWorldNetworkSync.SendCustomConfigToServer(loaded); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] CustomConfig push on load failed: " + ex.Message); }
+            ScheduleCustomFieldsRebuild();
+        }
+
+        // Rebuild the Custom panel a beat later instead of synchronously, so a
+        // button that triggered the rebuild (LOAD / SAVE) isn't torn out from
+        // under its own click flash.  LOAD used to rebuild immediately, which
+        // destroyed the button mid-flash — so it "didn't click the same" as a
+        // SAVE with an empty name field (that path returns early and never
+        // rebuilds, letting its flash play fully).  Deferring past the ~120ms
+        // flash window makes every click feel identical.  Scheduled on the
+        // section container, which persists across rebuilds (Rebuild only
+        // Clears its children), so the callback still fires.
+        private void ScheduleCustomFieldsRebuild()
+        {
+            var host = _customFieldsSectionVE;
+            if (host == null) { RebuildCustomFieldsSection(); return; }
+            host.schedule.Execute(RebuildCustomFieldsSection).StartingIn(140);
+        }
+
+        // Shared styling for the small pill buttons on saved-config rows
+        // (LOAD / SAVE / DEL).  Matches the rest of the menu's buttons: a
+        // NEUTRAL base fill so the press flash — which always lerps the base
+        // toward Accent — is actually visible.  The first version tinted the
+        // base accent/danger, which washed the flash out and made these feel
+        // "dead" next to the other buttons.  Destructive (DEL) reuses the
+        // bind-remove "X" chips' danger hover so it behaves like the menu's
+        // other destructive buttons.
+        private void StyleSlotButton(UITK.Button b, bool destructive)
+        {
+            // Match the +/- stepper buttons that sit right below in this same
+            // section: flat ButtonBg fill, NO border, BTN_RADIUS corners,
+            // AddButtonFlash.  Earlier versions used a pill shape + a
+            // permanent accent/danger border, which is why they stood out
+            // from every other button in the menu.
+            b.style.height = 30;
+            b.style.minWidth = 56;
+            b.style.paddingLeft = 14; b.style.paddingRight = 14;
+            b.style.paddingTop = 0;   b.style.paddingBottom = 0;
+            b.style.flexShrink = 0;
+            b.style.fontSize = 12;
+            b.style.letterSpacing = 1;
+            b.style.unityFontStyleAndWeight = FontStyle.Bold;
+            b.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            b.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+            b.style.borderTopLeftRadius = BTN_RADIUS; b.style.borderTopRightRadius = BTN_RADIUS;
+            b.style.borderBottomLeftRadius = BTN_RADIUS; b.style.borderBottomRightRadius = BTN_RADIUS;
+            SetBorderWidth(b, 0f);
+            b.style.backgroundColor = new UITK.StyleColor(ButtonBg);
+            b.style.color = TextPrimary;
+            ForceUIFont(b);
+
+            if (destructive)
+            {
+                // Same neutral base as everything else; flips red only on
+                // hover so it still reads as destructive (the bind-remove "X"
+                // chips signal the same way).
+                b.RegisterCallback<UITK.PointerEnterEvent>(_ =>
+                {
+                    b.style.backgroundColor = new UITK.StyleColor(Danger);
+                    b.style.color = TextPrimary;
+                });
+                b.RegisterCallback<UITK.PointerLeaveEvent>(_ =>
+                {
+                    b.style.backgroundColor = new UITK.StyleColor(ButtonBg);
+                    b.style.color = TextPrimary;
+                });
+            }
+            else
+            {
+                // AddButtonFlash reads the ButtonBg base, so the hover/press
+                // flash toward Accent reads exactly like the steppers.
+                AddButtonFlash(b);
             }
         }
 
@@ -2136,6 +2427,154 @@ namespace MyPuckMod.UI
             return row;
         }
 
+        // ── Day/night lighting ───────────────────────────────────────────
+        // Container for the manual time-of-day slider, shown only while the
+        // MANUAL source is selected.  Rebuilt on every source change.
+        private UITK.VisualElement _dayNightSliderVE;
+
+        // Persist the source and push it to the live cycle (if the open world
+        // is up) so the sky updates the instant the chip is tapped; then show
+        // or hide the manual slider to match.
+        private void SetLightingSource(DayNightSource src)
+        {
+            OWPKeybindManager.Config.LightingSource = src;
+            OWPKeybindManager.SaveConfig();
+            DayNightCycle.Active?.RefreshFromConfig();
+            RebuildDayNightSlider();
+        }
+
+        // (Re)populate the manual-time slider container: a 0–24h scrubber when
+        // MANUAL is active, empty otherwise.  Dragging applies live so the sun
+        // visibly sweeps; commit persists to disk.
+        private void RebuildDayNightSlider()
+        {
+            if (_dayNightSliderVE == null) return;
+            _dayNightSliderVE.Clear();
+            if (OWPKeybindManager.Config.LightingSource != DayNightSource.Manual)
+                return;
+
+            _dayNightSliderVE.Add(BuildSliderRow(
+                "TIME OF DAY",
+                "Scrub the sun across the sky — left is midnight, middle is "
+              + "noon, right is the next midnight.",
+                min: 0f, max: 24f, valueFormat: "0.0",
+                getter: () => OWPKeybindManager.Config.ManualHour,
+                liveSetter: v =>
+                {
+                    // Live: update the value + sweep the sun as you drag, but
+                    // don't hit disk every pixel.
+                    OWPKeybindManager.Config.ManualHour = v;
+                    DayNightCycle.Active?.RefreshFromConfig();
+                },
+                commitSetter: v =>
+                {
+                    OWPKeybindManager.Config.ManualHour = v;
+                    DayNightCycle.Active?.RefreshFromConfig();
+                    OWPKeybindManager.SaveConfig();
+                },
+                valueFormatter: DayNightCycle.FormatHour));
+        }
+
+        // ── Generic chip-choice row ──────────────────────────────────────
+        // Same visual language as BuildPresetDropdownRow (label + description
+        // on the left, a row of pill chips on the right; the active one is
+        // highlighted) but driven by a plain (text, isActive, onSelect) tuple
+        // list so it works for any small mutually-exclusive choice without a
+        // dedicated enum binding.  Buttons are used (not DropdownField) for the
+        // same reason BuildPresetDropdownRow does: the default UITK dropdown
+        // stylesheet doesn't load in the mod context.
+        private UITK.VisualElement BuildChipChoiceRow(string label, string description,
+            params (string Text, System.Func<bool> IsActive, System.Action OnSelect)[] choices)
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 8;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 14; row.style.paddingRight = 14;
+            row.style.paddingTop  = 10; row.style.paddingBottom = 10;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 12;
+
+            var title = new UITK.Label(label);
+            title.style.fontSize = 14;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            ForceUIFont(title);
+            textCol.Add(title);
+
+            var desc = new UITK.Label(description);
+            desc.style.fontSize = 11;
+            desc.style.color = TextMuted;
+            desc.style.marginTop = 2;
+            desc.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(desc);
+            textCol.Add(desc);
+
+            row.Add(textCol);
+
+            var chips = new UITK.VisualElement();
+            chips.style.flexDirection = UITK.FlexDirection.Row;
+            chips.style.alignItems = UITK.Align.Center;
+            chips.style.justifyContent = UITK.Justify.FlexEnd;
+            chips.style.flexShrink = 0;
+
+            var buttons = new List<(UITK.Button Btn, System.Func<bool> IsActive)>();
+
+            void RefreshChipStyles()
+            {
+                foreach (var entry in buttons)
+                {
+                    bool on = entry.IsActive();
+                    entry.Btn.style.backgroundColor = new UITK.StyleColor(on ? AccentDim : ButtonBg);
+                    entry.Btn.style.color = on ? TextPrimary : TextMuted;
+                    SetBorderColor(entry.Btn, on ? Accent : PanelBorder);
+                }
+            }
+
+            foreach (var choice in choices)
+            {
+                var b = new UITK.Button() { text = choice.Text };
+                b.style.height = 32;
+                b.style.minWidth = 64;
+                b.style.paddingLeft = 12; b.style.paddingRight = 12;
+                b.style.paddingTop = 0;   b.style.paddingBottom = 0;
+                b.style.marginLeft = 6;
+                b.style.fontSize = 12;
+                b.style.letterSpacing = 2;
+                b.style.unityFontStyleAndWeight = FontStyle.Bold;
+                b.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+                b.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+                b.style.borderTopLeftRadius = 16; b.style.borderTopRightRadius = 16;
+                b.style.borderBottomLeftRadius = 16; b.style.borderBottomRightRadius = 16;
+                SetBorderWidth(b, 1f);
+                ForceUIFont(b);
+                AddButtonFlash(b);
+
+                var sel = choice.OnSelect;
+                var act = choice.IsActive;
+                b.clicked += () =>
+                {
+                    if (act()) return;   // already selected — no-op
+                    sel();
+                    RefreshChipStyles();
+                };
+
+                buttons.Add((b, choice.IsActive));
+                chips.Add(b);
+            }
+
+            RefreshChipStyles();
+            row.Add(chips);
+            return row;
+        }
+
         // Reusable bool toggle row — label + description on the left, a
         // tap-to-flip indicator on the right that re-styles based on state.
         private UITK.VisualElement BuildToggleRow(string label, string description,
@@ -2221,7 +2660,8 @@ namespace MyPuckMod.UI
         // setters that hit disk (SaveConfig) don't run on every pixel.
         private UITK.VisualElement BuildSliderRow(string label, string description,
             float min, float max, string valueFormat,
-            System.Func<float> getter, System.Action<float> liveSetter, System.Action<float> commitSetter)
+            System.Func<float> getter, System.Action<float> liveSetter, System.Action<float> commitSetter,
+            System.Func<float, string> valueFormatter = null)
         {
             var row = new UITK.VisualElement();
             row.style.flexDirection = UITK.FlexDirection.Row;
@@ -2314,7 +2754,9 @@ namespace MyPuckMod.UI
                 // drift past the track edge.
                 float thumbLeft = Mathf.Clamp(fillPx - THUMB_W * 0.5f, 0f, TRACK_W - THUMB_W);
                 thumb.style.left = thumbLeft;
-                valueLabel.text = v.ToString(valueFormat, System.Globalization.CultureInfo.InvariantCulture);
+                valueLabel.text = valueFormatter != null
+                    ? valueFormatter(v)
+                    : v.ToString(valueFormat, System.Globalization.CultureInfo.InvariantCulture);
             }
             Render(getter());
 
@@ -3270,14 +3712,13 @@ namespace MyPuckMod.UI
             return row;
         }
 
-        // ── Skeeball mode picker (PvP / Co-op) ─────────────────────────
-        // PvP rotates players with a 10s shot clock per turn; Co-op
-        // sums every player's score into one team total.  Solo
-        // (1-player) ignores the choice — the round always falls
-        // through to the time-based personal-best path.  Same modal
-        // pattern as the darts / time-trial pickers; sends
-        // `/skeeball host <mode>` so the server can lock the rule
-        // set into the lobby state.
+        // ── Skeeball mode picker (6 / 9 / 16 balls) ───────────────────
+        // All modes are turn-based PvP with a 10s shot clock per turn;
+        // mode just picks how many balls each player gets (6 / 9 / 16).
+        // Solo (1-player) uses the chosen ball count but skips the
+        // win/loss framing.  Same modal pattern as the darts /
+        // time-trial pickers; sends `/skeeball host <count>` so the
+        // server can lock the count into the lobby state.
         private UITK.VisualElement _skeeballModePickerBackdrop;
         private UITK.VisualElement _skeeballModePickerPanel;
 
@@ -3336,7 +3777,7 @@ namespace MyPuckMod.UI
             ForceUIFont(title);
             _skeeballModePickerPanel.Add(title);
 
-            var blurb = new UITK.Label("Pick how multi-player runs. Solo always plays time-based regardless.");
+            var blurb = new UITK.Label("Pick how many balls each player gets. All modes are turn-based PvP with a 10s shot clock.");
             blurb.style.fontSize = 11;
             blurb.style.color = TextMuted;
             blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
@@ -3345,15 +3786,17 @@ namespace MyPuckMod.UI
             _skeeballModePickerPanel.Add(blurb);
 
             _skeeballModePickerPanel.Add(BuildSkeeballModeButton(
-                "PVP",
-                "Turn-based round-robin. 10s shot clock per turn. Off-turn pucks don't score. Highest individual total wins.",
-                "/skeeball host pvp", Accent, AccentDim));
+                "6 BALLS",
+                "6 shots per player. Fast round — quick best-of-six between throwers.",
+                "/skeeball host 6", Accent, AccentDim));
             _skeeballModePickerPanel.Add(BuildSkeeballModeButton(
-                "CO-OP",
-                "Everyone throws together. Scores combine into one team total. No win / lose — just chase the best run.",
-                "/skeeball host coop",
-                new Color32(120, 200, 200, 255),
-                new Color32(30, 80, 80, 255)));
+                "9 BALLS",
+                "9 shots per player. Classic round size.",
+                "/skeeball host 9", Accent, AccentDim));
+            _skeeballModePickerPanel.Add(BuildSkeeballModeButton(
+                "16 BALLS",
+                "16 shots per player. Long round — sustained focus required.",
+                "/skeeball host 16", Accent, AccentDim));
 
             var cancelRow = new UITK.VisualElement();
             cancelRow.style.flexDirection = UITK.FlexDirection.Row;
@@ -3939,8 +4382,9 @@ namespace MyPuckMod.UI
                         if (r.dartsBestDartsNoBust    > 0) parts.Add("NoBust " + r.dartsBestDartsNoBust   + "d");
                         break;
                     case "SKEEBALL DUEL":
-                        if (r.skeeballHighPvP  > 0) parts.Add("PvP "  + r.skeeballHighPvP);
-                        if (r.skeeballHighCoOp > 0) parts.Add("CoOp " + r.skeeballHighCoOp);
+                        if (r.skeeballHigh6  > 0) parts.Add("6 "  + r.skeeballHigh6);
+                        if (r.skeeballHigh9  > 0) parts.Add("9 "  + r.skeeballHigh9);
+                        if (r.skeeballHigh16 > 0) parts.Add("16 " + r.skeeballHigh16);
                         break;
                     case "TIME TRIAL":
                         if (r.timeTrialBestNormal > 0f) parts.Add("Normal " + FormatPbTime(r.timeTrialBestNormal));
@@ -3972,8 +4416,9 @@ namespace MyPuckMod.UI
                         if (lb.dtNoBustDarts    > 0) parts.Add("NoBust " + lb.dtNoBustDarts   + "d " + lb.dtNoBustName);
                         break;
                     case "SKEEBALL DUEL":
-                        if (lb.skPvPScore  > 0) parts.Add("PvP "  + lb.skPvPScore  + " " + lb.skPvPName);
-                        if (lb.skCoOpScore > 0) parts.Add("CoOp " + lb.skCoOpScore + " " + lb.skCoOpName);
+                        if (lb.sk6Score  > 0) parts.Add("6 "  + lb.sk6Score  + " " + lb.sk6Name);
+                        if (lb.sk9Score  > 0) parts.Add("9 "  + lb.sk9Score  + " " + lb.sk9Name);
+                        if (lb.sk16Score > 0) parts.Add("16 " + lb.sk16Score + " " + lb.sk16Name);
                         break;
                     case "TIME TRIAL":
                         if (lb.ttNormalSec > 0f) parts.Add("Normal " + FormatPbTime(lb.ttNormalSec) + " " + lb.ttNormalName);

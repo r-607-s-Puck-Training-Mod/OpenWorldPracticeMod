@@ -211,6 +211,44 @@ namespace MyPuckMod
         public static bool IsParticipant(ulong clientId) => _players.ContainsKey(clientId);
 
         /// <summary>
+        /// Lobby-panel LIVE-card data for a running time trial.  Returns
+        /// false when Idle.  <paramref name="scoreText"/> is a short
+        /// per-racer line ("Alice 00:45 · Bob DNF"); names are the
+        /// participants; mode is the TimeTrialMode byte.  Elapsed counts
+        /// from the GO! → Running transition (0 during the countdown).
+        /// </summary>
+        public static bool TryGetRunningSnapshot(out byte mode, out int elapsedSec,
+            out System.Collections.Generic.List<string> names, out string scoreText)
+        {
+            mode = (byte)_mode; elapsedSec = 0; names = null; scoreText = null;
+            if (_state == GlobalState.Idle) return false;
+            float now = Time.time;
+            elapsedSec = _runningStartedAtAbs > 0f
+                ? Mathf.Max(0, Mathf.FloorToInt(now - _runningStartedAtAbs)) : 0;
+            names = new System.Collections.Generic.List<string>(_players.Count);
+            var parts = new System.Collections.Generic.List<string>(_players.Count);
+            foreach (var e in _players.Values)
+            {
+                names.Add(e.Name);
+                string status;
+                if (e.State == PlayerState.DNF)              status = "DNF";
+                else if (e.State == PlayerState.NotStarted)  status = "--:--";
+                else
+                {
+                    int t = Mathf.Max(0, Mathf.FloorToInt(e.Elapsed(now)));
+                    status = (t / 60).ToString("D2") + ":" + (t % 60).ToString("D2");
+                    // "DONE" suffix marks a finished racer (their clock is
+                    // frozen).  Plain ASCII — the lobby card font's glyph
+                    // coverage for symbols like ✓ isn't guaranteed.
+                    if (e.State == PlayerState.Finished) status += " DONE";
+                }
+                parts.Add(e.Name + " " + status);
+            }
+            scoreText = string.Join(" · ", parts);
+            return true;
+        }
+
+        /// <summary>
         /// Puck-shield collector: while the trial is in Countdown or
         /// Running, add every still-racing participant so their puck is
         /// made untouchable by other players' bodies + sticks (see

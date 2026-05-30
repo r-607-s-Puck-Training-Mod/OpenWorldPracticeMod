@@ -31,6 +31,16 @@ namespace MyPuckMod.UI
         private UITK.VisualElement _lobbyList;      // scrollview content host
         private bool               _lobbyPanelExpanded;
 
+        // Live-card dynamic labels, keyed by activity kind.  Populated by
+        // BuildRunningActivityRow and updated IN PLACE by
+        // RefreshRunningActivityDetail so the ~1s running-activity
+        // broadcast refreshes elapsed / score / players without a full
+        // _lobbyList rebuild (which would reset the ScrollView offset).
+        private readonly Dictionary<LobbyKind, UITK.Label> _runningElapsedLabels = new Dictionary<LobbyKind, UITK.Label>();
+        private readonly Dictionary<LobbyKind, UITK.Label> _runningScoreLabels   = new Dictionary<LobbyKind, UITK.Label>();
+        private readonly Dictionary<LobbyKind, UITK.Label> _runningPlayersLabels = new Dictionary<LobbyKind, UITK.Label>();
+        private readonly Dictionary<LobbyKind, UITK.Label> _runningModeLabels    = new Dictionary<LobbyKind, UITK.Label>();
+
         // ── Invite popup (sibling of darts challenge popup) ─────────
         private UITK.VisualElement _lobbyInvitePopup;
         private UITK.Label         _lobbyInviteLabel;
@@ -96,6 +106,19 @@ namespace MyPuckMod.UI
             OpenWorldNetworkSync.OnActiveActivityChanged += RefreshLobbyUI;
             OpenWorldNetworkSync.OnActiveActivityChanged -= RefreshQueuePrompt;
             OpenWorldNetworkSync.OnActiveActivityChanged += RefreshQueuePrompt;
+
+            // Admin status can arrive via CMM after the panel is built —
+            // rebuild so the running-activity CANCEL button (admin-only)
+            // appears / disappears the moment it flips.
+            OpenWorldNetworkSync.OnLocalAdminChanged -= RefreshLobbyUI;
+            OpenWorldNetworkSync.OnLocalAdminChanged += RefreshLobbyUI;
+
+            // Running-activity detail (players / mode / score / elapsed)
+            // arrives ~1s while a match runs.  Update the LIVE cards in
+            // place rather than rebuilding the list, so a live match
+            // doesn't reset the player's scroll position every second.
+            OpenWorldNetworkSync.OnRunningActivitiesChanged -= RefreshRunningActivityDetail;
+            OpenWorldNetworkSync.OnRunningActivitiesChanged += RefreshRunningActivityDetail;
 
             RefreshLobbyUI();
             RefreshQueuePrompt();
@@ -199,10 +222,24 @@ namespace MyPuckMod.UI
                 verticalScrollerVisibility   = UITK.ScrollerVisibility.Auto,
                 horizontalScrollerVisibility = UITK.ScrollerVisibility.Hidden
             };
-            scroll.style.flexGrow = 1;
+            // Bound the ScrollView to the panel's leftover height so it
+            // actually SCROLLS when there are many open / queued / live
+            // rows.  With an auto flex-basis the ScrollView would resolve
+            // to its full content height and merely get clipped by the
+            // panel's maxHeight — no scrollbar, rows lost off the bottom.
+            // flexBasis:0 + flexGrow:1 + flexShrink:1 + minHeight:0 make
+            // it fill the space between the header and footer and scroll
+            // its overflow instead.
+            scroll.style.flexGrow   = 1;
+            scroll.style.flexShrink = 1;
+            scroll.style.flexBasis  = 0;
+            scroll.style.minHeight  = 0;
             _lobbyPanel.Add(scroll);
 
             _lobbyList = new UITK.VisualElement();
+            // Content host must not stretch — it sizes to its children so
+            // the ScrollView sees real overflow to scroll.
+            _lobbyList.style.flexShrink = 0;
             scroll.Add(_lobbyList);
 
             // Footer help text — explains the "open" buttons on the
@@ -292,21 +329,32 @@ namespace MyPuckMod.UI
 
             if (_lobbyList == null) return;
             _lobbyList.Clear();
+            // Cards are recreated below — drop the stale in-place label
+            // handles so RefreshRunningActivityDetail rebinds to the new
+            // ones (and detects structural changes correctly).
+            _runningElapsedLabels.Clear();
+            _runningScoreLabels.Clear();
+            _runningPlayersLabels.Clear();
+            _runningModeLabels.Clear();
 
             var snaps = OpenWorldNetworkSync.LobbySnapshots;
             int openCount = snaps != null ? snaps.Length : 0;
             byte runningMask = OpenWorldNetworkSync.ActiveActivityMask;
             bool anyRunning = runningMask != OpenWorldNetworkSync.ActiveActivityNone;
 
+            // Tab label tracks only the OPEN-lobby count — it deliberately
+            // does NOT flip to "LIVE" when a game is running.  A running
+            // activity still gets its own LIVE card inside the panel, but
+            // the pull-out tab stays "LOBBIES" / "LOBBY N" so the strip
+            // reads consistently whether or not a match is in progress.
             if (_lobbyTabLabel != null)
-                _lobbyTabLabel.text = anyRunning ? "LIVE"
-                    : (openCount > 0 ? ("LOBBY " + openCount) : "LOBBIES");
+                _lobbyTabLabel.text = openCount > 0 ? ("LOBBY " + openCount) : "LOBBIES";
 
             // One LIVE row per running activity — bits of the mask map
             // 1:1 to LobbyKind enum values (DartsDuel=0, SkeeballDuel=1,
             // CurlingDuel=2, TimeTrial=3).  Concurrent kinds each get
-            // their own CANCEL row so any participant / admin can stop
-            // the right one.
+            // their own card (with an admin-only CANCEL) so the right one
+            // can be stopped.
             if (anyRunning)
             {
                 for (int b = 0; b < 8; b++)
@@ -336,9 +384,11 @@ namespace MyPuckMod.UI
             }
         }
 
-        // Top-of-list card shown while an activity is RUNNING.  Anyone
-        // can click CANCEL — the server gates the cancel to participants
-        // / admins (TimeTrial.Cancel does the check itself).
+        // Top-of-list card shown while an activity is RUNNING.  The CANCEL
+        // button is admin-only (see below) — participants can still stop
+        // their own match via the in-world prompt / chat command, but the
+        // side-panel cancel is reserved for admins so a bystander can't
+        // kill a match they aren't in.
         private UITK.VisualElement BuildRunningActivityRow(byte kindByte)
         {
             LobbyKind kind = (LobbyKind)kindByte;
@@ -367,7 +417,10 @@ namespace MyPuckMod.UI
             ForceUIFont(live);
             headerRow.Add(live);
 
-            var title = new UITK.Label(kind.DisplayName().ToUpper() + " IN PROGRESS");
+            // "● LIVE" already conveys "in progress", so the title is just
+            // the activity name — keeps room on the 255px panel for the
+            // elapsed clock on the right without wrapping.
+            var title = new UITK.Label(kind.DisplayName().ToUpper());
             title.style.color = TextPrimary;
             title.style.fontSize = 12;
             title.style.unityFontStyleAndWeight = FontStyle.Bold;
@@ -376,18 +429,165 @@ namespace MyPuckMod.UI
             ForceUIFont(title);
             headerRow.Add(title);
 
+            // Pull the rich detail (players / mode / score / elapsed) for
+            // this kind, if it's arrived yet.  Cards are built off the
+            // ActiveActivityMask which may land a beat before the detail
+            // broadcast, so hasDetail gates the fields that would otherwise
+            // render a misleading DEFAULT (mode byte 0 is a *valid* value —
+            // DoubleOut / PvP / Normal — so we must not show it until the
+            // real mode arrives).  The first RefreshRunningActivityDetail
+            // in-place update fills everything in.
+            bool hasDetail = TryGetRunningDetail(kind, out var detail);
+
+            // Elapsed clock — right side of the header.
+            var elapsed = new UITK.Label(hasDetail ? FormatElapsed(detail.ElapsedSec) : "");
+            elapsed.style.color = TextDim;
+            elapsed.style.fontSize = 11;
+            elapsed.style.unityFontStyleAndWeight = FontStyle.Bold;
+            ForceUIFont(elapsed);
+            headerRow.Add(elapsed);
+            _runningElapsedLabels[kind] = elapsed;
+
             card.Add(headerRow);
 
-            var actionRow = new UITK.VisualElement();
-            actionRow.style.flexDirection = UITK.FlexDirection.Row;
-            actionRow.style.marginTop = 6;
+            // Mode badge (Darts / Skeeball / TimeTrial; empty for Curling).
+            // Always created + tracked so RefreshRunningActivityDetail can
+            // set it once the real mode byte arrives — without this it
+            // would freeze on the default-0 mode shown at build time.
+            var modeLabel = new UITK.Label();
+            modeLabel.style.color = Accent;
+            modeLabel.style.fontSize = 10;
+            modeLabel.style.letterSpacing = 2;
+            modeLabel.style.marginBottom = 2;
+            ForceUIFont(modeLabel);
+            ApplyRunningModeLabel(modeLabel, kind, detail.Mode, hasDetail);
+            card.Add(modeLabel);
+            _runningModeLabels[kind] = modeLabel;
 
-            AddLobbyAction(actionRow, "CANCEL",
-                Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
-                () => CancelRunningActivity(kind));
+            // Players line.
+            var players = new UITK.Label(FormatPlayers(detail.PlayerNames));
+            players.style.color = TextDim;
+            players.style.fontSize = 11;
+            players.style.whiteSpace = UITK.WhiteSpace.Normal;
+            players.style.marginBottom = 2;
+            ForceUIFont(players);
+            card.Add(players);
+            _runningPlayersLabels[kind] = players;
 
-            card.Add(actionRow);
+            // Live standings line.
+            var score = new UITK.Label(detail.ScoreText ?? "");
+            score.style.color = TextPrimary;
+            score.style.fontSize = 11;
+            score.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(score);
+            card.Add(score);
+            _runningScoreLabels[kind] = score;
+
+            // CANCEL only renders for admins.  Non-admins (including the
+            // participants themselves) just see the LIVE status — they
+            // stop the match from the in-world queue prompt instead.
+            if (OpenWorldNetworkSync.IsLocalAdmin)
+            {
+                var actionRow = new UITK.VisualElement();
+                actionRow.style.flexDirection = UITK.FlexDirection.Row;
+                actionRow.style.marginTop = 6;
+
+                AddLobbyAction(actionRow, "CANCEL",
+                    Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
+                    () => CancelRunningActivity(kind));
+
+                card.Add(actionRow);
+            }
             return card;
+        }
+
+        /// <summary>
+        /// In-place update of the LIVE cards' dynamic labels (elapsed,
+        /// players, standings) from the latest running-activity broadcast.
+        /// Avoids a full _lobbyList rebuild so a live match doesn't reset
+        /// the scroll position every ~1s.  Falls back to a full rebuild
+        /// only when the SET of running kinds changed (a match started or
+        /// ended), which alters the card structure.
+        /// </summary>
+        private void RefreshRunningActivityDetail()
+        {
+            if (_lobbyList == null) return;
+            var rows = OpenWorldNetworkSync.RunningActivities
+                       ?? System.Array.Empty<OpenWorldNetworkSync.RunningActivitySnapshot>();
+
+            // Structural check: if the detail rows don't line up 1:1 with
+            // the cards we built, the running-kind set changed — rebuild.
+            bool structuralMismatch = rows.Length != _runningElapsedLabels.Count;
+            if (!structuralMismatch)
+            {
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    if (!_runningElapsedLabels.ContainsKey((LobbyKind)rows[i].Kind))
+                    {
+                        structuralMismatch = true;
+                        break;
+                    }
+                }
+            }
+            if (structuralMismatch) { RefreshLobbyUI(); return; }
+
+            for (int i = 0; i < rows.Length; i++)
+            {
+                var r = rows[i];
+                var kind = (LobbyKind)r.Kind;
+                if (_runningElapsedLabels.TryGetValue(kind, out var el)) el.text = FormatElapsed(r.ElapsedSec);
+                if (_runningPlayersLabels.TryGetValue(kind, out var pl)) pl.text = FormatPlayers(r.PlayerNames);
+                if (_runningScoreLabels.TryGetValue(kind, out var sl))   sl.text = r.ScoreText ?? "";
+                if (_runningModeLabels.TryGetValue(kind, out var ml))    ApplyRunningModeLabel(ml, kind, r.Mode, true);
+            }
+        }
+
+        // Set a running card's MODE line text + visibility.  Hidden when
+        // no detail has arrived yet (hasDetail false) or the kind has no
+        // mode picker (Curling → DescribeMode null), so we never flash a
+        // misleading default-mode label.
+        private static void ApplyRunningModeLabel(UITK.Label ml, LobbyKind kind, byte mode, bool hasDetail)
+        {
+            string m = hasDetail ? ActivityLobby.DescribeMode(kind, mode) : null;
+            if (string.IsNullOrEmpty(m))
+            {
+                ml.text = "";
+                ml.style.display = UITK.DisplayStyle.None;
+            }
+            else
+            {
+                ml.text = "MODE: " + m.ToUpper();
+                ml.style.display = UITK.DisplayStyle.Flex;
+            }
+        }
+
+        // Find the running-activity detail row for a kind.  Returns a
+        // zeroed snapshot (and false) when none has arrived yet, so
+        // callers can render empty defaults without null checks.
+        private static bool TryGetRunningDetail(LobbyKind kind, out OpenWorldNetworkSync.RunningActivitySnapshot detail)
+        {
+            var rows = OpenWorldNetworkSync.RunningActivities;
+            if (rows != null)
+            {
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    if (rows[i].Kind == (byte)kind) { detail = rows[i]; return true; }
+                }
+            }
+            detail = default;
+            return false;
+        }
+
+        private static string FormatElapsed(int sec)
+        {
+            if (sec < 0) sec = 0;
+            return (sec / 60).ToString("D2") + ":" + (sec % 60).ToString("D2");
+        }
+
+        private static string FormatPlayers(string[] names)
+        {
+            if (names == null || names.Length == 0) return "";
+            return (names.Length == 1 ? "Player: " : "Players: ") + string.Join(", ", names);
         }
 
         private void CancelRunningActivity(LobbyKind kind)

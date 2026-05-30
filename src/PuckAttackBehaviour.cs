@@ -516,6 +516,14 @@ namespace MyPuckMod
                 // VideoPlayer converges on the same timestamp.  Cheap
                 // throttle; no-op while ServerOpenWorldActive is false.
                 OpenWorldNetworkSync.TickTheatreSyncBroadcast();
+                // Periodic day/night clock rebroadcast (~2 min) so clients'
+                // "server time" lighting tracks the host across midnight
+                // rollover + long sessions; no-op while inactive.
+                OpenWorldNetworkSync.TickServerTimeBroadcast();
+                // Re-broadcast the lobby panel's LIVE-card detail (~1s)
+                // while any activity is running so the elapsed clock +
+                // live standings stay fresh; goes quiet when idle.
+                OpenWorldNetworkSync.TickRunningActivityBroadcast();
                 // Treat any team-None / spectator-cam / no-body player
                 // as if they had disconnected — they can't meaningfully
                 // participate in a duel / trial anyway, and leaving them
@@ -669,6 +677,13 @@ namespace MyPuckMod
             {
                 var buf = OpenWorldNetworkSync.PendingLobbySnapshots.Dequeue();
                 OpenWorldNetworkSync.ApplyLobbySnapshotMainThread(buf);
+            }
+
+            // Running-activity LIVE-card detail — same main-thread deferral.
+            while (OpenWorldNetworkSync.PendingRunningActivities.Count > 0)
+            {
+                var buf = OpenWorldNetworkSync.PendingRunningActivities.Dequeue();
+                OpenWorldNetworkSync.ApplyRunningActivitiesMainThread(buf);
             }
 
             // Drain config-preset broadcasts on the main thread — Transform

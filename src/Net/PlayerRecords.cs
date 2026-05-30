@@ -14,8 +14,9 @@ namespace MyPuckMod.Net
         // wrapper bug we hit earlier on PlayerRecordsFile.
         public string ttNormalName    = "";  public float ttNormalSec     = -1f;
         public string ttHardName      = "";  public float ttHardSec       = -1f;
-        public string skPvPName       = "";  public int   skPvPScore      = -1;
-        public string skCoOpName      = "";  public int   skCoOpScore     = -1;
+        public string sk6Name         = "";  public int   sk6Score        = -1;
+        public string sk9Name         = "";  public int   sk9Score        = -1;
+        public string sk16Name        = "";  public int   sk16Score       = -1;
         public string tgEasyName      = "";  public int   tgEasyHits      = -1;
         public string tgMedName       = "";  public int   tgMedHits       = -1;
         public string tgHardName      = "";  public int   tgHardHits      = -1;
@@ -35,11 +36,12 @@ namespace MyPuckMod.Net
         public float timeTrialBestNormal = -1f;
         public float timeTrialBestHard   = -1f;
 
-        // Skeeball — highest single-round score.
-        // PvP: individual score.  CoOp: best TEAM total the player participated
-        // in (every co-op participant gets the same number stored).
-        public int skeeballHighPvP  = -1;
-        public int skeeballHighCoOp = -1;
+        // Skeeball — highest single-round individual score, partitioned
+        // by mode (6 / 9 / 16 balls).  All modes are PvP turn-based;
+        // each player only records their own score (no team total).
+        public int skeeballHigh6  = -1;
+        public int skeeballHigh9  = -1;
+        public int skeeballHigh16 = -1;
 
         // MovingTarget — max hits in a single session, per variant.
         public int targetEasyMaxHits = -1;
@@ -436,13 +438,18 @@ namespace MyPuckMod.Net
             var rec = GetOrCreate(steamId, name);
 
             bool improved = false;
-            if (mode == SkeeballGameMode.CoOp)
+            switch (mode)
             {
-                if (score > rec.skeeballHighCoOp) { rec.skeeballHighCoOp = score; improved = true; }
-            }
-            else
-            {
-                if (score > rec.skeeballHighPvP) { rec.skeeballHighPvP = score; improved = true; }
+                case SkeeballGameMode.Balls6:
+                    if (score > rec.skeeballHigh6)  { rec.skeeballHigh6  = score; improved = true; }
+                    break;
+                case SkeeballGameMode.Balls16:
+                    if (score > rec.skeeballHigh16) { rec.skeeballHigh16 = score; improved = true; }
+                    break;
+                case SkeeballGameMode.Balls9:
+                default:
+                    if (score > rec.skeeballHigh9)  { rec.skeeballHigh9  = score; improved = true; }
+                    break;
             }
             if (improved) PersistAndSync(clientId, rec);
         }
@@ -534,9 +541,10 @@ namespace MyPuckMod.Net
                 if (r.timeTrialBestHard   > 0f && (lb.ttHardSec   < 0f || r.timeTrialBestHard   < lb.ttHardSec))
                 { lb.ttHardSec   = r.timeTrialBestHard;   lb.ttHardName   = nm; }
 
-                // Skeeball — higher is better.
-                if (r.skeeballHighPvP  > lb.skPvPScore)  { lb.skPvPScore  = r.skeeballHighPvP;  lb.skPvPName  = nm; }
-                if (r.skeeballHighCoOp > lb.skCoOpScore) { lb.skCoOpScore = r.skeeballHighCoOp; lb.skCoOpName = nm; }
+                // Skeeball — higher is better, partitioned by ball count.
+                if (r.skeeballHigh6  > lb.sk6Score)  { lb.sk6Score  = r.skeeballHigh6;  lb.sk6Name  = nm; }
+                if (r.skeeballHigh9  > lb.sk9Score)  { lb.sk9Score  = r.skeeballHigh9;  lb.sk9Name  = nm; }
+                if (r.skeeballHigh16 > lb.sk16Score) { lb.sk16Score = r.skeeballHigh16; lb.sk16Name = nm; }
 
                 // Target — higher is better.
                 if (r.targetEasyMaxHits > lb.tgEasyHits) { lb.tgEasyHits = r.targetEasyMaxHits; lb.tgEasyName = nm; }
@@ -663,8 +671,15 @@ namespace MyPuckMod.Net
             }
             if (upper.Contains("SKEEBALL"))
             {
-                if (_mine.skeeballHighPvP <= 0) return "";
-                return " · PB " + _mine.skeeballHighPvP;
+                // PB is the best across all three ball-count modes
+                // since the player's looking at the SKEEBALL lobby
+                // header, not a specific mode card.
+                int best = -1;
+                if (_mine.skeeballHigh6  > best) best = _mine.skeeballHigh6;
+                if (_mine.skeeballHigh9  > best) best = _mine.skeeballHigh9;
+                if (_mine.skeeballHigh16 > best) best = _mine.skeeballHigh16;
+                if (best <= 0) return "";
+                return " · PB " + best;
             }
             if (upper.Contains("TARGET"))
             {

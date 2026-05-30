@@ -380,10 +380,10 @@ namespace MyPuckMod
         /// Fix: instantiate a hidden server-side copy of platformnc,
         /// keep it inert (renderers disabled, rigidbodies stripped),
         /// and add a convex trigger MeshCollider + SkeeballZone
-        /// component to any GameObject whose material name maps to a
-        /// point value.  Every non-zone GameObject in the instance
-        /// stays untouched — platformnc has no colliders by design, so
-        /// it adds no physics noise.
+        /// component to any GameObject whose NAME maps to a point
+        /// value (pink / blue / green or 1000 / 5000 / 10000).  Every
+        /// non-zone GameObject stays untouched — platformnc has no
+        /// colliders by design, so it adds no physics noise.
         /// </summary>
         private void SpawnSkeeballZonesServer()
         {
@@ -421,153 +421,76 @@ namespace MyPuckMod
                 Debug.Log("[OWP] Skeeball: stripped " + strippedColliders
                           + " pre-existing collider(s) from server-side platformnc copy.");
 
-            // Walk all candidates first (we want to log even mesh-less
-            // ones so the user can spot misauthored zones), then apply
-            // the trigger setup.  Enumerating Renderers twice is cheap
-            // for a hierarchy this small.
-            //
-            // Matching policy:
-            //   1. GameObject name (PRIMARY) — most reliable signal
-            //      because the user owns the hierarchy.  A board parent
-            //      called "ScoringBoard" with children "Pink", "Blue",
-            //      "Green" Just Works.
-            //   2. ALL sharedMaterials of the Renderer (FALLBACK) — for
-            //      hierarchies that name everything generically but
-            //      use named materials.  Multi-material meshes are
-            //      common, so we check the whole list rather than just
-            //      sharedMaterial[0] which previously caused "all zones
-            //      score 10000" when a parent Renderer's first material
-            //      happened to be the green one.
-            //   3. Bounds-size cap — skip any Renderer whose mesh extends
-            //      beyond 8 m on a horizontal axis.  Stops a board-wide
-            //      "Painted" parent Renderer from being wired as a giant
-            //      single zone that swallows every puck entry.
+            // Matching policy: GameObject name only.  Each scoring
+            // disc is its own GameObject (e.g. "Pink", "Blue", "Green"
+            // or "1000" / "5000" / "10000") with its own MeshFilter /
+            // Renderer.  A board parent called "ScoringBoard" with
+            // properly-named children Just Works.  Material-name
+            // fallback and multi-material submesh extraction were
+            // removed once the bundle shipped with separated discs —
+            // a Renderer whose GameObject name doesn't match a
+            // scoring keyword is silently ignored.
             int zonesWired = 0;
             int candidates = 0;
             int iceLayer = LayerMask.NameToLayer("Ice");
-            // NOTE: no per-colour cap.  The artist authored MULTIPLE zones
-            // per colour into platformnc (2x 10000, 3x 5000, 1x 1000 discs
-            // across the board); rejecting later matches would leave only
-            // one disc per colour wired and the rest of the board silently
-            // dead.  The oversized-parent guard (8 m bounds) below still
-            // filters whole-board renderers from being wired as one giant
-            // trigger, and the multi-material submesh path splits a
-            // shared-material submesh into per-disc connected components.
+            // Detection: GameObject name first, then single-scoring-
+            // material on the renderer.  Multi-scoring-material
+            // renderers are SKIPPED (whichever material won would
+            // wire the wrong bounds).
+            //
+            // Per-disc geometry: the asset ships with multiple
+            // disconnected discs welded into a single mesh per
+            // material (so e.g. the 10000 mesh holds BOTH green
+            // discs).  ExtractDiscComponentsAndWire splits that mesh
+            // into one convex trigger per disc by running union-find
+            // on shared vertex indices — works ONLY if the mesh is
+            // Read/Write enabled in import settings.  When it isn't,
+            // we fall back to wiring the whole mesh as one trigger
+            // (the merged-bounds problem) with a loud warning so the
+            // import flag can be flipped.
             foreach (var rend in obj.GetComponentsInChildren<Renderer>(true))
             {
                 if (rend == null) continue;
-
-                // 1) GameObject-name match wins (most reliable signal
-                //    because the user names the hierarchy).
                 int points = SkeeballZone.PointsForName(rend.gameObject.name);
-
-                // 2) Fall back to scanning all the renderer's materials.
-                //    When the material list contains MORE THAN ONE
-                //    matching scoring material, the renderer is a
-                //    multi-material parent (the whole board mesh with
-                //    [pink, blue, green] sub-materials).  Rather than
-                //    skip it (which would leave no zones at all when
-                //    the artist authored a single combined mesh —
-                //    confirmed by user's "skeeball logic" Renderer in
-                //    the log), split it into per-submesh triggers via
-                //    ExtractAndWireSubmeshZones below.
                 if (points == 0)
                 {
                     var mats = rend.sharedMaterials;
                     if (mats == null) continue;
-                    int matchingMats = 0;
+                    int hits = 0;
+                    int onlyPts = 0;
                     for (int i = 0; i < mats.Length; i++)
                     {
                         if (mats[i] == null) continue;
                         int p = SkeeballZone.PointsForName(mats[i].name);
                         if (p == 0) continue;
-                        matchingMats++;
-                        if (points == 0) points = p;
+                        onlyPts = p;
+                        hits++;
                     }
-                    if (matchingMats > 1)
+                    if (hits > 1)
                     {
-                        int extracted = ExtractAndWireSubmeshZones(rend, mats, iceLayer);
-                        zonesWired += extracted;
-                        candidates += matchingMats;
-                        if (extracted == 0)
-                        {
-                            Debug.LogWarning("[OWP] Skeeball: multi-material parent '"
-                                             + rend.name + "' had " + matchingMats
-                                             + " scoring materials but no submeshes could be extracted "
-                                             + "(submesh count mismatch or mesh not readable?).");
-                        }
+                        Debug.LogWarning("[OWP] Skeeball: renderer '" + rend.name
+                                         + "' has " + hits + " scoring materials — "
+                                         + "SKIPPED.  Authored materials must be one per "
+                                         + "renderer (split discs by material into separate "
+                                         + "renderers).");
                         continue;
                     }
+                    if (hits == 1) points = onlyPts;
                 }
                 if (points == 0) continue;
-
-                // 3) Reject oversized parent renderers — a real scoring
-                //    zone is a small disc / patch, not the whole board.
-                Vector3 size = rend.bounds.size;
-                if (size.x > 8f || size.z > 8f)
-                {
-                    Debug.LogWarning("[OWP] Skeeball: skipping oversized Renderer '"
-                                     + rend.name + "' (size " + size + ") that matched "
-                                     + points + " — probably a board parent, not a zone.");
-                    continue;
-                }
                 candidates++;
 
-                var mf = rend.GetComponent<MeshFilter>();
-                if (mf == null || mf.sharedMesh == null)
-                {
-                    Debug.LogWarning("[OWP] Skeeball zone '" + rend.sharedMaterial.name
-                                     + "' on '" + rend.name + "' has no MeshFilter / mesh — skipped.");
-                    continue;
-                }
-
-                // Replace any pre-existing collider with a convex
-                // trigger MeshCollider sourced from the same mesh.
-                // Convex is mandatory: Unity disallows non-convex
-                // MeshCollider triggers.
-                foreach (var existing in rend.GetComponents<Collider>())
-                    if (existing != null) Destroy(existing);
-                var mc = rend.gameObject.AddComponent<MeshCollider>();
-                try
-                {
-                    mc.convex     = true;
-                    mc.sharedMesh = mf.sharedMesh;
-                    mc.isTrigger  = true;
-                }
-                catch (System.Exception ex)
-                {
-                    Debug.LogWarning("[OWP] Skeeball zone '" + rend.sharedMaterial.name
-                                     + "' MeshCollider setup failed: " + ex.Message);
-                    continue;
-                }
-
-                // Force the zone's GameObject onto the "Ice" layer.  The
-                // collision matrix between the zone's authored layer and
-                // the Puck layer may exclude trigger callbacks, which
-                // silently swallows OnTriggerEnter.  Ice is known to
-                // interact with the puck (it skates on it).  This is the
-                // same workaround SpawnTimeTrialGate's auto-trigger uses.
-                if (iceLayer >= 0) rend.gameObject.layer = iceLayer;
-
-                var zone = rend.gameObject.AddComponent<SkeeballZone>();
-                zone.Points = points;
-                zonesWired++;
-
-                string matName = rend.sharedMaterial != null ? rend.sharedMaterial.name : "(null)";
-                Debug.Log("[OWP] Skeeball zone wired — points=" + points
-                          + " go='" + rend.name + "'"
-                          + " material='" + matName + "'"
-                          + " worldPos=" + rend.transform.position
-                          + " bounds=" + mc.bounds.size
-                          + " layer=" + LayerMask.LayerToName(rend.gameObject.layer));
+                int wiredFromThisRend = ExtractDiscComponentsAndWire(rend, points, iceLayer);
+                zonesWired += wiredFromThisRend;
             }
 
             if (candidates == 0)
             {
-                Debug.LogWarning("[OWP] Skeeball: no Renderer in platformnc had a name OR material "
-                                 + "matching pink / blue / green / 1000 / 5000 / 10000 — no zones wired.  "
-                                 + "Walked " + obj.GetComponentsInChildren<Renderer>(true).Length
-                                 + " renderers.");
+                Debug.LogWarning("[OWP] Skeeball: no Renderer in platformnc matched a scoring "
+                                 + "GameObject name (pink / blue / green / 1000 / 5000 / 10000) "
+                                 + "— no zones wired.  Deep hierarchy dump follows so the "
+                                 + "asset state can be inspected:");
+                DumpPlatformncHierarchy(obj);
             }
             else
             {
@@ -577,99 +500,91 @@ namespace MyPuckMod
         }
 
         /// <summary>
-        /// Split a multi-material parent Renderer (one mesh with several
-        /// submeshes, each painted with a different scoring-zone
-        /// material) into trigger colliders.
-        ///
-        /// A single submesh often contains MULTIPLE disconnected discs
-        /// sharing one material — the artist's authored mesh has 2x
-        /// 10000-point discs, 3x 5000, and 1x 1000 wedged into three
-        /// submeshes total.  A single convex-hull collider over all of a
-        /// submesh's triangles spans the gap between disconnected discs
-        /// (and physically overlaps neighbouring colours' zones), so a
-        /// puck near the top 5000-disc would register as a hit on the
-        /// 10000-disc whose hull stretched down to meet it.
-        ///
-        /// Two collider paths, tried in order per submesh:
-        ///   1. CONVEX HULL PER CONNECTED COMPONENT (precise) — needs the
-        ///      mesh to be Read/Write enabled in its import settings.
-        ///      Union-find on shared vertex indices groups the submesh
-        ///      triangles into welded "islands" (one per visible disc);
-        ///      each island gets its own convex trigger MeshCollider.
-        ///   2. AABB BoxCollider (fallback) — uses Mesh.GetSubMesh(i)
-        ///      .bounds when Read/Write is unavailable.  Can't split
-        ///      disconnected discs (no triangle data), so it wires one
-        ///      big trigger and warns; the only fix in that case is to
-        ///      enable Read/Write on the source mesh.
-        ///
-        /// Returns the number of trigger colliders successfully wired.
+        /// Split <paramref name="rend"/>'s mesh into per-disc convex
+        /// triggers — each disconnected mesh island gets its own
+        /// MeshCollider + SkeeballZone(points).  Requires the mesh to
+        /// be Read/Write enabled in import settings; when it isn't,
+        /// the renderer is SKIPPED outright (no whole-mesh fallback)
+        /// so a merged-disc mesh can't wire false-bounds scoring.
+        /// Returns the number of triggers wired.
         /// </summary>
-        private int ExtractAndWireSubmeshZones(Renderer rend, Material[] mats, int iceLayer)
+        private static int ExtractDiscComponentsAndWire(Renderer rend, int points, int iceLayer)
         {
             var mf = rend.GetComponent<MeshFilter>();
-            if (mf == null || mf.sharedMesh == null) return 0;
-            Mesh source = mf.sharedMesh;
-            if (source.subMeshCount != mats.Length)
+            if (mf == null || mf.sharedMesh == null)
             {
-                Debug.LogWarning("[OWP] Skeeball: '" + rend.name
-                                 + "' subMeshCount=" + source.subMeshCount
-                                 + " ≠ materials=" + mats.Length
-                                 + " — can't reliably match submeshes to colours.");
+                Debug.LogWarning("[OWP] Skeeball zone '" + rend.name
+                                 + "' (" + points + " pts) has no MeshFilter / mesh — skipped.");
+                return 0;
+            }
+            Mesh source = mf.sharedMesh;
+
+            // Strip any pre-existing colliders on the renderer's GO
+            // so we can spawn fresh trigger MeshColliders cleanly.
+            foreach (var existing in rend.GetComponents<Collider>())
+                if (existing != null) Destroy(existing);
+
+            if (!source.isReadable)
+            {
+                // No triangle access → can't split.  No fallback:
+                // wiring the whole merged mesh as one trigger would
+                // produce false-bounds scoring (e.g. the 10000
+                // trigger spanning the pink area between the two
+                // green discs).  Author must either split each disc
+                // into its own GameObject in the prefab OR enable
+                // Read/Write on the mesh so the splitter below runs.
+                Debug.LogWarning("[OWP] Skeeball zone '" + rend.name
+                                 + "' (" + points + " pts) SKIPPED — mesh '" + source.name
+                                 + "' is NOT Read/Write enabled.  Either split each disc into "
+                                 + "its own GameObject (one mesh per disc) OR enable Read/Write "
+                                 + "on the mesh import settings + rebuild the bundle.");
                 return 0;
             }
 
-            bool readable = source.isReadable;
-            Vector3[] srcVerts = readable ? source.vertices : null;
-            int wired = 0;
-            for (int i = 0; i < mats.Length; i++)
+            // Read/Write IS enabled — split into connected components.
+            int[] tris      = source.triangles;
+            Vector3[] verts = source.vertices;
+            if (tris == null || tris.Length < 3 || verts == null || verts.Length == 0)
             {
-                if (mats[i] == null) continue;
-                int points = SkeeballZone.PointsForName(mats[i].name);
-                if (points == 0) continue;
+                Debug.LogWarning("[OWP] Skeeball zone '" + rend.name
+                                 + "' mesh '" + source.name + "' has no triangles — skipped.");
+                return 0;
+            }
+            var components = SplitTrianglesIntoComponents(tris);
+            if (components.Count == 0) return 0;
 
-                if (readable)
-                {
-                    int[] subTris = source.GetTriangles(i);
-                    if (subTris == null || subTris.Length < 3) continue;
-
-                    var components = SplitTrianglesIntoComponents(subTris);
-                    int compIndex = 0;
-                    foreach (int[] compTris in components)
-                    {
-                        if (WireConvexComponent(rend, source.name, srcVerts, compTris,
-                                                points, i, compIndex, iceLayer))
-                            wired++;
-                        compIndex++;
-                    }
-                    if (components.Count > 1)
-                    {
-                        Debug.Log("[OWP] Skeeball: submesh " + i + " ('" + rend.name
-                                  + "', " + points + " pts) split into " + components.Count
-                                  + " disconnected component(s).");
-                    }
-                }
-                else
-                {
-                    if (WireAabbFallback(rend, source, i, points, iceLayer))
-                        wired++;
-                }
+            int wired = 0;
+            int compIdx = 0;
+            foreach (int[] compTris in components)
+            {
+                if (WireConvexDiscComponent(rend, source.name, verts, compTris,
+                                            points, compIdx, iceLayer))
+                    wired++;
+                compIdx++;
+            }
+            if (components.Count > 1)
+            {
+                Debug.Log("[OWP] Skeeball: renderer '" + rend.name
+                          + "' (" + points + " pts) split into " + components.Count
+                          + " disc(s).");
             }
             return wired;
         }
 
         /// <summary>
-        /// Build a convex trigger MeshCollider from one connected
-        /// component's triangles, attach a <see cref="SkeeballZone"/>,
-        /// and parent it to <paramref name="rend"/> so it inherits the
-        /// parent's world transform (submesh verts are in parent-local
-        /// space).  Returns true on success.
+        /// Build a convex MeshCollider trigger from one disconnected
+        /// component's triangles, parented to <paramref name="rend"/>
+        /// so it inherits the world transform.  Returns true on success.
         /// </summary>
-        private bool WireConvexComponent(Renderer rend, string sourceMeshName,
-                                         Vector3[] srcVerts, int[] compTris,
-                                         int points, int submeshIdx, int compIdx, int iceLayer)
+        private static bool WireConvexDiscComponent(Renderer rend, string sourceMeshName,
+                                                    Vector3[] srcVerts, int[] compTris,
+                                                    int points, int compIdx, int iceLayer)
         {
             if (compTris == null || compTris.Length < 3) return false;
 
+            // Re-pack: build a fresh vertex list containing only the
+            // verts this component actually references, with new
+            // index mappings.
             var remap = new Dictionary<int, int>();
             var newVerts = new List<Vector3>();
             int[] newTris = new int[compTris.Length];
@@ -686,14 +601,14 @@ namespace MyPuckMod
             }
             if (newVerts.Count < 3) return false;
 
-            var zoneGo = new GameObject(rend.name + "_zone_" + points + "_c" + compIdx);
+            var zoneGo = new GameObject(rend.name + "_disc" + compIdx + "_" + points);
             zoneGo.transform.SetParent(rend.transform, worldPositionStays: false);
             zoneGo.transform.localPosition = Vector3.zero;
             zoneGo.transform.localRotation = Quaternion.identity;
             zoneGo.transform.localScale    = Vector3.one;
             if (iceLayer >= 0) zoneGo.layer = iceLayer;
 
-            var compMesh = new Mesh { name = sourceMeshName + "_sub" + submeshIdx + "_c" + compIdx };
+            var compMesh = new Mesh { name = sourceMeshName + "_disc" + compIdx };
             compMesh.vertices  = newVerts.ToArray();
             compMesh.triangles = newTris;
             compMesh.RecalculateBounds();
@@ -709,101 +624,43 @@ namespace MyPuckMod
             }
             catch (System.Exception ex)
             {
-                Debug.LogWarning("[OWP] Skeeball component MeshCollider for points=" + points
-                                 + " sub=" + submeshIdx + " comp=" + compIdx
-                                 + " failed: " + ex.Message);
+                Debug.LogWarning("[OWP] Skeeball disc collider for points=" + points
+                                 + " disc=" + compIdx + " failed: " + ex.Message);
                 Destroy(zoneGo);
                 return false;
             }
 
-            // Real scoring discs are ~0.3–2 m across.  If even a single
-            // component's hull is huge, the artist welded discs together
-            // (shared vertices at adjacent boundaries) so they all show
-            // up as one component — splitting can't help in that case.
-            const float ComponentMaxAxis = 3f;
-            if (colliderSize.x > ComponentMaxAxis || colliderSize.z > ComponentMaxAxis)
+            // Disc-size sanity check.  A real disc is ~0.3–2 m across;
+            // anything bigger means the union-find lumped multiple
+            // visually-separate discs together (probably because the
+            // author welded their vertices at the boundary).
+            const float DiscMaxAxis = 3f;
+            if (colliderSize.x > DiscMaxAxis || colliderSize.z > DiscMaxAxis)
             {
-                Debug.LogWarning("[OWP] Skeeball: component " + compIdx + " of submesh "
-                                 + submeshIdx + " ('" + rend.name + "', " + points + " pts) is "
-                                 + colliderSize + " — bigger than a single disc.  Discs of this "
-                                 + "colour are probably welded together in the source mesh; "
-                                 + "split each disc into its own island (no shared verts at the "
-                                 + "boundary) so connected-component extraction can isolate them.");
+                Debug.LogWarning("[OWP] Skeeball: disc " + compIdx + " of '" + rend.name
+                                 + "' (" + points + " pts) bounds " + colliderSize
+                                 + " — larger than expected for one disc.  Discs of this colour "
+                                 + "may share verts in the source mesh; ensure each disc is a "
+                                 + "separate island (no welded boundary vertices).");
             }
 
             var zone = zoneGo.AddComponent<SkeeballZone>();
             zone.Points = points;
 
-            Debug.Log("[OWP] Skeeball component wired — points=" + points
+            Debug.Log("[OWP] Skeeball disc wired — points=" + points
                       + " parent='" + rend.name + "'"
-                      + " sub=" + submeshIdx
-                      + " comp=" + compIdx
-                      + " kind=convex-hull"
-                      + " size=" + colliderSize
+                      + " disc=" + compIdx
+                      + " bounds=" + colliderSize
                       + " worldCenter=" + mc.bounds.center
                       + " layer=" + LayerMask.LayerToName(zoneGo.layer));
             return true;
         }
 
         /// <summary>
-        /// Mesh.GetSubMesh().bounds fallback used when the source mesh
-        /// isn't Read/Write — we can't see triangles, so disconnected
-        /// discs of the same colour all collapse into one big AABB.
-        /// Wires one BoxCollider for the whole submesh and warns loudly.
-        /// </summary>
-        private bool WireAabbFallback(Renderer rend, Mesh source, int submeshIdx,
-                                      int points, int iceLayer)
-        {
-            var sub = source.GetSubMesh(submeshIdx);
-            Bounds b = sub.bounds;
-            if (b.size.sqrMagnitude <= 1e-6f)
-            {
-                Debug.LogWarning("[OWP] Skeeball: submesh " + submeshIdx + " of '" + rend.name
-                                 + "' had no usable geometry — skipped.");
-                return false;
-            }
-
-            var zoneGo = new GameObject(rend.name + "_zone_" + points);
-            zoneGo.transform.SetParent(rend.transform, worldPositionStays: false);
-            zoneGo.transform.localPosition = Vector3.zero;
-            zoneGo.transform.localRotation = Quaternion.identity;
-            zoneGo.transform.localScale    = Vector3.one;
-            if (iceLayer >= 0) zoneGo.layer = iceLayer;
-
-            var bc = zoneGo.AddComponent<BoxCollider>();
-            bc.center    = b.center;
-            bc.size      = b.size;
-            bc.isTrigger = true;
-
-            const float ZoneMaxAxis = 3f;
-            if (b.size.x > ZoneMaxAxis || b.size.z > ZoneMaxAxis)
-            {
-                Debug.LogWarning("[OWP] Skeeball: AABB-fallback trigger for points=" + points
-                                 + " on '" + rend.name + "' (submesh " + submeshIdx
-                                 + ") is " + b.size + " — bigger than a single disc.  The submesh "
-                                 + "likely contains multiple disconnected discs sharing one "
-                                 + "material; enable Read/Write on the source mesh so the convex-"
-                                 + "hull path can split them into per-disc triggers.");
-            }
-
-            var zone = zoneGo.AddComponent<SkeeballZone>();
-            zone.Points = points;
-
-            Debug.Log("[OWP] Skeeball AABB-fallback wired — points=" + points
-                      + " parent='" + rend.name + "'"
-                      + " sub=" + submeshIdx
-                      + " size=" + b.size
-                      + " layer=" + LayerMask.LayerToName(zoneGo.layer));
-            return true;
-        }
-
-        /// <summary>
-        /// Group a submesh's triangles into connected components via
-        /// union-find on shared vertex indices.  Two triangles end up in
-        /// the same component when they share at least one vertex INDEX
-        /// (welded boundary); geometrically separate discs that don't
-        /// share verts come out as separate components.
-        ///
+        /// Union-find on shared vertex indices: triangles end up in
+        /// the same component when they share at least one vertex
+        /// index (welded boundary).  Geometrically separate discs
+        /// that don't share verts come out as separate components.
         /// Returns one int[] of triangle indices per component (length
         /// always a multiple of 3).
         /// </summary>
@@ -840,7 +697,6 @@ namespace MyPuckMod
                 list.Add(tris[t * 3 + 1]);
                 list.Add(tris[t * 3 + 2]);
             }
-
             foreach (var list in groups.Values) result.Add(list.ToArray());
             return result;
         }
@@ -855,6 +711,68 @@ namespace MyPuckMod
         {
             int ra = UfFind(parent, a), rb = UfFind(parent, b);
             if (ra != rb) parent[ra] = rb;
+        }
+
+        /// <summary>
+        /// Walk every GameObject under <paramref name="root"/> and log
+        /// its path, components (MeshFilter / Renderer / Collider),
+        /// and ALL sharedMaterial names.  Used to diagnose
+        /// "no scoring zones wired" by showing whether the discs are
+        /// REALLY split into per-disc GameObjects vs merged into
+        /// per-material renderers.  Capped at 64 GameObjects so a
+        /// gigantic prefab doesn't flood the log.
+        /// </summary>
+        private static void DumpPlatformncHierarchy(GameObject root)
+        {
+            if (root == null) return;
+            var transforms = root.GetComponentsInChildren<Transform>(true);
+            int cap = Mathf.Min(transforms.Length, 64);
+            Debug.LogWarning("[OWP] Skeeball dump — " + transforms.Length
+                             + " GameObject(s) under platformnc (showing first "
+                             + cap + "):");
+            for (int i = 0; i < cap; i++)
+            {
+                var t = transforms[i];
+                if (t == null) continue;
+
+                // Build a / b / c path relative to root for readability.
+                string path = t.name;
+                for (var p = t.parent; p != null && p != root.transform; p = p.parent)
+                    path = p.name + "/" + path;
+
+                var mf = t.GetComponent<MeshFilter>();
+                var rd = t.GetComponent<Renderer>();
+                var co = t.GetComponent<Collider>();
+
+                string meshName = mf != null && mf.sharedMesh != null
+                    ? mf.sharedMesh.name : "(none)";
+                string rdSummary = "(none)";
+                if (rd != null)
+                {
+                    var mats = rd.sharedMaterials;
+                    int matCount = mats != null ? mats.Length : 0;
+                    var matBuf = new System.Text.StringBuilder();
+                    if (mats != null)
+                    {
+                        for (int m = 0; m < mats.Length; m++)
+                        {
+                            if (m > 0) matBuf.Append(", ");
+                            matBuf.Append(mats[m] != null ? mats[m].name : "(null)");
+                        }
+                    }
+                    rdSummary = rd.GetType().Name + " mats=[" + matBuf + "] "
+                              + "boundsXZ=(" + rd.bounds.size.x.ToString("0.0")
+                              + "," + rd.bounds.size.z.ToString("0.0") + ")";
+                }
+                string coSummary = co != null
+                    ? (co.GetType().Name + " trigger=" + co.isTrigger)
+                    : "(none)";
+
+                Debug.LogWarning("[OWP] Skeeball dump: '" + path
+                                 + "' mesh=" + meshName
+                                 + " rend=" + rdSummary
+                                 + " col=" + coSummary);
+            }
         }
 
         /// <summary>
@@ -983,7 +901,7 @@ namespace MyPuckMod
                     radius = 6f;
                     return;
                 case MyPuckMod.Lobby.LobbyKind.CurlingDuel:
-                    center = (ActivityTeleports.CurlingA_Body + ActivityTeleports.CurlingB_Body) * 0.5f;
+                    center = CurlingDuel.StandCentroid;
                     radius = 6f;
                     return;
                 case MyPuckMod.Lobby.LobbyKind.TimeTrial:
@@ -1496,20 +1414,23 @@ namespace MyPuckMod
             // collider math; renderers stripped on spawn.
             SpawnAreaIndicatorsClient();
 
-            // Disable existing directional lights so the open-world
-            // platform area is lit only by our setup (either the
-            // authored Lights.prefab or the hardcoded SpawnSunLight
-            // fallback).
+            // Disable existing base-game directional lights so the open-world
+            // platform area is lit only by our setup: the day/night sun plus
+            // (optionally) the authored Lights.prefab's point/spot lights.
             Light[] allLights = Object.FindObjectsByType<Light>(FindObjectsSortMode.None);
             foreach (Light l in allLights)
             {
                 if (l.type == LightType.Directional && l.gameObject != sunLightObject)
                     l.enabled = false;
             }
-            // Prefer the authored prefab when present — lets the user
-            // iterate on lighting in Unity without code changes.
+            // Always drive the dynamic day/night sun (the directional light).
+            // If an authored Lights.prefab is also present, spawn it ADDITIVELY
+            // for its point/spot lights (minigame-area dressing) — its own
+            // directional lights are stripped inside SpawnLightsFromPrefab so
+            // they don't fight the day/night sun.  (Previously this was an
+            // either/or, so adding the prefab silently killed the sun.)
+            SpawnSunLight();
             if (lightsPrefab != null) SpawnLightsFromPrefab();
-            else                       SpawnSunLight();
 
             // Bump reflection probes + pixel light count for the open world
             // and remember the originals so /rinkreturn can restore them.
@@ -2048,36 +1969,40 @@ namespace MyPuckMod
             if (lightsPrefab == null) return;
             lightsObject = Instantiate(lightsPrefab, Vector3.zero, Quaternion.identity);
             lightsObject.name = "ModLights";
-            Debug.Log("[OWP] Lights prefab spawned at world origin.");
+
+            // Strip any DIRECTIONAL lights authored inside the prefab — the
+            // day/night sun (DayNightCycle) is the single authoritative
+            // directional, and a second one would double-light / fight its
+            // shadows.  Point / spot lights are kept: those are the authored
+            // minigame-area dressing the prefab exists to provide.
+            Light[] prefabLights = lightsObject.GetComponentsInChildren<Light>(true);
+            foreach (Light l in prefabLights)
+            {
+                if (l != null && l.type == LightType.Directional)
+                    l.enabled = false;
+            }
+
+            Debug.Log("[OWP] Lights prefab spawned at world origin (directional lights stripped).");
         }
 
         void SpawnSunLight()
         {
             if (sunLightObject != null) return;
 
-            sunLightObject = new GameObject("ModSunLight");
-            Light light = sunLightObject.AddComponent<Light>();
-            light.type = LightType.Directional;
-            light.intensity = 1f;
-            light.shadows = LightShadows.Soft;
-            light.shadowStrength = 1f;
-            light.shadowBias = 0.05f;
-            light.color = new Color(1f, 0.7f, 0.3f);
-
-            // Sun sits above the platform origin (which is now also the
-            // character's spawn) — no more 200 m offset.
-            Vector3 center = Vector3.zero + Vector3.up * 20f;
-            sunLightObject.transform.position = center;
-            sunLightObject.transform.rotation = Quaternion.Euler(60f, 0f, 0f);
-
+            // The directional sun is now driven by DayNightCycle: it sweeps an
+            // arc across the day, with colour / intensity / ambient following
+            // the time of day (real wall clock in AUTO mode, or pinned by the
+            // Force Day / Force Night setting).  See DayNightCycle.cs.
+            //
             // Scene-scoped on purpose: previously DontDestroyOnLoad, which
             // caused the sun to survive disconnecting from an OWP server and
             // keep casting shadows on the next (vanilla) server's scene.
-            // ApplyOpenWorldClientSide respawns it whenever the open world
-            // is re-entered, so persistence buys nothing.
-            light.cullingMask = ~0;
+            // ApplyOpenWorldClientSide respawns it whenever the open world is
+            // re-entered, and DayNightCycle.OnDestroy restores RenderSettings
+            // on teardown, so persistence buys nothing.
+            sunLightObject = DayNightCycle.Create();
 
-            Debug.Log("Sun light spawned above course");
+            Debug.Log("[OWP] Day/night sun spawned above course");
         }
 
         void ApplyLighting(GameObject obj)

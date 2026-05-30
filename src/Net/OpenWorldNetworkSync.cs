@@ -27,8 +27,8 @@ namespace MyPuckMod.Net
         CGate         = 6,
         NCGate        = 7,
         // DartMarker is a CMM-only synthetic prop — no bundle prefab.
-        // The client builds the visual procedurally (small owner-tinted
-        // sphere) inside ApplyPropSpawnClientSide.  Used by
+        // The client builds the visual procedurally (an additive glow
+        // halo) inside ApplyPropSpawnClientSide.  Used by
         // DartBoardSticker to leave a per-hit marker on the dartboard.
         DartMarker    = 8,
     }
@@ -134,6 +134,13 @@ namespace MyPuckMod.Net
         // the lobby side panel surface a "CANCEL RUNNING TRIAL" button
         // to anyone, not just participants.  Payload: single byte.
         private const string CMM_ACTIVE_ACTIVITY   = "OWPMOD/ActiveActivity";
+        // Server → all clients: rich per-running-activity detail for the
+        // lobby panel's LIVE cards (participant names, mode byte, a short
+        // standings line, elapsed seconds).  Broadcast on a ~1s cadence
+        // while anything is running + on launch / teardown, and pushed to
+        // late joiners.  Payload: ushort length + raw snapshot bytes
+        // (see EncodeRunningActivities).
+        private const string CMM_RUNNING_ACTIVITY  = "OWPMOD/RunningActivity";
         // Server → one client: that client's own PlayerRecord (PBs +
         // high scores), JSON-encoded.  Sent on connect and after each
         // activity-finish update so the client's HUD can display the
@@ -164,6 +171,13 @@ namespace MyPuckMod.Net
         // IgnoreCollision pair.  Payload: ushort puckNetworkObjectId,
         // byte locked (1 = lock, 0 = unlock).
         private const string CMM_PUCK_LOCK         = "OWPMOD/PuckLock";
+        // Server → clients: the host's current local time-of-day, so the
+        // day/night cycle's AUTO + "server time" mode shows the same sky for
+        // every player regardless of their own timezone.  Payload: single
+        // float = seconds since the server's local midnight.  Sent on connect
+        // and periodically while the open world is active; clients advance the
+        // value locally between syncs (see DayNightCycle).
+        private const string CMM_SERVER_TIME       = "OWPMOD/ServerTime";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -209,6 +223,30 @@ namespace MyPuckMod.Net
         // PuckAttackBehaviour.Update on the server side.
         private static float _nextTheatreSyncBroadcast;
         private const float THEATRE_SYNC_INTERVAL_SEC = 30f;
+        // Throttle for the running-activity LIVE-card broadcast, also
+        // pumped from PuckAttackBehaviour.Update (server).  ~1s so the
+        // elapsed clock + live standings stay current without flooding CMM.
+        private static float _nextRunningActivityBroadcast;
+        private const float RUNNING_ACTIVITY_INTERVAL_SEC = 1f;
+        // True once we've sent an empty running-activity payload after the
+        // last activity ended, so the periodic tick stops re-sending empties
+        // every second while the rink is idle.
+        private static bool _runningActivityClearedSinceIdle = true;
+
+        // ── Day/night server-time sync ───────────────────────────────────
+        // Server broadcasts its local seconds-of-day; clients store the last
+        // value plus the realtime at which it arrived, then advance locally so
+        // the day/night cycle's "server time" mode tracks the host's clock
+        // between syncs.  _hasServerTime stays false until the first message
+        // lands; GetServerTimeOfDayHours falls back to the local clock until
+        // then.  Throttle gates the periodic rebroadcast (clock drift is
+        // negligible — this mainly handles midnight rollover + late joiners).
+        private const float SECONDS_PER_DAY = 86400f;
+        private const float SERVER_TIME_INTERVAL_SEC = 120f;
+        private static bool  _hasServerTime;
+        private static float _serverSecondsOfDayAtSync;
+        private static float _serverTimeSyncRealtime;
+        private static float _nextServerTimeBroadcast;
 
         /// <summary>
         /// Server: capture <see cref="Time.realtimeSinceStartup"/> as the
@@ -233,6 +271,126 @@ namespace MyPuckMod.Net
             if (_showcaseEpochUnscaled < 0f) return 0f;
             float dt = Time.realtimeSinceStartup - _showcaseEpochUnscaled;
             return dt < 0f ? 0f : dt;
+        }
+
+        // ────────────────────────────────────────────────────────────────
+        // Day/night server-time sync (server broadcasts its wall clock so the
+        // lighting's AUTO + "server time" mode is consistent across the lobby)
+        // ────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Client read API for <see cref="DayNightCycle"/>: the server host's
+        /// current local time-of-day in hours, [0,24).  Advances the last
+        /// synced value by elapsed realtime so it keeps ticking between
+        /// broadcasts.  Falls back to this machine's own clock until the first
+        /// sync arrives (or on a host, which always uses its own clock).
+        /// </summary>
+        public static float GetServerTimeOfDayHours()
+        {
+            if (!_hasServerTime)
+                return (float)DateTime.Now.TimeOfDay.TotalHours;
+
+            float elapsed = Time.realtimeSinceStartup - _serverTimeSyncRealtime;
+            float sec = _serverSecondsOfDayAtSync + elapsed;
+            sec %= SECONDS_PER_DAY;
+            if (sec < 0f) sec += SECONDS_PER_DAY;
+            return sec / 3600f;
+        }
+
+        /// <summary>Server's current local seconds-of-day (since midnight).</summary>
+        private static float ServerSecondsOfDay()
+            => (float)DateTime.Now.TimeOfDay.TotalSeconds;
+
+        /// <summary>
+        /// Server → one client: push the host's current local clock so the
+        /// joiner's lighting is correct immediately.  No-op off-server.
+        /// </summary>
+        public static void SendServerTimeToClient(ulong clientId)
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+            if (nm.IsHost && clientId == nm.LocalClientId) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(8, Allocator.Temp, 16);
+                try
+                {
+                    writer.WriteValueSafe(ServerSecondsOfDay());
+                    cmm.SendNamedMessage(CMM_SERVER_TIME, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendServerTimeToClient failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>Server → all clients: rebroadcast the host clock.</summary>
+        public static void BroadcastServerTime()
+        {
+            if (!TryGetServerCmm(out var cmm, out var nm)) return;
+
+            float secOfDay = ServerSecondsOfDay();
+
+            // Host can't CMM itself — seed the static fields directly so the
+            // host's own DayNightCycle reads a "server time" identical to its
+            // local clock through the same GetServerTimeOfDayHours path.
+            if (nm.IsHost)
+            {
+                _serverSecondsOfDayAtSync = secOfDay;
+                _serverTimeSyncRealtime   = Time.realtimeSinceStartup;
+                _hasServerTime            = true;
+            }
+
+            try
+            {
+                var writer = new FastBufferWriter(8, Allocator.Temp, 16);
+                try
+                {
+                    writer.WriteValueSafe(secOfDay);
+                    cmm.SendNamedMessageToAll(CMM_SERVER_TIME, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastServerTime failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Pumped from <see cref="PuckAttackBehaviour.Update"/> (server side).
+        /// Rebroadcasts the host clock once per
+        /// <see cref="SERVER_TIME_INTERVAL_SEC"/> while the open world is live.
+        /// </summary>
+        internal static void TickServerTimeBroadcast()
+        {
+            if (!ServerOpenWorldActive) return;
+
+            float now = Time.unscaledTime;
+            if (now < _nextServerTimeBroadcast) return;
+            _nextServerTimeBroadcast = now + SERVER_TIME_INTERVAL_SEC;
+            BroadcastServerTime();
+        }
+
+        private static void OnServerTimeMessage(ulong senderId, FastBufferReader reader)
+        {
+            // Host seeds these fields directly in BroadcastServerTime; ignore
+            // any loopback so the host never overwrites its own fresh value.
+            if (NetworkRoles.IsServer) return;
+
+            try
+            {
+                reader.ReadValueSafe(out float secOfDay);
+                _serverSecondsOfDayAtSync = secOfDay;
+                _serverTimeSyncRealtime   = Time.realtimeSinceStartup;
+                _hasServerTime            = true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnServerTimeMessage decode failed: " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -367,10 +525,12 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_LOBBY_ACTION,     OnLobbyActionMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_LOBBY_INVITE,     OnLobbyInviteMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_ACTIVE_ACTIVITY,  OnActiveActivityMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_RUNNING_ACTIVITY, OnRunningActivityMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PLAYER_RECORD,    OnPlayerRecordMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_LEADERBOARD,      OnLeaderboardMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CURLING_STONE,    OnCurlingStoneMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PUCK_LOCK,        OnPuckLockMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_SERVER_TIME,      OnServerTimeMessage);
                     _registered = true;
                     Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks/AdminStatus/ConfigPreset/CustomConfig/DartsChallenge/Lobby).");
                 }
@@ -521,6 +681,12 @@ namespace MyPuckMod.Net
             ServerOpenWorldActive = false;
             _showcaseEpochUnscaled = NO_SHOWCASE_EPOCH;
             _nextTheatreSyncBroadcast = 0f;
+            // Drop the cached host clock so the next session re-syncs from
+            // scratch (and AUTO+server falls back to local until it does).
+            _hasServerTime = false;
+            _serverSecondsOfDayAtSync = 0f;
+            _serverTimeSyncRealtime = 0f;
+            _nextServerTimeBroadcast = 0f;
             // Reset client-side mirrors so a disconnect doesn't leave
             // the next connection's UI carrying the previous session's
             // active-activity flag (the "LIVE / CANCEL" row) or stale
@@ -565,6 +731,12 @@ namespace MyPuckMod.Net
                 try { OnLobbySnapshotChanged?.Invoke(); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] OnLobbySnapshotChanged (reset) threw: " + ex.Message); }
             }
+            if (RunningActivities.Length > 0)
+            {
+                RunningActivities = System.Array.Empty<RunningActivitySnapshot>();
+                try { OnRunningActivitiesChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OnRunningActivitiesChanged (reset) threw: " + ex.Message); }
+            }
         }
 
         private static void Unregister()
@@ -591,8 +763,10 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_ACTION);
                 _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_INVITE);
                 _cmm.UnregisterNamedMessageHandler(CMM_ACTIVE_ACTIVITY);
+                _cmm.UnregisterNamedMessageHandler(CMM_RUNNING_ACTIVITY);
                 _cmm.UnregisterNamedMessageHandler(CMM_PLAYER_RECORD);
                 _cmm.UnregisterNamedMessageHandler(CMM_LEADERBOARD);
+                _cmm.UnregisterNamedMessageHandler(CMM_SERVER_TIME);
             }
             catch { }
             _registered = false;
@@ -677,6 +851,12 @@ namespace MyPuckMod.Net
                 var pab = PuckAttackBehaviour.Instance;
                 if (pab != null && pab.isActiveAndEnabled)
                     pab.StartCoroutine(ResendHandshakeLater(clientId, 1f));
+
+                // Push the host clock so the joiner's day/night lighting is
+                // right the moment they enter the open world — independent of
+                // whether it's active yet (the periodic tick only runs while
+                // active, so a pre-activation joiner would otherwise wait).
+                SendServerTimeToClient(clientId);
             }
 
             // Late-join: push every active non-Vanilla preset so the new
@@ -718,6 +898,15 @@ namespace MyPuckMod.Net
             catch (Exception ex)
             {
                 Debug.LogWarning("[OWP] Late-join ActiveActivity send failed: " + ex.Message);
+            }
+
+            // Late-join: ship the rich running-activity detail too so the
+            // joiner's LIVE cards show players / mode / standings / elapsed
+            // immediately instead of an empty card until the next ~1s tick.
+            try { SendRunningActivitiesToClient(clientId); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] Late-join RunningActivities send failed: " + ex.Message);
             }
 
             // Late-join: re-broadcast the current lobby snapshot so the
@@ -2418,6 +2607,25 @@ namespace MyPuckMod.Net
         public static readonly System.Collections.Generic.Queue<byte[]> PendingLobbySnapshots
             = new System.Collections.Generic.Queue<byte[]>();
 
+        // ── Running-activity detail (LIVE-card info) ────────────────────
+        // Rich per-running-activity data surfaced on the lobby panel's
+        // LIVE cards.  Distinct from the ActiveActivityMask (which is just
+        // "is kind X running"): this carries who's playing, the mode, a
+        // short standings line, and elapsed seconds at last broadcast.
+        public struct RunningActivitySnapshot
+        {
+            public byte     Kind;          // LobbyKind enum value
+            public byte     Mode;          // activity mode byte (0 if none)
+            public int      ElapsedSec;    // seconds since the match went live
+            public string   ScoreText;     // short standings line (may be empty)
+            public string[] PlayerNames;   // participants
+        }
+        public static RunningActivitySnapshot[] RunningActivities
+            = System.Array.Empty<RunningActivitySnapshot>();
+        public static event System.Action OnRunningActivitiesChanged;
+        public static readonly System.Collections.Generic.Queue<byte[]> PendingRunningActivities
+            = new System.Collections.Generic.Queue<byte[]>();
+
         /// <summary>
         /// Server: build the current snapshot from
         /// <see cref="MyPuckMod.Lobby.ActivityLobby"/> and broadcast to
@@ -2806,6 +3014,13 @@ namespace MyPuckMod.Net
             byte bit = ActivityBit(kind);
             byte next = active ? (byte)(ActiveActivityMask | bit) : (byte)(ActiveActivityMask & ~bit);
             BroadcastActiveActivity(next);
+            // Push the rich LIVE-card detail in the same breath so the
+            // card's players / mode / standings appear (or clear) the
+            // instant the mask flips, rather than waiting up to a second
+            // for the periodic TickRunningActivityBroadcast.  By now the
+            // controller has already populated (start) or torn down
+            // (teardown) its state, so the snapshot reflects reality.
+            try { BroadcastRunningActivities(); } catch { }
         }
 
         // Late joiners need the current mask, so we also re-broadcast
@@ -2863,6 +3078,238 @@ namespace MyPuckMod.Net
             catch (Exception ex)
             {
                 Debug.LogWarning("[OWP] OnActiveActivityMessage decode failed: " + ex.Message);
+            }
+        }
+
+        // ── Running-activity detail broadcast ───────────────────────────
+
+        /// <summary>
+        /// Server: pumped from <c>PuckAttackBehaviour.Update</c>.  While any
+        /// activity is running, re-broadcasts the rich LIVE-card detail
+        /// (~1s cadence) so the elapsed clock + standings stay current.
+        /// Sends a single empty payload once after the last activity ends
+        /// so clients clear their cards, then goes quiet until the next
+        /// launch.
+        /// </summary>
+        internal static void TickRunningActivityBroadcast()
+        {
+            if (!NetworkRoles.IsServer) return;
+            bool anyRunning = ActiveActivityMask != ActiveActivityNone;
+            if (!anyRunning)
+            {
+                // One trailing empty broadcast to wipe stale cards, then idle.
+                if (_runningActivityClearedSinceIdle) return;
+                _runningActivityClearedSinceIdle = true;
+                BroadcastRunningActivities();
+                return;
+            }
+            _runningActivityClearedSinceIdle = false;
+
+            float now = Time.unscaledTime;
+            if (now < _nextRunningActivityBroadcast) return;
+            _nextRunningActivityBroadcast = now + RUNNING_ACTIVITY_INTERVAL_SEC;
+            BroadcastRunningActivities();
+        }
+
+        /// <summary>
+        /// Server: gather every running activity's detail and push to all
+        /// clients (and apply locally for the host).  Safe to call any
+        /// time — used both by the periodic tick and as an immediate push
+        /// on launch / teardown.
+        /// </summary>
+        public static void BroadcastRunningActivities()
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer) return;
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+
+            byte[] payload = EncodeRunningActivities();
+            if (payload == null) return;
+
+            // Apply locally first so the host UI updates (CMM doesn't loop back).
+            try { DecodeAndApplyRunningActivities(payload); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] RunningActivities local apply failed: " + ex.Message); }
+
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+
+            try
+            {
+                ushort len = (ushort)Math.Min(payload.Length, ushort.MaxValue);
+                int cap = 2 + payload.Length + 16;
+                var writer = new FastBufferWriter(cap, Allocator.Temp, cap);
+                try
+                {
+                    writer.WriteValueSafe(len);
+                    for (int i = 0; i < payload.Length; i++) writer.WriteValueSafe(payload[i]);
+                    cmm.SendNamedMessageToAll(CMM_RUNNING_ACTIVITY, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastRunningActivities failed: " + ex.Message);
+            }
+        }
+
+        // Push the current running-activity detail to a single (late-join)
+        // client so they see populated LIVE cards immediately.
+        private static void SendRunningActivitiesToClient(ulong clientId)
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer) return;
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+            if (nm.IsHost && clientId == nm.LocalClientId) return;
+            byte[] payload = EncodeRunningActivities();
+            if (payload == null) return;
+            try
+            {
+                ushort len = (ushort)Math.Min(payload.Length, ushort.MaxValue);
+                int cap = 2 + payload.Length + 16;
+                var writer = new FastBufferWriter(cap, Allocator.Temp, cap);
+                try
+                {
+                    writer.WriteValueSafe(len);
+                    for (int i = 0; i < payload.Length; i++) writer.WriteValueSafe(payload[i]);
+                    cmm.SendNamedMessage(CMM_RUNNING_ACTIVITY, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendRunningActivitiesToClient failed: " + ex.Message);
+            }
+        }
+
+        // Ask each activity controller for its running detail and serialise.
+        // Wire format mirrors EncodeLobbySnapshot:
+        //   byte count
+        //   per activity: byte kind, byte mode, ushort elapsedSec,
+        //                 shortstring scoreText, byte nameCount,
+        //                 nameCount × shortstring
+        private static byte[] EncodeRunningActivities()
+        {
+            using (var ms = new System.IO.MemoryStream())
+            {
+                var rows = new System.Collections.Generic.List<RunningActivitySnapshot>(4);
+                CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.DartsDuel,    rows);
+                CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.SkeeballDuel, rows);
+                CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.CurlingDuel,  rows);
+                CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.TimeTrial,    rows);
+
+                ms.WriteByte((byte)Math.Min(rows.Count, 255));
+                foreach (var r in rows)
+                {
+                    ms.WriteByte(r.Kind);
+                    ms.WriteByte(r.Mode);
+                    int e = r.ElapsedSec < 0 ? 0 : (r.ElapsedSec > ushort.MaxValue ? ushort.MaxValue : r.ElapsedSec);
+                    ms.WriteByte((byte)(e & 0xFF));
+                    ms.WriteByte((byte)((e >> 8) & 0xFF));
+                    WriteShortString(ms, r.ScoreText);
+                    int nc = r.PlayerNames != null ? Math.Min(r.PlayerNames.Length, 255) : 0;
+                    ms.WriteByte((byte)nc);
+                    for (int i = 0; i < nc; i++) WriteShortString(ms, r.PlayerNames[i]);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        // Query one controller's TryGetRunningSnapshot and append a row if
+        // it's running.  Each controller is the source of truth for its
+        // own standings text + elapsed semantics.
+        private static void CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind kind,
+            System.Collections.Generic.List<RunningActivitySnapshot> rows)
+        {
+            try
+            {
+                bool got; byte mode = 0; int elapsed = 0;
+                System.Collections.Generic.List<string> names = null; string score = null;
+                switch (kind)
+                {
+                    case MyPuckMod.Lobby.LobbyKind.DartsDuel:
+                        got = DartsDuel.TryGetRunningSnapshot(out mode, out elapsed, out names, out score); break;
+                    case MyPuckMod.Lobby.LobbyKind.SkeeballDuel:
+                        got = SkeeballDuel.TryGetRunningSnapshot(out mode, out elapsed, out names, out score); break;
+                    case MyPuckMod.Lobby.LobbyKind.CurlingDuel:
+                        got = CurlingDuel.TryGetRunningSnapshot(out mode, out elapsed, out names, out score); break;
+                    case MyPuckMod.Lobby.LobbyKind.TimeTrial:
+                        got = TimeTrial.TryGetRunningSnapshot(out mode, out elapsed, out names, out score); break;
+                    default: got = false; break;
+                }
+                if (!got) return;
+                rows.Add(new RunningActivitySnapshot
+                {
+                    Kind        = (byte)kind,
+                    Mode        = mode,
+                    ElapsedSec  = elapsed,
+                    ScoreText   = score ?? "",
+                    PlayerNames = names != null ? names.ToArray() : System.Array.Empty<string>(),
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] CollectRunningSnapshot(" + kind + ") threw: " + ex.Message);
+            }
+        }
+
+        private static void OnRunningActivityMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return; // host applies locally
+            try
+            {
+                reader.ReadValueSafe(out ushort len);
+                int safeLen = Math.Min((int)len, MaxCmmStringBytes * 4);
+                byte[] buf = new byte[safeLen];
+                for (int i = 0; i < safeLen; i++) reader.ReadValueSafe(out buf[i]);
+                PendingRunningActivities.Enqueue(buf);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnRunningActivityMessage decode failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Public wrapper drained from the main-thread queue in
+        /// <c>PuckAttackBehaviour.Update</c> (UI Toolkit mutations aren't
+        /// safe off the main thread).
+        /// </summary>
+        public static void ApplyRunningActivitiesMainThread(byte[] payload)
+            => DecodeAndApplyRunningActivities(payload);
+
+        private static void DecodeAndApplyRunningActivities(byte[] payload)
+        {
+            try
+            {
+                using (var ms = new System.IO.MemoryStream(payload))
+                {
+                    int count = ms.ReadByte();
+                    if (count < 0) count = 0;
+                    var arr = new RunningActivitySnapshot[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        var snap = new RunningActivitySnapshot();
+                        snap.Kind       = (byte)ms.ReadByte();
+                        snap.Mode       = (byte)ms.ReadByte();
+                        int lo = ms.ReadByte(); int hi = ms.ReadByte();
+                        snap.ElapsedSec = lo | (hi << 8);
+                        snap.ScoreText  = ReadShortString(ms);
+                        int nc = ms.ReadByte();
+                        if (nc < 0) nc = 0;
+                        snap.PlayerNames = new string[nc];
+                        for (int j = 0; j < nc; j++) snap.PlayerNames[j] = ReadShortString(ms);
+                        arr[i] = snap;
+                    }
+                    RunningActivities = arr;
+                }
+                try { OnRunningActivitiesChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] OnRunningActivitiesChanged threw: " + ex.Message); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] DecodeAndApplyRunningActivities failed: " + ex.Message);
             }
         }
     }

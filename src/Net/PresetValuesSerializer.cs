@@ -281,7 +281,7 @@ namespace MyPuckMod.Net
             v.PuckMaxSpeed                      = Clamp(v.PuckMaxSpeed,                      0f, 100f);
             v.PuckScale                         = ClampNonZero(v.PuckScale,                  0.5f, 1.5f);
             v.PuckDrag                          = Clamp(v.PuckDrag,                          0f,  2f);
-            v.PuckMass                          = ClampNonZero(v.PuckMass,                   0.01f, 2f);
+            v.PuckMass                          = ClampNonZero(v.PuckMass,                   0.01f, 3f);
             v.PuckStickTensorX                  = Clamp(v.PuckStickTensorX,                  0f, 0.05f);
             v.PuckStickTensorY                  = Clamp(v.PuckStickTensorY,                  0f, 0.05f);
             v.PuckStickTensorZ                  = Clamp(v.PuckStickTensorZ,                  0f, 0.05f);

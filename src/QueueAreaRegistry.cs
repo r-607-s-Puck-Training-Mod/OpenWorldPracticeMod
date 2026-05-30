@@ -76,7 +76,7 @@ namespace MyPuckMod
                 fallbackCenter: ActivityTeleports.Skeeball_Body,
                 fallbackRadius: 6f);
             Register(LobbyKind.CurlingDuel,  null,
-                fallbackCenter: (ActivityTeleports.CurlingA_Body + ActivityTeleports.CurlingB_Body) * 0.5f,
+                fallbackCenter: CurlingDuel.StandCentroid,
                 fallbackRadius: 6f);
 
             Vector3 a = ActivityTeleports.TimeTrialsA_Body;

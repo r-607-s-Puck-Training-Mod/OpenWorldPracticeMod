@@ -278,6 +278,31 @@ namespace MyPuckMod.UI
             if (_redScoreLabel != null && _redScoreLabel.style.display != DisplayStyle.None)
                 _redScoreLabel.style.display = DisplayStyle.None;
 
+            // Spectator / left-the-playfield override.  The warning, score,
+            // and active branches below all paint their minigame HUD
+            // regardless of team state — only the idle branch consults
+            // IsLocalSpectator.  So a player who switches to spectator (or
+            // leaves a team) mid-activity, most visibly during a minigame's
+            // "FINAL" results linger, would keep that banner stuck on screen
+            // until the server's per-player teardown reaches them (and, for a
+            // game that forgets to send it, indefinitely).  Short-circuit to
+            // the idle "SPECTATING" label so the HUD follows the spectator
+            // immediately.  The underlying activity state is left untouched,
+            // so it resumes if they rejoin before the server clears it.
+            if (IsLocalSpectator())
+            {
+                // Drop any lingering warning tint so SPECTATING doesn't
+                // paint red (the warning branch below is skipped now).
+                if (_warningColorApplied)
+                {
+                    _phaseLabel.style.color = UnityEngine.UIElements.StyleKeyword.Null;
+                    _timeLabel.style.color  = UnityEngine.UIElements.StyleKeyword.Null;
+                    _warningColorApplied = false;
+                }
+                ApplyIdleLabels();
+                return;
+            }
+
             // Warning overlay takes precedence over both active + idle
             // rendering so the no-target-zone countdown is visible even
             // when the target's normal MM:SS HUD is running underneath

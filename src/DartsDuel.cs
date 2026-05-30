@@ -115,6 +115,9 @@ namespace MyPuckMod
         // results-linger timer.
         private static float _nextHudBroadcastAbs;
         private static float _resultsEndAbs;
+        // Wall-clock at which the duel went Active — drives the lobby
+        // panel's LIVE-card "elapsed" readout (see TryGetRunningSnapshot).
+        private static float _startTimeAbs;
         // Wall-clock at which the duel auto-cancels because every
         // participant has been out-of-area continuously.  0 means at
         // least one participant is still in-range (or we're not in
@@ -123,11 +126,46 @@ namespace MyPuckMod
         // clean.
         private static float _outOfAreaCancelAtAbs;
 
-        // Throw spots used by the 1v1-with-teams chat path (Blue → A,
-        // Red → B).  Solo / multi / lobby-1v1 paths all stack on
-        // ThrowSpotA — no team alignment, no need for separate spots.
+        // Throw spots used by the 1v1-with-teams CHAT path (Blue → A,
+        // Red → B).  Lobby-launched solo / multi-player paths use the
+        // LobbySpots array below instead so up to 4 participants land
+        // at distinct positions (no stacking).
         public static readonly Vector3 ThrowSpotA = new Vector3(-86.857f, 0.338f, -71.113f);
         public static readonly Vector3 ThrowSpotB = new Vector3(-89.572f, 1.342f, -71.043f);
+
+        // Lobby-launched spread: one slot per join index (idx 0 → [0],
+        // idx 1 → [1], …).  Four "body" coords first (ice-level
+        // stands) then four "blade" coords (slightly elevated
+        // positions) — all eight are body-teleport destinations.  With
+        // MaxPlayers=4 only the first four are used in practice; the
+        // last four are kept available in case the cap is raised
+        // later.  Names mirror the ActivityTeleports source labels.
+        public static readonly Vector3[] LobbySpots = new[]
+        {
+            ActivityTeleports.Darts1_Body,
+            ActivityTeleports.Darts2_Body,
+            ActivityTeleports.Darts3_Body,
+            ActivityTeleports.Darts4_Body,
+            ActivityTeleports.Darts1_Blade,
+            ActivityTeleports.Darts2_Blade,
+            ActivityTeleports.Darts3_Blade,
+            ActivityTeleports.Darts4_Blade,
+        };
+
+        // Every valid darts thrower stand: A and B (chat-1v1 path) +
+        // every LobbySpots entry (lobby-launched path).  Used by the
+        // /owp_spawn stand-proximity gate and the nearest-stand
+        // repositioning fallback so a thrower at ANY known slot is
+        // recognised regardless of which launch route was taken.
+        public static readonly Vector3[] AllStands = BuildAllStands();
+        private static Vector3[] BuildAllStands()
+        {
+            var arr = new Vector3[2 + LobbySpots.Length];
+            arr[0] = ThrowSpotA;
+            arr[1] = ThrowSpotB;
+            for (int i = 0; i < LobbySpots.Length; i++) arr[2 + i] = LobbySpots[i];
+            return arr;
+        }
         // Tight XZ radius around a throw stand within which the body,
         // stick blade, AND the puck's spawn position must all sit for
         // /owp_spawn to drop the puck in front; otherwise it's
@@ -215,6 +253,25 @@ namespace MyPuckMod
         }
 
         /// <summary>
+        /// Lobby-panel LIVE-card data for a running darts duel.  Returns
+        /// false unless Active/Ending.  <paramref name="scoreText"/> is a
+        /// short standings line ("Alice 120 · Bob 47"); names are the
+        /// participants in turn order; mode is the DartsGameMode byte.
+        /// </summary>
+        public static bool TryGetRunningSnapshot(out byte mode, out int elapsedSec,
+            out List<string> names, out string scoreText)
+        {
+            mode = (byte)_mode; elapsedSec = 0; names = null; scoreText = null;
+            if (_state != State.Active && _state != State.Ending) return false;
+            elapsedSec = _startTimeAbs > 0f ? Mathf.Max(0, Mathf.FloorToInt(Time.time - _startTimeAbs)) : 0;
+            names = new List<string>(_players.Count);
+            var parts = new List<string>(_players.Count);
+            foreach (var e in _players) { names.Add(e.Name); parts.Add(e.Name + " " + e.Remaining); }
+            scoreText = string.Join(" · ", parts);
+            return true;
+        }
+
+        /// <summary>
         /// Handle a participant's /owp_spawn during an active darts duel.
         /// Called directly from the /owp_spawn command (no deferred delay
         /// any more — see below).  Three behaviours rolled in:
@@ -275,7 +332,7 @@ namespace MyPuckMod
             // dart, which is blunter.  The lock state / ShotValid reset
             // themselves when the puck re-enters the queue.
             bool inside = PerPlayerConfigManager.IsSpawnNearStand(
-                player, overStick, StandSpawnRadius, ThrowSpotA, ThrowSpotB);
+                player, overStick, StandSpawnRadius, AllStands);
             bool spawned;
             if (inside)
             {
@@ -284,19 +341,12 @@ namespace MyPuckMod
             else
             {
                 // Outside the queue — drop the puck at the player's
-                // NEAREST throw stand (A or B) so the next throw is a
-                // normal valid attempt.  Nearest, not always A, so the
-                // 1v1 team path's Red (B) player gets their own stand.
-                Vector3 stand = ThrowSpotA;
-                if (player.PlayerBody != null)
-                {
-                    Vector3 bp = player.PlayerBody.transform.position;
-                    float da = (bp.x - ThrowSpotA.x) * (bp.x - ThrowSpotA.x)
-                             + (bp.z - ThrowSpotA.z) * (bp.z - ThrowSpotA.z);
-                    float db = (bp.x - ThrowSpotB.x) * (bp.x - ThrowSpotB.x)
-                             + (bp.z - ThrowSpotB.z) * (bp.z - ThrowSpotB.z);
-                    if (db < da) stand = ThrowSpotB;
-                }
+                // NEAREST known throw stand so the next throw is a
+                // normal valid attempt.  Walks AllStands (A, B, and
+                // every lobby spot) so a 4-player lobby thrower at
+                // Darts3_Body still gets repositioned to their own
+                // slot rather than to A.
+                Vector3 stand = NearestStandTo(player);
                 PerPlayerConfigManager.TeleportPuck(player,
                     stand + Vector3.up * 0.5f, Vector3.zero, Vector3.zero);
                 spawned = true;
@@ -437,6 +487,7 @@ namespace MyPuckMod
             }
 
             _state                   = State.Active;
+            _startTimeAbs            = Time.time;
             _mode                    = mode;
             _currentPlayerIdx        = 0;
             _throwsRemainingThisTurn = ThrowsPerTurn;
@@ -937,6 +988,14 @@ namespace MyPuckMod
                       + (fellOff ? "fell off the platform" : "passed the dartboard")
                       + " without scoring (proj=" + projection.ToString("0.00")
                       + ", y=" + puckPos.y.ToString("0.00") + "); counting as MISS.");
+            // Off-board miss: place a duel marker at the puck's current
+            // position so the throw is visible on the board batch (and
+            // counts toward the 3-dart cap → round-end wipe).  Without
+            // this, off-board misses silently advanced the turn with
+            // no on-board record.
+            try { DartBoardSticker.PlaceOffBoardMissMarker(current.ClientId, puckPos); }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] DartBoardSticker.PlaceOffBoardMissMarker threw: " + ex.Message); }
             OnScoringHit(current.ClientId, 0, isDouble: false);
         }
 
@@ -1038,22 +1097,48 @@ namespace MyPuckMod
                 }
             }
 
-            // Default: stack everyone at ThrowSpotA.  Works for solo,
-            // multi, and lobby-1v1 (no team alignment required).
+            // Default: spread participants across LobbySpots by join
+            // index so up to 4 players land at distinct positions
+            // instead of stacking.  Each player's facing is computed
+            // toward the dartboard from THEIR slot, so they're all
+            // aimed at the board regardless of where they ended up.
             var boardObj = PuckAttackBehaviour.DartBoardServerObj;
             Vector3 facing = boardObj != null
                 ? boardObj.transform.position
-                : (ThrowSpotA + Vector3.forward);
-            Quaternion look = SafeYawLook(facing, ThrowSpotA);
-            foreach (var e in _players)
+                : (LobbySpots[0] + Vector3.forward);
+            for (int i = 0; i < _players.Count; i++)
             {
-                Player p = pm.GetPlayerByClientId(e.ClientId);
+                Player p = pm.GetPlayerByClientId(_players[i].ClientId);
                 if (p == null) continue;
-                TeleportPlayerBody(p, ThrowSpotA, look);
+                Vector3 spot = LobbySpots[i % LobbySpots.Length];
+                Quaternion look = SafeYawLook(facing, spot);
+                TeleportPlayerBody(p, spot, look);
                 PerPlayerConfigManager.SpawnInFront(p);
                 // Player-teleport stick-collision grace on the refreshed puck.
                 PuckStickGrace.Apply(PerPlayerConfigManager.TryGetPuck(p), PuckStickGrace.DefaultSeconds);
             }
+        }
+
+        // Walk AllStands and return the slot whose XZ distance to the
+        // player's body is smallest.  Falls back to ThrowSpotA when
+        // the body is missing.  Y is ignored — the elevated "blade"
+        // slots (Y ≈ 1.4) shouldn't be filtered out by an XZ-only
+        // comparison.
+        private static Vector3 NearestStandTo(Player player)
+        {
+            if (player == null || player.PlayerBody == null) return ThrowSpotA;
+            Vector3 bp = player.PlayerBody.transform.position;
+            Vector3 best = AllStands[0];
+            float bestSq = float.MaxValue;
+            for (int i = 0; i < AllStands.Length; i++)
+            {
+                Vector3 s = AllStands[i];
+                float dx = bp.x - s.x;
+                float dz = bp.z - s.z;
+                float d2 = dx * dx + dz * dz;
+                if (d2 < bestSq) { bestSq = d2; best = s; }
+            }
+            return best;
         }
 
         private static Quaternion SafeYawLook(Vector3 target, Vector3 from)

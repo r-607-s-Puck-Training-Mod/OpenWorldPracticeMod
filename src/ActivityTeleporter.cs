@@ -53,8 +53,13 @@ namespace MyPuckMod
         private static readonly Dictionary<ActivityKind, Vector3[]> _slots
             = new Dictionary<ActivityKind, Vector3[]>
         {
-            { ActivityKind.Skeeball,       new[] { ActivityTeleports.Skeeball_Body } },
-            { ActivityKind.Curling,        new[] { ActivityTeleports.CurlingA_Body,    ActivityTeleports.CurlingB_Body } },
+            // Skeeball and Curling each carry the 8 lobby spots used
+            // by their duel controllers (4 body coords + 4 blade
+            // coords).  PickAvailableSlot walks them in order, so the
+            // chat /owp_tp_<kind> command picks the first unoccupied
+            // slot just like the duel-launch teleport does.
+            { ActivityKind.Skeeball,       SkeeballDuel.LobbySpots },
+            { ActivityKind.Curling,        CurlingDuel.LobbySpots },
             { ActivityKind.TimeTrials,     new[] { ActivityTeleports.TimeTrialsA_Body, ActivityTeleports.TimeTrialsB_Body, ActivityTeleports.TimeTrialsC_Body, ActivityTeleports.TimeTrialsD_Body } },
             { ActivityKind.Theatre,        new[] { ActivityTeleports.TheatreA_Body,    ActivityTeleports.TheatreB_Body } },
             { ActivityKind.Waterfall,      new[] { ActivityTeleports.Waterfall_Body } },

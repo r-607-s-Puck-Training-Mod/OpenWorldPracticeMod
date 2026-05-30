@@ -123,7 +123,13 @@ namespace MyPuckMod
         // by this coefficient.  A stick at the cone edge produces the
         // full lateral push; one in line produces none.  Sign flip
         // const for the same playtest-fix purpose as SpinCurlDirection.
-        public const float SweepTurnCoefficient = 0.5f;
+        // Bumped 0.5 → 1.0 (2026-05-29) after a playtest showed
+        // typical in-game lateralRatio peaks at ~0.3 (player rarely
+        // sweeps right at the cone edge), giving only ~0.45 m total
+        // side-drift over a full 3s sweep budget — invisible.  At
+        // 1.0 the same 0.3 ratio yields ~0.9 m drift, which reads
+        // as a deliberate curl tweak without being arcade-y.
+        public const float SweepTurnCoefficient = 1.0f;
         public const float SweepTurnDirection   = +1f;
 
         // Curling stone physics — heavier mass than the standard puck
@@ -151,6 +157,45 @@ namespace MyPuckMod
         public const float OutOfAreaDistance    = 25f;
         public const float OutOfAreaGracePeriod = 15f;
 
+        // Lobby-launched spread: one slot per join index (idx 0 → [0],
+        // idx 1 → [1], …).  Four "body" coords first (ice-level
+        // stands) then four "blade" coords (slightly elevated
+        // positions) — all eight are body-teleport destinations.
+        // Mirrors DartsDuel.LobbySpots and SkeeballDuel.LobbySpots so
+        // every minigame uses the same idx-based spread pattern.
+        // With MaxPlayers=4 only the first four are used in practice.
+        public static readonly Vector3[] LobbySpots = new[]
+        {
+            ActivityTeleports.Curling1_Body,
+            ActivityTeleports.Curling2_Body,
+            ActivityTeleports.Curling3_Body,
+            ActivityTeleports.Curling4_Body,
+            ActivityTeleports.Curling1_Blade,
+            ActivityTeleports.Curling2_Blade,
+            ActivityTeleports.Curling3_Blade,
+            ActivityTeleports.Curling4_Blade,
+        };
+
+        // Centroid of the four "body" lobby spots (slots 0..3) — the
+        // ice-level stand area's centre.  Drives:
+        //   * Out-of-area auto-cancel (sheet midpoint = (centroid +
+        //     house) * 0.5).
+        //   * QueueAreaRegistry's 6 m fallback centre + the matching
+        //     PuckAttackBehaviour.OpenWorld registration so a thrower
+        //     standing on ANY of the eight lobby slots is recognised
+        //     as "inside the curling queue".  The legacy A/B midpoint
+        //     was 1.7 m off from this centroid, leaving Curling1_Body
+        //     at 5.43 m — uncomfortably close to the 6 m boundary.
+        public static readonly Vector3 StandCentroid = ComputeStandCentroid();
+        private static Vector3 ComputeStandCentroid()
+        {
+            Vector3 sum = Vector3.zero;
+            // Only the four body coords (slots 0..3); blade coords
+            // are elevated and would bias the centroid upward.
+            for (int i = 0; i < 4; i++) sum += LobbySpots[i];
+            return sum / 4f;
+        }
+
         // ── State ───────────────────────────────────────────────────────
         private enum GlobalState { Idle, Running, Settling, Ending }
         private static GlobalState _state = GlobalState.Idle;
@@ -166,14 +211,15 @@ namespace MyPuckMod
             public ulong  ClientId;
             public string Name;
             public int    Team;              // 0 = A, 1 = B (Teams mode only); else 0
-            // Cached thrower stand for this player (CurlingA_Body or
-            // CurlingB_Body).  Snapshotted at Start after the format
-            // is decided so every caller — stone spawn, body teleport,
-            // past-tee math — reads the same answer regardless of
-            // Dictionary iteration order (undocumented on .NET
-            // Framework, and shown to flake under some conditions —
-            // 4-player rounds landed all participants at the same
-            // stand before this cache existed).
+            // Cached thrower stand for this player — one of the
+            // eight LobbySpots positions, snapshotted at Start in
+            // member-join order (see AssignStands).  Every caller
+            // — stone spawn, body teleport, past-tee math — reads
+            // the same answer regardless of Dictionary iteration
+            // order (undocumented on .NET Framework, and shown to
+            // flake under some conditions — 4-player rounds landed
+            // all participants at the same stand before this cache
+            // existed).
             public Vector3 StandPos;
             public int    ThrowsRemaining;
             public int    LastEndScore;      // points scored in the most recent end
@@ -231,6 +277,9 @@ namespace MyPuckMod
         private static float _resultsEndAbs;
         private static float _nextHudBroadcastAbs;
         private static float _outOfAreaCancelAtAbs;
+        // Wall-clock at which the round went Running — drives the lobby
+        // panel's LIVE-card "elapsed" readout (see TryGetRunningSnapshot).
+        private static float _startTimeAbs;
         // Between-attempt feedback — once a stone settles and we
         // advance to the next thrower, we capture a one-line summary
         // of the just-settled stone (thrower name + distance + house
@@ -258,6 +307,31 @@ namespace MyPuckMod
 
         public static bool IsActive => _state != GlobalState.Idle;
         public static bool IsParticipant(ulong clientId) => _players.ContainsKey(clientId);
+
+        /// <summary>
+        /// Lobby-panel LIVE-card data for a running curling round.
+        /// Returns false when Idle.  Curling has no mode picker, so
+        /// <paramref name="mode"/> is always 0.  <paramref name="scoreText"/>
+        /// is a short standings line ("Alice 3 · Bob 1"); names are the
+        /// participants in stable throw order.
+        /// </summary>
+        public static bool TryGetRunningSnapshot(out byte mode, out int elapsedSec,
+            out System.Collections.Generic.List<string> names, out string scoreText)
+        {
+            mode = 0; elapsedSec = 0; names = null; scoreText = null;
+            if (_state == GlobalState.Idle) return false;
+            elapsedSec = _startTimeAbs > 0f ? Mathf.Max(0, Mathf.FloorToInt(Time.time - _startTimeAbs)) : 0;
+            names = new System.Collections.Generic.List<string>(_memberOrder.Count);
+            var parts = new System.Collections.Generic.List<string>(_memberOrder.Count);
+            for (int i = 0; i < _memberOrder.Count; i++)
+            {
+                if (!_players.TryGetValue(_memberOrder[i], out var e)) continue;
+                names.Add(e.Name);
+                parts.Add(e.Name + " " + (e.CumulativeScore + e.LastEndScore));
+            }
+            scoreText = string.Join(" · ", parts);
+            return true;
+        }
 
         /// <summary>
         /// Turn-immunity collector: add the active thrower so their body +
@@ -351,12 +425,13 @@ namespace MyPuckMod
                 default: _format = Format.Teams; break;
             }
 
-            // Snapshot StandPos on each entry now that the format is
-            // known.  Teams (2v2): teammates share a stand (Team 0 → A,
-            // Team 1 → B) so the visual + throw-direction pairing
-            // matches.  Other formats alternate stands by insertion
-            // order (idx 0 → A, idx 1 → B, idx 2 → A …) so a 1v1 still
-            // faces off across opposite stands.
+            // Snapshot StandPos on each entry — idx-based assignment
+            // across LobbySpots so all four players land at distinct
+            // pre-spaced positions, matching darts and skeeball.
+            // (Earlier Teams-specific "teammates share a stand"
+            // policy was retired alongside the move to the shared
+            // 8-spot pattern; throw rotation still pairs by team in
+            // Teams format.)
             AssignStands();
 
             BuildThrowOrder();
@@ -400,6 +475,7 @@ namespace MyPuckMod
             PerPlayerConfigManager.SetSpawnBlockedFor(LobbyKind.CurlingDuel, blockedIds);
 
             _state                    = GlobalState.Running;
+            _startTimeAbs             = Time.time;
             _throwOrderIdx            = 0;
             _activeStone              = null;
             _activeStoneSpawnedAtAbs  = 0f;
@@ -484,6 +560,14 @@ namespace MyPuckMod
                 return false;
             }
 
+            // Hop the thrower's cached stand to whichever LobbySpot is
+            // closest to where they actually are now — matches the
+            // darts/skeeball /owp_spawn nearest-stand pattern so a
+            // thrower can switch slots mid-round by walking and the
+            // fresh stone respawns next to them rather than back at
+            // their original slot.
+            entry.StandPos = NearestLobbySpotTo(player);
+
             // Drop the un-thrown stone from the per-stone maps + despawn
             // it, refund the throw it consumed on spawn, then spawn a
             // fresh stone (which re-consumes the throw) — net zero throw
@@ -503,6 +587,28 @@ namespace MyPuckMod
             return true;
         }
 
+        // Walk LobbySpots and return the slot whose XZ distance to the
+        // player's body is smallest.  Fail-safe: defaults to slot 0
+        // when the body lookup misses.  Mirrors SkeeballDuel.NearestStandTo
+        // and DartsDuel.NearestStandTo so the three minigames share
+        // the same nearest-stand convention.
+        private static Vector3 NearestLobbySpotTo(Player player)
+        {
+            if (player == null || player.PlayerBody == null) return LobbySpots[0];
+            Vector3 bp = player.PlayerBody.transform.position;
+            Vector3 best = LobbySpots[0];
+            float bestSq = float.MaxValue;
+            for (int i = 0; i < LobbySpots.Length; i++)
+            {
+                Vector3 s = LobbySpots[i];
+                float dx = bp.x - s.x;
+                float dz = bp.z - s.z;
+                float d2 = dx * dx + dz * dz;
+                if (d2 < bestSq) { bestSq = d2; best = s; }
+            }
+            return best;
+        }
+
         public static void OnClientDisconnect(ulong clientId)
         {
             if (!NetworkRoles.IsServer) return;
@@ -515,6 +621,14 @@ namespace MyPuckMod
             // restore on disconnect.)
 
             string leavingName = leaving.Name;
+            // Clear the leaver's HUD BEFORE pulling them from _players.
+            // FinalizeDuel and BroadcastHudThrottled both iterate _players,
+            // so once removed the leaver would never receive the teardown —
+            // a player who switched to spectator (or soft-disconnected)
+            // mid-round, most visibly during the FINAL results linger, would
+            // keep the curling score / FINAL banner stuck on screen forever.
+            // Mirrors DartsDuel.OnClientDisconnect.
+            try { OpenWorldNetworkSync.SendActivityToClient(clientId, false, null, 0f); } catch { }
             _players.Remove(clientId);
 
             if (_players.Count == 0)
@@ -907,16 +1021,13 @@ namespace MyPuckMod
             Player p = pm?.GetPlayerByClientId(activeId);
             if (p == null) return;
 
-            // Spawn position: 0.3 m behind the thrower-stand position
-            // (toward the back of the queue) so the player can step
-            // forward into the throw.  Direction toward house is
-            // (house - stand) — that's "forward" for the thrower.
-            Vector3 standPos = ResolveStandPos(activeId);
-            Vector3 toHouse  = ActivityTeleports.CurlingHouseCenter - standPos;
-            toHouse.y = 0f;
-            if (toHouse.sqrMagnitude < 1e-4f) toHouse = Vector3.forward;
-            else toHouse.Normalize();
-            Vector3 spawnPos = standPos - toHouse * 0.3f + Vector3.up * 0.4f;
+            // Spawn position: prefer the thrower's own /owp_spawn location
+            // — in front of their body, exactly where a normal puck appears
+            // in darts/skeeball — so the stone lands next to wherever the
+            // player is actually standing instead of snapping back to the
+            // fixed stand.  Falls back to the cached stand when the player
+            // is outside the curling queue (see ResolveStoneSpawnPos).
+            Vector3 spawnPos = ResolveStoneSpawnPos(p, activeId);
 
             var pkm = MonoBehaviourSingleton<PuckManager>.Instance;
             if (pkm == null) return;
@@ -991,14 +1102,16 @@ namespace MyPuckMod
         /// <summary>
         /// Snapshot each participant's thrower stand onto Entry.StandPos
         /// in stable order (uses <see cref="_memberOrder"/>, not
-        /// Dictionary enumeration which is undocumented-stable on .NET
-        /// Framework).  Format-aware:
-        ///   * Teams (2v2) — teammates SHARE a stand (Team 0 → A,
-        ///     Team 1 → B), matching real curling where teams stand
-        ///     together at one end.
-        ///   * Solo / Duel / FFA — stands ALTERNATE by member order so
-        ///     a 1v1 faces off across opposite ends and a 3-way FFA
-        ///     spreads across both stands.
+        /// Dictionary enumeration which is undocumented-stable on
+        /// .NET Framework).  Idx-based assignment across
+        /// <see cref="LobbySpots"/> — matches darts and skeeball so
+        /// every minigame spreads participants the same way.  Each
+        /// player gets a unique pre-spaced spot; no per-slot lateral
+        /// offset needed.  Team-grouped stand sharing was removed
+        /// alongside the move to the shared 8-spot pattern; the throw
+        /// rotation in <see cref="BuildThrowOrder"/> still pairs by
+        /// <see cref="Entry.Team"/> in Teams format, so play order
+        /// stays correct even though physical positions don't pair.
         /// </summary>
         private static void AssignStands()
         {
@@ -1006,12 +1119,7 @@ namespace MyPuckMod
             {
                 ulong id = _memberOrder[i];
                 if (!_players.TryGetValue(id, out var entry)) continue;
-                bool useA = (_format == Format.Teams)
-                    ? (entry.Team == 0)
-                    : (i % 2 == 0);
-                entry.StandPos = useA
-                    ? ActivityTeleports.CurlingA_Body
-                    : ActivityTeleports.CurlingB_Body;
+                entry.StandPos = LobbySpots[i % LobbySpots.Length];
             }
         }
 
@@ -1019,49 +1127,90 @@ namespace MyPuckMod
         {
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             if (pm == null) return;
-            // Per-stand counter so multiple players going to the same
-            // stand (Teams teammates, or odd-numbered formats) land
-            // SIDE-BY-SIDE rather than stacking on the same world
-            // point.  Without this, the previous-frame physics had four
-            // players appearing as one cluster at game launch — they
-            // were teleported into each other and the cleanup push
-            // happened over the next few frames.
-            int countA = 0, countB = 0;
             for (int i = 0; i < _memberOrder.Count; i++)
             {
                 ulong id = _memberOrder[i];
                 if (!_players.TryGetValue(id, out var entry)) continue;
                 Player p = pm.GetPlayerByClientId(id);
                 if (p == null) continue;
-
-                bool atA = entry.StandPos == ActivityTeleports.CurlingA_Body;
-                int slot = atA ? countA++ : countB++;
-
-                // Lateral spread perpendicular to the stand → house
-                // axis.  Slots 0, 1, 2 → offsets 0m, +1.5m, -1.5m so
-                // up to three players per stand stay on the throwing
-                // line without overlapping.
-                Vector3 toHouse = ActivityTeleports.CurlingHouseCenter - entry.StandPos;
-                toHouse.y = 0f;
-                Vector3 sideways = toHouse.sqrMagnitude > 1e-4f
-                    ? Vector3.Cross(Vector3.up, toHouse.normalized)
-                    : Vector3.right;
-                float lateral = (slot == 0) ? 0f
-                              : (slot == 1) ? 1.5f
-                              : -1.5f;
-                Vector3 spot = entry.StandPos + sideways * lateral;
-                TeleportPlayerBodyTo(p, spot);
+                // Each player has a unique cached StandPos from
+                // AssignStands; TeleportPlayerBodyTo aims facing
+                // toward CurlingHouseCenter per-spot.
+                TeleportPlayerBodyTo(p, entry.StandPos);
             }
         }
 
         private static Vector3 ResolveStandPos(ulong clientId)
         {
-            // Reads the cached StandPos snapshotted at Start.  Fail-safe
-            // default (Stand A) if the lookup misses, so a stray call
-            // for a disconnected player doesn't NRE.
+            // Reads the cached StandPos snapshotted at Start.  Fail-
+            // safe default (slot 0) if the lookup misses, so a stray
+            // call for a disconnected player doesn't NRE.
             if (_players.TryGetValue(clientId, out var entry))
                 return entry.StandPos;
-            return ActivityTeleports.CurlingA_Body;
+            return LobbySpots[0];
+        }
+
+        // How far in front of the thrower's body a fresh stone drops when
+        // they're inside the queue — a touch shorter than the standard
+        // 2.1 m puck spawn (ComputeSpawnInFrontPosition) because stones
+        // are 1.5× scale and we want them to land clear of the queue
+        // boundary so a fresh stone is never born already-"released".
+        private const float StoneSpawnInFrontDist = 1.5f;
+
+        /// <summary>
+        /// Where a fresh stone spawns for <paramref name="activeId"/>.
+        /// Mirrors how darts/skeeball drop a normal puck on /owp_spawn:
+        /// if the thrower is standing inside the curling queue area, the
+        /// stone appears in front of their body (their own /owp_spawn
+        /// location) so it lands wherever they actually are.  The
+        /// forward offset is bounds-checked against the queue volume —
+        /// if projecting it forward would cross out of the queue (player
+        /// facing away from the house, or right at the queue edge) we
+        /// fall back to the cached stand rather than the body, so the
+        /// stone can neither spawn past the release boundary nor be born
+        /// overlapping the still-collidable player.  Outside the queue
+        /// entirely we use the same stand fallback, 0.3 m back toward the
+        /// queue so the player can step forward into the throw.
+        /// </summary>
+        private static Vector3 ResolveStoneSpawnPos(Player p, ulong activeId)
+        {
+            var body = p != null ? p.PlayerBody : null;
+            if (body != null
+                && QueueAreaRegistry.IsInsideArea(body.transform.position, LobbyKind.CurlingDuel))
+            {
+                Vector3 bodyPos = body.transform.position;
+                Vector3 fwd = body.transform.forward; fwd.y = 0f;
+                if (fwd.sqrMagnitude < 1e-4f) fwd = Vector3.forward;
+                else fwd.Normalize();
+                Vector3 inFront = bodyPos + fwd * StoneSpawnInFrontDist;
+                // Honour the in-front point only while it stays inside the
+                // queue.  If projecting forward crosses out (player at the
+                // queue edge or facing away from the house) we deliberately
+                // DON'T spawn at the body itself — a stone born overlapping
+                // the still-collidable player body (the lock only fires
+                // once a stone LEAVES the queue) gets ejected by the
+                // physics solver and can shoot out of the queue, instantly
+                // "releasing" it.  Fall through to the stand instead.
+                if (QueueAreaRegistry.IsInsideArea(inFront, LobbyKind.CurlingDuel))
+                {
+                    // Stone rides at sheet height regardless of where the
+                    // body transform origin sits (the pivot is ~1 m up).
+                    inFront.y = ActivityTeleports.CurlingHouseCenter.y + 0.4f;
+                    return inFront;
+                }
+            }
+
+            // Fallback: cached stand, 0.3 m back toward the back of the
+            // queue.  Direction toward house is (house - stand) — that's
+            // "forward" for the thrower.
+            Vector3 standPos = ResolveStandPos(activeId);
+            Vector3 toHouse  = ActivityTeleports.CurlingHouseCenter - standPos;
+            toHouse.y = 0f;
+            if (toHouse.sqrMagnitude < 1e-4f) toHouse = Vector3.forward;
+            else toHouse.Normalize();
+            Vector3 fallback = standPos - toHouse * 0.3f;
+            fallback.y = standPos.y + 0.4f;
+            return fallback;
         }
 
         private static void TeleportPlayerBodyTo(Player player, Vector3 pos)
@@ -1332,9 +1481,40 @@ namespace MyPuckMod
                                       + rightVec * (lateralRatio * SweepTurnCoefficient * SweepTurnDirection * dt);
 
                 extras.CurlingSweepTimeUsed += dt;
+
+                // Diagnostic: throttled per-stone log so we can
+                // verify sweep is actually firing in playtest
+                // without spamming every physics frame.  Logs at
+                // most twice per second per stone — enough to see
+                // a successful sweep window without flooding.
+                if (!_lastSweepLogAbs.TryGetValue(stone, out float lastLog)
+                    || Time.time - lastLog > 0.5f)
+                {
+                    _lastSweepLogAbs[stone] = Time.time;
+                    float gestureSpeed = (bladeTipVel - bodyVel).magnitude;
+                    string side = lateralRatio > 0.05f ? "RIGHT"
+                                : lateralRatio < -0.05f ? "LEFT"
+                                : "CENTRE";
+                    Debug.Log("[OWP] CurlingDuel sweep — applied; "
+                              + "stoneSpeed=" + speed.ToString("0.00")
+                              + " budget=" + extras.CurlingSweepTimeUsed.ToString("0.00")
+                              + "/" + SweepBudgetSec
+                              + " sweeperId=" + pl.OwnerClientId
+                              + " gestureSpeed=" + gestureSpeed.ToString("0.00")
+                              + " bladeSide=" + side
+                              + " lateralRatio=" + lateralRatio.ToString("+0.00;-0.00")
+                              + " (turnCoef=" + SweepTurnCoefficient + ")");
+                }
                 return;
             }
         }
+
+        // Per-stone last-log timestamp for the ApplySweep diagnostic.
+        // Throttles the success log to ~2 Hz per stone so a 3-second
+        // sweep window produces ~6 lines instead of ~180.  Cleared
+        // alongside _stoneThrower / _roundPucks in FinalizeDuel.
+        private static readonly Dictionary<Puck, float> _lastSweepLogAbs
+            = new Dictionary<Puck, float>();
 
         /// <summary>
         /// True if <paramref name="stonePos"/> has crossed the tee
@@ -1520,6 +1700,72 @@ namespace MyPuckMod
             return Mathf.Sqrt(dx * dx + dz * dz);
         }
 
+        /// <summary>
+        /// Pure-read "if the end stopped now" projection — mirrors
+        /// <see cref="ComputeScoresIntoEntries"/>'s closest-rock rule
+        /// but doesn't touch Entry.LastEndScore (so the real
+        /// end-of-round compute isn't polluted).  Returns a HUD-
+        /// ready coloured segment or null when there's nothing to
+        /// project (solo / no stones in house).  Re-evaluated on
+        /// every BuildPhase call so takeouts that change the
+        /// standing reflect immediately on the multi-mode HUD.
+        /// </summary>
+        private static string BuildProjectionLine()
+        {
+            if (_format == Format.Solo) return null;
+
+            // Collect every live, in-house stone with its owner +
+            // side.  Mirrors the gather loop in
+            // ComputeScoresIntoEntries verbatim.
+            var stoneScores = new List<(ulong ownerId, int side, float dist)>();
+            foreach (var puck in _roundPucks)
+            {
+                if (puck == null || puck.Rigidbody == null) continue;
+                var extras = puck.GetComponent<PuckExtras>();
+                if (extras == null || extras.Invalid || !extras.Released) continue;
+                if (!_stoneThrower.TryGetValue(puck, out var ownerId)) continue;
+                if (!_players.TryGetValue(ownerId, out var owner)) continue;
+                float d = XZDistanceToHouseCenter(puck.Rigidbody.position);
+                if (d > HouseRadius) continue;
+                int side = (_format == Format.Teams) ? owner.Team : (int)ownerId;
+                stoneScores.Add((ownerId, side, d));
+            }
+
+            if (stoneScores.Count == 0) return null;
+
+            stoneScores.Sort((a, b) => a.dist.CompareTo(b.dist));
+            int winningSide = stoneScores[0].side;
+            int winningPoints = 0;
+            ulong winnerOwnerForDuel = stoneScores[0].ownerId;
+            for (int i = 0; i < stoneScores.Count; i++)
+            {
+                if (stoneScores[i].side != winningSide) break;
+                // Blank-end tiebreak — same epsilon as real compute.
+                if (i + 1 < stoneScores.Count
+                    && stoneScores[i + 1].side != winningSide
+                    && stoneScores[i + 1].dist - stoneScores[i].dist < ScoringEpsilon)
+                {
+                    return "<color=#FFD43B>Projected: BLANK END</color>";
+                }
+                winningPoints++;
+            }
+
+            if (winningPoints == 0) return null;
+
+            if (_format == Format.Teams)
+            {
+                string label = winningSide == 0 ? "Blue" : "Red";
+                return "<color=#33FF66>Projected: " + label + " +" + winningPoints + "</color>";
+            }
+
+            // Duel / FFA: name the leading player.
+            if (_players.TryGetValue(winnerOwnerForDuel, out var winner))
+            {
+                return "<color=#33FF66>Projected: " + winner.Name + " +" + winningPoints + "</color>";
+            }
+            return null;
+        }
+
         // ── Internals: teardown ─────────────────────────────────────────
 
         private static void FinalizeDuel()
@@ -1592,6 +1838,7 @@ namespace MyPuckMod
             _roundPucks.Clear();
             _stoneThrower.Clear();
             _stoneRestStartAbs.Clear();
+            _lastSweepLogAbs.Clear();
             _settleTimeoutAbs          = 0f;
             _resultsEndAbs             = 0f;
             _outOfAreaCancelAtAbs      = 0f;
@@ -1695,8 +1942,7 @@ namespace MyPuckMod
         {
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             if (pm == null) return false;
-            Vector3 mid = ((ActivityTeleports.CurlingA_Body + ActivityTeleports.CurlingB_Body) * 0.5f
-                          + ActivityTeleports.CurlingHouseCenter) * 0.5f;
+            Vector3 mid = (StandCentroid + ActivityTeleports.CurlingHouseCenter) * 0.5f;
             float sqLimit = OutOfAreaDistance * OutOfAreaDistance;
             int resolvable = 0;
             foreach (var entry in _players.Values)
@@ -1899,9 +2145,13 @@ namespace MyPuckMod
             string betweenMulti = (now < _lastShotInfoUntilAbs && !string.IsNullOrEmpty(_lastShotInfo))
                 ? _lastShotInfo + " · "
                 : "";
-            return string.IsNullOrEmpty(others)
-                ? betweenMulti + multiLabel
-                : betweenMulti + multiLabel + " · " + others;
+            // Live "if the end stopped now" projection — recomputed
+            // every HUD push so takeouts that change the standing
+            // reflect immediately.
+            string projection = BuildProjectionLine();
+            string trail = string.IsNullOrEmpty(others) ? "" : " · " + others;
+            if (!string.IsNullOrEmpty(projection)) trail += " · " + projection;
+            return betweenMulti + multiLabel + trail;
         }
 
         // Walk every still-live stone in <see cref="_roundPucks"/> and

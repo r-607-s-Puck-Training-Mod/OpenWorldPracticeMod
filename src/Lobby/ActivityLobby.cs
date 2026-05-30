@@ -193,13 +193,15 @@ namespace MyPuckMod.Lobby
                     }
                     break;
                 case LobbyKind.SkeeballDuel:
-                    // Solo (1-player) ignores the mode — fall through
-                    // so the side panel doesn't lie about "PvP" when
-                    // there's nobody to PvP against.
+                    // All modes are turn-based PvP; mode just sets
+                    // shot count per player (6 / 9 / 16).  Solo
+                    // (1-player) still uses the chosen count but
+                    // skips the win/loss framing.
                     switch ((SkeeballGameMode)mode)
                     {
-                        case SkeeballGameMode.PvP:  return "PvP (turn-based)";
-                        case SkeeballGameMode.CoOp: return "Co-op (team score)";
+                        case SkeeballGameMode.Balls6:  return "6 balls";
+                        case SkeeballGameMode.Balls9:  return "9 balls";
+                        case SkeeballGameMode.Balls16: return "16 balls";
                     }
                     break;
             }
