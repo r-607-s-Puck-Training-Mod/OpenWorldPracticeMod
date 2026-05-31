@@ -31,6 +31,16 @@ namespace MyPuckMod.Net
         // halo) inside ApplyPropSpawnClientSide.  Used by
         // DartBoardSticker to leave a per-hit marker on the dartboard.
         DartMarker    = 8,
+        // SkeeballGlow is another synthetic glow-halo prop (same procedural
+        // additive halo as DartMarker), fired briefly over a skeeball
+        // scoring disc when a puck scores in it.  Unlike DartMarker — whose
+        // colour is derived client-side from the owner's team — a
+        // SkeeballGlow carries its zone POINTS value in the spawn's
+        // ownerClientId field (1000 / 5000 / 10000), and the client maps
+        // that to the matching pink / cyan / green tint via
+        // SkeeballDuel.PopColor.  Server schedules its despawn after a
+        // short pulse (see SkeeballZone.EmitZoneGlow).
+        SkeeballGlow  = 9,
     }
 
     public static class OpenWorldNetworkSync
@@ -178,6 +188,15 @@ namespace MyPuckMod.Net
         // and periodically while the open world is active; clients advance the
         // value locally between syncs (see DayNightCycle).
         private const string CMM_SERVER_TIME       = "OWPMOD/ServerTime";
+        // Server → all clients: spawn a world-space floating "hit number"
+        // (darts "+57", skeeball "+1000", curling "Alice · 1.2m",
+        // time-trial "Leader" / "+10s").  Rendered by FloatingWorldText,
+        // anchored to a puck NetworkObjectId / player head clientId / fixed
+        // world position.  Payload: byte anchorKind, ulong anchorId,
+        // 3×float pos, byte style (0 pop, 1 persistent, 2 clear),
+        // 3×float RGB, float lifetime, float vOffset, ushort+utf8 tag,
+        // ushort+utf8 text.
+        private const string CMM_FLOAT_TEXT        = "OWPMOD/FloatText";
 
         // Cached so we can re-register if the NetworkManager singleton swaps
         // (host migration, server restart, etc).
@@ -531,6 +550,7 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_CURLING_STONE,    OnCurlingStoneMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PUCK_LOCK,        OnPuckLockMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_SERVER_TIME,      OnServerTimeMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_FLOAT_TEXT,       OnFloatTextMessage);
                     _registered = true;
                     Debug.Log("[OWP] CMM handlers registered (Enter/Leave/Cmd/Hello/PropSpawn/PropClear/PropMove/Chunks/AdminStatus/ConfigPreset/CustomConfig/DartsChallenge/Lobby).");
                 }
@@ -1485,12 +1505,19 @@ namespace MyPuckMod.Net
         /// score updates don't keep restarting the target-session
         /// countdown.
         /// </summary>
-        public static void SendScoreActivityToClient(ulong clientId, string phaseText, string timeText)
+        // <paramref name="participantKind"/> tags this client as an
+        // active participant of a specific lobby minigame (0xFF = none /
+        // not a lobby game).  The client stores it on the ActivityHud so
+        // the "leave the play area" prompt knows which game it's in and
+        // which queue area to watch.  Trailing byte so the existing
+        // phase/time decode is untouched up to that point.
+        public static void SendScoreActivityToClient(ulong clientId, string phaseText, string timeText,
+            byte participantKind = 0xFF)
         {
             var nmSelf = NetworkManager.Singleton;
             if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
             {
-                ApplyScoreActivityLocally(phaseText, timeText);
+                ApplyScoreActivityLocally(phaseText, timeText, participantKind);
                 return;
             }
 
@@ -1505,8 +1532,8 @@ namespace MyPuckMod.Net
                     ? System.Array.Empty<byte>()
                     : System.Text.Encoding.UTF8.GetBytes(timeText);
 
-                // 1 (kind=2) + 2 (phaseLen) + N + 2 (timeLen) + M bytes.
-                int size = 1 + 2 + phaseBytes.Length + 2 + timeBytes.Length;
+                // 1 (kind=2) + 2 (phaseLen) + N + 2 (timeLen) + M + 1 (participantKind) bytes.
+                int size = 1 + 2 + phaseBytes.Length + 2 + timeBytes.Length + 1;
                 var writer = new FastBufferWriter(size, Allocator.Temp, 512);
                 try
                 {
@@ -1517,6 +1544,7 @@ namespace MyPuckMod.Net
                     writer.WriteValueSafe((ushort)timeBytes.Length);
                     for (int i = 0; i < timeBytes.Length; i++)
                         writer.WriteValueSafe(timeBytes[i]);
+                    writer.WriteValueSafe(participantKind);
                     cmm.SendNamedMessage(CMM_ACTIVITY, clientId, writer);
                 }
                 finally { writer.Dispose(); }
@@ -1531,13 +1559,14 @@ namespace MyPuckMod.Net
         // ActivityHud writes happen on the main thread (CMM callbacks
         // arrive on a network thread).  Kind distinguishes the three
         // wire formats: end, begin (countdown), score-display.
-        public enum ActivityKind : byte { End = 0, Begin = 1, ScoreDisplay = 2, Warning = 3, WarningClear = 4 }
+        public enum ActivityKind : byte { End = 0, Begin = 1, ScoreDisplay = 2, Warning = 3, WarningClear = 4, RespawnTip = 5 }
         public struct PendingActivity
         {
             public ActivityKind Kind;
             public string Label;
             public float  DurationSeconds;
             public string TimeLine;          // score-display only
+            public byte   ParticipantKind;   // score-display only; 0xFF = none
         }
         public static readonly System.Collections.Generic.Queue<PendingActivity> PendingActivities
             = new System.Collections.Generic.Queue<PendingActivity>();
@@ -1550,14 +1579,18 @@ namespace MyPuckMod.Net
                 reader.ReadValueSafe(out byte kindByte);
                 if (kindByte == 2)
                 {
-                    // Score-display: phase string + time string, no duration.
+                    // Score-display: phase string + time string, no
+                    // duration, then a trailing participant-kind byte
+                    // (0xFF = not a lobby minigame).
                     string phase = ReadStringFrom(reader);
                     string time  = ReadStringFrom(reader);
+                    reader.ReadValueSafe(out byte participantKind);
                     PendingActivities.Enqueue(new PendingActivity
                     {
-                        Kind      = ActivityKind.ScoreDisplay,
-                        Label     = phase,
-                        TimeLine  = time,
+                        Kind            = ActivityKind.ScoreDisplay,
+                        Label           = phase,
+                        TimeLine        = time,
+                        ParticipantKind = participantKind,
                     });
                     return;
                 }
@@ -1577,6 +1610,20 @@ namespace MyPuckMod.Net
                 if (kindByte == 4)
                 {
                     PendingActivities.Enqueue(new PendingActivity { Kind = ActivityKind.WarningClear });
+                    return;
+                }
+                if (kindByte == 5)
+                {
+                    // Respawn-puck start tip: float seconds + byte participantKind
+                    // (0xFF = solo target practice / not a lobby minigame).
+                    reader.ReadValueSafe(out float tipSeconds);
+                    reader.ReadValueSafe(out byte tipKind);
+                    PendingActivities.Enqueue(new PendingActivity
+                    {
+                        Kind            = ActivityKind.RespawnTip,
+                        DurationSeconds = tipSeconds,
+                        ParticipantKind = tipKind,
+                    });
                     return;
                 }
 
@@ -1634,10 +1681,11 @@ namespace MyPuckMod.Net
             else        UI.ActivityHud.Instance?.EndActivity();
         }
 
-        internal static void ApplyScoreActivityLocally(string phaseText, string timeText)
+        internal static void ApplyScoreActivityLocally(string phaseText, string timeText,
+            byte participantKind = 0xFF)
         {
             UI.ActivityHud.EnsureCreated();
-            UI.ActivityHud.Instance?.BeginScoreActivity(phaseText, timeText);
+            UI.ActivityHud.Instance?.BeginScoreActivity(phaseText, timeText, participantKind);
         }
 
         internal static void ApplyWarningLocally(string label, float durationSeconds)
@@ -1649,6 +1697,72 @@ namespace MyPuckMod.Net
         internal static void ApplyWarningClearLocally()
         {
             UI.ActivityHud.Instance?.ClearWarning();
+        }
+
+        internal static void ApplyRespawnTipLocally(byte participantKind, float seconds)
+        {
+            UI.OWPUI.Instance?.ShowRespawnTip(participantKind, seconds);
+        }
+
+        // Per-client throttle for the respawn-puck start tip.  Solo target
+        // practice re-issues a Begin (and would re-announce the tip) for
+        // every fresh target, so dedupe rapid solo repeats; lobby minigames
+        // fire once at their discrete launch and bypass it.
+        private static readonly System.Collections.Generic.Dictionary<ulong, float> _lastRespawnTipAbs
+            = new System.Collections.Generic.Dictionary<ulong, float>();
+        private const float RespawnTipCooldownSec = 20f;
+
+        /// <summary>
+        /// Server → owning client: show the brief "press X to respawn your
+        /// puck" tip on the participant's HUD when their minigame starts.
+        /// <paramref name="participantKind"/> is the <see cref="MyPuckMod.Lobby.LobbyKind"/>
+        /// byte for lobby games, or 0xFF for solo target practice.  Callers
+        /// decide per-game whether respawn applies (e.g. Time Trial only
+        /// announces it in Normal mode — Hard blocks puck respawn).  Host
+        /// short-circuits to the local popup.
+        /// </summary>
+        public static void Server_AnnounceRespawnTip(ulong clientId, byte participantKind, float seconds = 5f)
+        {
+            if (!NetworkRoles.IsServer) return;
+            if (participantKind == 0xFF)
+            {
+                float now = Time.time;
+                if (_lastRespawnTipAbs.TryGetValue(clientId, out var last)
+                    && now - last < RespawnTipCooldownSec)
+                    return;
+                _lastRespawnTipAbs[clientId] = now;
+            }
+            SendRespawnTipToClient(clientId, participantKind, seconds);
+        }
+
+        private static void SendRespawnTipToClient(ulong clientId, byte participantKind, float seconds)
+        {
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
+            {
+                ApplyRespawnTipLocally(participantKind, seconds);
+                return;
+            }
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                // 1 (kind=5) + 4 (seconds) + 1 (participantKind) bytes.
+                var writer = new FastBufferWriter(1 + 4 + 1, Allocator.Temp, 64);
+                try
+                {
+                    writer.WriteValueSafe((byte)5);
+                    writer.WriteValueSafe(seconds);
+                    writer.WriteValueSafe(participantKind);
+                    cmm.SendNamedMessage(CMM_ACTIVITY, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendRespawnTipToClient failed: " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -1995,6 +2109,148 @@ namespace MyPuckMod.Net
                 Debug.LogWarning("[OWP] OnCurlingStoneMessage decode failed: " + ex.Message);
             }
         }
+
+        // ── Floating world text (server → all clients) ──────────────────
+        // Reusable world-space "hit number" pops + persistent labels.  Host
+        // enqueues locally (CMM doesn't loop back to self); remote clients
+        // decode in OnFloatTextMessage.  Drained on the client main thread in
+        // PuckAttackBehaviour.Update → FloatingWorldText.Spawn / .Clear.
+
+        public struct PendingFloatText
+        {
+            public byte    AnchorKind;   // 0 puck netId, 1 player-head clientId, 2 world pos
+            public ulong   AnchorId;
+            public Vector3 Pos;
+            public byte    Style;        // 0 pop, 1 persistent, 2 clear
+            public Color   Color;
+            public float   Lifetime;
+            public float   VOffset;
+            public string  Tag;
+            public string  Text;
+        }
+        public static readonly System.Collections.Generic.Queue<PendingFloatText> PendingFloatTexts
+            = new System.Collections.Generic.Queue<PendingFloatText>();
+
+        /// <summary>
+        /// Server → clients: spawn / update / clear a floating world-space
+        /// label.  See the wire-format note on CMM_FLOAT_TEXT.  Host enqueues
+        /// locally so its own client renders the label too.  Prefer the
+        /// PopOverPuck / PopOverHead / SetHeadLabel / SetPuckLabel /
+        /// ClearFloatingText wrappers at call sites.
+        /// </summary>
+        public static void BroadcastFloatingText(byte anchorKind, ulong anchorId, Vector3 pos,
+            string text, Color color, byte style, string tag, float lifetime, float vOffset)
+        {
+            if (!NetworkRoles.IsServer) return;
+            var nm = NetworkManager.Singleton;
+            if (nm == null) return;
+
+            // Host: render on the host's own client (CMM doesn't loop back).
+            if (nm.IsHost)
+            {
+                PendingFloatTexts.Enqueue(new PendingFloatText
+                {
+                    AnchorKind = anchorKind, AnchorId = anchorId, Pos = pos,
+                    Style = style, Color = color, Lifetime = lifetime,
+                    VOffset = vOffset, Tag = tag ?? "", Text = text ?? "",
+                });
+            }
+
+            int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1
+                                          : nm.ConnectedClientsIds.Count;
+            if (remoteClients <= 0) return;
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                byte[] tagBytes  = string.IsNullOrEmpty(tag)  ? System.Array.Empty<byte>() : System.Text.Encoding.UTF8.GetBytes(tag);
+                byte[] textBytes = string.IsNullOrEmpty(text) ? System.Array.Empty<byte>() : System.Text.Encoding.UTF8.GetBytes(text);
+                int cap = 1 + 8 + 12 + 1 + 12 + 4 + 4 + 2 + tagBytes.Length + 2 + textBytes.Length;
+                var writer = new FastBufferWriter(cap, Allocator.Temp, cap);
+                try
+                {
+                    writer.WriteValueSafe(anchorKind);
+                    writer.WriteValueSafe(anchorId);
+                    writer.WriteValueSafe(pos.x); writer.WriteValueSafe(pos.y); writer.WriteValueSafe(pos.z);
+                    writer.WriteValueSafe(style);
+                    writer.WriteValueSafe(color.r); writer.WriteValueSafe(color.g); writer.WriteValueSafe(color.b);
+                    writer.WriteValueSafe(lifetime);
+                    writer.WriteValueSafe(vOffset);
+                    writer.WriteValueSafe((ushort)tagBytes.Length);
+                    for (int i = 0; i < tagBytes.Length; i++) writer.WriteValueSafe(tagBytes[i]);
+                    writer.WriteValueSafe((ushort)textBytes.Length);
+                    for (int i = 0; i < textBytes.Length; i++) writer.WriteValueSafe(textBytes[i]);
+                    cmm.SendNamedMessageToAll(CMM_FLOAT_TEXT, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] BroadcastFloatingText failed: " + ex.Message);
+            }
+        }
+
+        private static void OnFloatTextMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return;  // host enqueued locally
+            try
+            {
+                reader.ReadValueSafe(out byte anchorKind);
+                reader.ReadValueSafe(out ulong anchorId);
+                reader.ReadValueSafe(out float x);
+                reader.ReadValueSafe(out float y);
+                reader.ReadValueSafe(out float z);
+                reader.ReadValueSafe(out byte style);
+                reader.ReadValueSafe(out float r);
+                reader.ReadValueSafe(out float g);
+                reader.ReadValueSafe(out float b);
+                reader.ReadValueSafe(out float lifetime);
+                reader.ReadValueSafe(out float vOffset);
+                reader.ReadValueSafe(out ushort tagLen);
+                var tagBytes = new byte[tagLen];
+                for (int i = 0; i < tagLen; i++) reader.ReadValueSafe(out tagBytes[i]);
+                reader.ReadValueSafe(out ushort textLen);
+                var textBytes = new byte[textLen];
+                for (int i = 0; i < textLen; i++) reader.ReadValueSafe(out textBytes[i]);
+
+                PendingFloatTexts.Enqueue(new PendingFloatText
+                {
+                    AnchorKind = anchorKind, AnchorId = anchorId,
+                    Pos = new Vector3(x, y, z), Style = style,
+                    Color = new Color(r, g, b, 1f), Lifetime = lifetime, VOffset = vOffset,
+                    Tag  = tagLen  > 0 ? System.Text.Encoding.UTF8.GetString(tagBytes)  : "",
+                    Text = textLen > 0 ? System.Text.Encoding.UTF8.GetString(textBytes) : "",
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnFloatTextMessage decode failed: " + ex.Message);
+            }
+        }
+
+        // Convenience wrappers — keep the game hooks one line each.
+
+        /// Transient score pop over a puck (by NetworkObjectId).
+        public static void PopOverPuck(ushort puckId, Vector3 puckPos, string text, Color color)
+            => BroadcastFloatingText(0, puckId, puckPos, text, color, 0, null, 0f, 0.45f);
+
+        /// Transient pop over a player's head (by clientId).
+        public static void PopOverHead(ulong clientId, Vector3 bodyPos, string text, Color color)
+            => BroadcastFloatingText(1, clientId, bodyPos, text, color, 0, null, 0f, 1.25f);
+
+        /// Persistent tag-keyed label over a player's head (re-send to move it
+        /// to a new clientId; ClearFloatingText to remove).
+        public static void SetHeadLabel(string tag, ulong clientId, Vector3 bodyPos, string text, Color color)
+            => BroadcastFloatingText(1, clientId, bodyPos, text, color, 1, tag, 0f, 1.45f);
+
+        /// Persistent label over a puck; auto-clears when the puck despawns
+        /// (curling stones at round end) or after <paramref name="lifetime"/>.
+        public static void SetPuckLabel(ushort puckId, Vector3 puckPos, string text, Color color, float lifetime)
+            => BroadcastFloatingText(0, puckId, puckPos, text, color, 1, "puck_" + puckId, lifetime, 0.55f);
+
+        /// Clear a tagged persistent label.
+        public static void ClearFloatingText(string tag)
+            => BroadcastFloatingText(2, 0, Vector3.zero, null, Color.white, 2, tag, 0f, 0f);
 
         // ── Puck-vs-player collision lock (server → all clients) ────────
         // Mirror of PuckPlayerCollisionLock's server-side state.  CMM
@@ -2923,6 +3179,11 @@ namespace MyPuckMod.Net
                 case 5: MyPuckMod.Lobby.ActivityLobby.Invite(k, senderId, targetId); break;
                 case 6: MyPuckMod.Lobby.ActivityLobby.AcceptInvite(k, senderId);   break;
                 case 7: MyPuckMod.Lobby.ActivityLobby.DeclineInvite(k, senderId);  break;
+                // Leave a RUNNING minigame (forfeit your spot).  Kind is
+                // ignored — the server resolves which game the sender is
+                // a participant of.  Distinct from op 2 (Leave) which
+                // only touches the pre-launch lobby queue.
+                case 8: MyPuckMod.Lobby.ActivityLobby.LeaveRunningGame(senderId);  break;
                 default:
                     Debug.LogWarning("[OWP] Unknown lobby action op: " + op);
                     break;

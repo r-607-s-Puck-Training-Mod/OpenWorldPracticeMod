@@ -46,5 +46,25 @@ namespace MyPuckMod.Net
         /// no point spawning visual meshes on a server with no display.
         /// </summary>
         public static bool ShouldRenderVisuals => IsClient && !IsDedicatedServer;
+
+        /// <summary>
+        /// The local player's body transform, or null if not resolvable yet
+        /// (no NetworkManager / PlayerManager, or the body hasn't spawned).
+        /// Used by the world-dressing effects (snow, street lamps) and the
+        /// idle-location HUD to follow the local player.
+        /// </summary>
+        public static Transform LocalPlayerBody()
+        {
+            try
+            {
+                var nm = NetworkManager.Singleton;
+                if (nm == null) return null;
+                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                if (pm == null) return null;
+                var p = pm.GetPlayerByClientId(nm.LocalClientId);
+                return p != null && p.PlayerBody != null ? p.PlayerBody.transform : null;
+            }
+            catch { return null; }
+        }
     }
 }

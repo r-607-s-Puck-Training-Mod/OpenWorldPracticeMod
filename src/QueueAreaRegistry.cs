@@ -27,6 +27,12 @@ namespace MyPuckMod
         {
             public LobbyKind Kind;
             public GameObject Obj;
+            // Colliders resolved ONCE at Register time (null when the prefab
+            // carries none — the common case, since the queue-area prefabs ship
+            // visual-only).  Avoids a GetComponentsInChildren allocation on
+            // every TryFindContaining call, which the client lobby UI polls
+            // every frame via PollQueueAreaPresence.
+            public Collider[] Colliders;
             public Vector3 FallbackCenter;
             // Squared radius; 0 disables the fallback check.
             public float FallbackRadiusSq;
@@ -42,10 +48,22 @@ namespace MyPuckMod
         public static void Register(LobbyKind kind, GameObject obj,
             Vector3 fallbackCenter = default, float fallbackRadius = 0f)
         {
+            // Resolve the collider set up front.  The volumes never gain or
+            // lose colliders during a world session, and Clear() + re-register
+            // on the next open-world spawn refreshes them, so this snapshot
+            // stays valid for the entry's lifetime.
+            Collider[] cols = null;
+            if (obj != null)
+            {
+                cols = obj.GetComponentsInChildren<Collider>(true);
+                if (cols.Length == 0) cols = null;   // visual-only ⇒ distance fallback only
+            }
+
             _entries.Add(new Entry
             {
                 Kind = kind,
                 Obj = obj,
+                Colliders = cols,
                 FallbackCenter = fallbackCenter,
                 FallbackRadiusSq = fallbackRadius * fallbackRadius,
             });
@@ -107,7 +125,7 @@ namespace MyPuckMod
             for (int i = 0; i < _entries.Count; i++)
             {
                 var e = _entries[i];
-                if (e.Obj != null && AnyColliderContains(e.Obj, pos))
+                if (AnyColliderContains(e.Colliders, pos))
                 {
                     kind = e.Kind;
                     return true;
@@ -142,7 +160,7 @@ namespace MyPuckMod
             {
                 var e = _entries[i];
                 if (e.Kind != kind) continue;
-                if (e.Obj != null && AnyColliderContains(e.Obj, pos)) return true;
+                if (AnyColliderContains(e.Colliders, pos)) return true;
                 if (e.FallbackRadiusSq > 0f)
                 {
                     Vector3 delta = pos - e.FallbackCenter;
@@ -153,10 +171,9 @@ namespace MyPuckMod
             return false;
         }
 
-        private static bool AnyColliderContains(GameObject obj, Vector3 pos)
+        private static bool AnyColliderContains(Collider[] cols, Vector3 pos)
         {
-            var cols = obj.GetComponentsInChildren<Collider>(true);
-            if (cols == null || cols.Length == 0) return false;
+            if (cols == null) return false;
             for (int i = 0; i < cols.Length; i++)
             {
                 var c = cols[i];

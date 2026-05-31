@@ -71,25 +71,34 @@ namespace MyPuckMod.Net
         private static bool _haveSnapshot;
         private static bool _hookedSquareGeom;
 
-        // ── Hardcoded minimap parameters ────────────────────────────────
-        // These were previously tunable via /owp_map_* chat commands +
-        // OWPKeybindConfig fields, but the values are stable and tied to
-        // the shipped MiniMap.png — no benefit to user tuning.  Hardcoded
-        // here so they can't drift / be reset accidentally.
+        // ── Minimap parameters ──────────────────────────────────────────
+        // ANCHOR_*/SIZE_* define the marker Bounds (see BuildBounds).  They
+        // are the shipped, validated values; the runtime /owp_mapcal tool
+        // (SetCalibrationPoint) can override them via _calBounds while a dev
+        // re-solves the map, after which the solved numbers are baked back
+        // in here.  A geometry-derived approach was tried and abandoned —
+        // see the [[minimap-precision]] notes / git history.
         //
         //   AnchorX / AnchorZ — where on MiniMap.png the world spawn
         //     (world origin, 0,0,0) appears.  Read off the marked PNG.
         //   SizeX / SizeZ     — how many world-metres the image covers
-        //     along each axis.  Hand-calibrated by walking the platforms.
-        //   PuckChipPx        — puck dot pixel size (forced square via
-        //     subtree write in the Harmony postfix).
+        //     along each axis.  Solved via the 2-point calibration tool.
+        //   PuckChipScale     — uniform style.scale on the puck chip wrapper
+        //     (preserves the template's centring — see the postfix).
         //   PlayerChipScale   — uniform scale applied to player chip
         //     wrapper (preserves inner number/arrow detail).
         private const float ANCHOR_X = 0.53f;
         private const float ANCHOR_Z = 0.37f;
         private const float SIZE_X = 550f;
         private const float SIZE_Z = 550f;
-        private const float PUCK_CHIP_PX = 5f;
+        // Puck chip is now sized via style.scale (like the player chip),
+        // NOT by writing width/height across the subtree.  Resizing the
+        // subtree broke the vanilla centering offset (the dot is anchored
+        // so its CENTRE lands on the translate point via px-based margins),
+        // which made the puck dot sit up-and-left of its true position.
+        // Scaling preserves that centering, so the puck aligns with the
+        // player chips.  Tune size here.
+        private const float PUCK_CHIP_SCALE = 0.5f;
         private const float PLAYER_CHIP_SCALE = 0.75f;
         // Cached callback ref so ApplyRestore can UnregisterCallback when the
         // mod deactivates — without this the closure outlives the mod's
@@ -108,6 +117,25 @@ namespace MyPuckMod.Net
         private static Texture2D _outlineTexture;
         private static Texture2D _poiTexture;
 
+        // ── Calibrated bounds (2-point solve) ───────────────────────────
+        // The vanilla marker transform (decompiled UIMinimap.Update) is a
+        // pure per-axis affine map:
+        //   fracFromLeft = 0.5 - (worldX + center.x) / size.x   (X mirrored)
+        //   fracFromTop  = 0.5 + (worldZ + center.z) / size.z   (Z direct)
+        // so size.x and size.z are INDEPENDENT.  Geometry-derived bounds
+        // proved unreliable (the platform prefab carries oversized scenery
+        // renderers, and even the clean roots overshoot the hand-traced
+        // silhouette).  Instead we solve the four constants from two
+        // landmark points the dev marks in-game: each pairs the player's
+        // live world (x,z) with the pixel that landmark sits on in
+        // MiniMap.png.  When set, _calBounds overrides the legacy fallback
+        // constants.  Runtime-only (a dev calibration tool) — the solved
+        // numbers are logged so they can be baked in as the shipped values.
+        private static Bounds? _calBounds;
+        private static bool _calPoint1Set;
+        private static Vector2 _calWorld1; // (worldX, worldZ)
+        private static Vector2 _calFrac1;  // (fracX from left, fracZ from top)
+
         // Cached delegate for EventManager subscription so Disable can
         // unsubscribe without re-allocating a new closure.
         private static Action<Dictionary<string, object>> _onLevelSpawned;
@@ -115,21 +143,145 @@ namespace MyPuckMod.Net
 
         public static void Enable()
         {
+            // The minimap is purely a client visual.  A headless dedicated
+            // server has no UI to skin (and would otherwise load the PNGs and
+            // poke UIToolkit elements server-side), so make Enable a no-op
+            // there.  Clients connected to that server still run their own
+            // Enable and get the skinned minimap normally.
+            if (NetworkRoles.IsDedicatedServer) return;
             _active = true;
             HookLevelSpawn();
+            HookMinimapScale();
             PatchChipPostfix();
             Apply();
         }
 
         public static void Restore()
         {
+            // Symmetric with Enable — nothing was hooked/patched on a
+            // dedicated server, so there is nothing to tear down.
+            if (NetworkRoles.IsDedicatedServer) return;
             _active = false;
             UnhookLevelSpawn();
+            UnhookMinimapScale();
             UnpatchChipPostfix();
             ApplyRestore();
         }
 
         public static void Reapply() => Apply();
+
+        /// <summary>
+        /// Capture one calibration point.  <paramref name="worldPos"/> is the
+        /// player's live world position; (<paramref name="pixelX"/>,
+        /// <paramref name="pixelY"/>) is the pixel that same spot occupies on
+        /// MiniMap.png (top-left origin, as read in an image editor).  The
+        /// first call (index 1) stores the point; the second (index 2) solves
+        /// the per-axis affine map, applies it live, and logs the resulting
+        /// size/center so they can be baked in.  Returns a chat-feedback line.
+        /// </summary>
+        public static string SetCalibrationPoint(int index, Vector3 worldPos, float pixelX, float pixelY)
+        {
+            // Chat commands execute on the SERVER.  On a host that's also the
+            // local client, so calibration previews on the caller's own
+            // minimap.  On a headless dedicated server there is no local
+            // minimap to drive (and the solved bounds would never reach the
+            // remote admin's client), so calibration can't work there.
+            if (NetworkRoles.IsDedicatedServer)
+                return "Minimap calibration only works on a listen-server host — a dedicated "
+                       + "server has no local minimap. Calibrate on a host, then ship the values.";
+
+            // Convert pixel → fraction using the actual MiniMap.png size.
+            var tex = LoadCustomTexture();
+            float w = tex != null ? tex.width : 1080f;
+            float h = tex != null ? tex.height : 1080f;
+            float fx = pixelX / w;
+            float fz = pixelY / h;
+
+            if (index == 1)
+            {
+                _calWorld1 = new Vector2(worldPos.x, worldPos.z);
+                _calFrac1 = new Vector2(fx, fz);
+                _calPoint1Set = true;
+                Debug.Log("[OWP] Minimap cal P1: world=(" + worldPos.x.ToString("0.0") + ","
+                          + worldPos.z.ToString("0.0") + ") px=(" + pixelX.ToString("0") + ","
+                          + pixelY.ToString("0") + ") frac=(" + fx.ToString("0.000") + ","
+                          + fz.ToString("0.000") + ").");
+                return "Cal P1: world(" + worldPos.x.ToString("0.0") + "," + worldPos.z.ToString("0.0")
+                       + ") -> px(" + pixelX.ToString("0") + "," + pixelY.ToString("0")
+                       + "). Now skate to a FAR-APART landmark 2 and run /owp_mapcal2 <px> <py>.";
+            }
+
+            if (!_calPoint1Set)
+                return "Set point 1 first: /owp_mapcal1 <px> <py>.";
+
+            // Solve sx,sz,cx,cz from the two points.  Each axis is solved
+            // independently and needs spread on BOTH the world and image
+            // axis; if a landmark pair is degenerate on one axis we keep the
+            // current value for it (from a prior calibration or the fallback)
+            // rather than divide by ~0.
+            float wx1 = _calWorld1.x, wz1 = _calWorld1.y;
+            float fx1 = _calFrac1.x, fz1 = _calFrac1.y;
+            float wx2 = worldPos.x, wz2 = worldPos.z;
+            float fx2 = fx, fz2 = fz;
+
+            Bounds cur = _calBounds ?? new Bounds(
+                new Vector3((0.5f - ANCHOR_X) * SIZE_X, 0f, (ANCHOR_Z - 0.5f) * SIZE_Z),
+                new Vector3(SIZE_X, 1f, SIZE_Z));
+            float sx = cur.size.x, sz = cur.size.z, cx = cur.center.x, cz = cur.center.z;
+
+            const float eps = 0.01f;
+            bool solvedX = false, solvedZ = false;
+            if (Mathf.Abs(fx2 - fx1) > eps && Mathf.Abs(wx1 - wx2) > eps)
+            {
+                sx = (wx1 - wx2) / (fx2 - fx1);
+                cx = sx * (0.5f - fx1) - wx1;
+                solvedX = true;
+            }
+            if (Mathf.Abs(fz1 - fz2) > eps && Mathf.Abs(wz1 - wz2) > eps)
+            {
+                sz = (wz1 - wz2) / (fz1 - fz2);
+                cz = sz * (fz1 - 0.5f) - wz1;
+                solvedZ = true;
+            }
+
+            _calBounds = new Bounds(new Vector3(cx, 0f, cz), new Vector3(sx, 1f, sz));
+            _calPoint1Set = false; // consumed
+            if (_active) Apply();
+
+            // Separation between the two points — small spread on an axis
+            // makes that axis' scale very noise-sensitive (close points →
+            // unreliable size).  Logged so a weak calibration is obvious.
+            Debug.Log("[OWP] Minimap cal P2: world=(" + wx2.ToString("0.0") + "," + wz2.ToString("0.0")
+                      + ") frac=(" + fx2.ToString("0.000") + "," + fz2.ToString("0.000")
+                      + ") | P1->P2 worldΔ=(" + Mathf.Abs(wx1 - wx2).ToString("0.0") + ","
+                      + Mathf.Abs(wz1 - wz2).ToString("0.0") + ") fracΔ=("
+                      + Mathf.Abs(fx2 - fx1).ToString("0.000") + ","
+                      + Mathf.Abs(fz2 - fz1).ToString("0.000") + ").");
+            Debug.Log("[OWP] Minimap CALIBRATED: SIZE_X=" + sx.ToString("0.00")
+                      + " SIZE_Z=" + sz.ToString("0.00")
+                      + " CENTER_X=" + cx.ToString("0.00")
+                      + " CENTER_Z=" + cz.ToString("0.00")
+                      + " (solvedX=" + solvedX + ", solvedZ=" + solvedZ + ").");
+
+            string warn = (!solvedX || !solvedZ)
+                ? " (warning: " + (!solvedX ? "X" : "") + (!solvedZ ? "Z" : "")
+                  + " axis had no spread — pick landmarks further apart on that axis)"
+                : "";
+            return "Calibrated. size=(" + sx.ToString("0") + "," + sz.ToString("0")
+                   + ") center=(" + cx.ToString("0") + "," + cz.ToString("0") + ")" + warn
+                   + ". Numbers logged.";
+        }
+
+        /// <summary>Clear the runtime calibration, reverting to fallback constants.</summary>
+        public static string ClearCalibration()
+        {
+            if (NetworkRoles.IsDedicatedServer)
+                return "Minimap calibration only works on a listen-server host.";
+            _calBounds = null;
+            _calPoint1Set = false;
+            if (_active) Apply();
+            return "Minimap calibration cleared (using fallback bounds).";
+        }
 
         /// <summary>
         /// Push the current <see cref="OWPKeybindConfig.ShowPoiOverlay"/>
@@ -145,6 +297,28 @@ namespace MyPuckMod.Net
             _cachedForegroundVE.style.display = show
                 ? new StyleEnum<DisplayStyle>(DisplayStyle.Flex)
                 : new StyleEnum<DisplayStyle>(DisplayStyle.None);
+        }
+
+        /// <summary>
+        /// Push the mod's independent minimap-scale multiplier onto the live
+        /// "Minimap" element, composed ON TOP of the base game's Minimap Scale
+        /// (<c>SettingsManager.MinimapScale</c>).  The base game scales the same
+        /// element via <c>UIMinimap.SetScale</c>; we re-write it as
+        /// (baseScale × <see cref="OWPKeybindConfig.MinimapScale"/>) so the two
+        /// sliders multiply and stay independent — a mod multiplier of 1 leaves
+        /// the vanilla size untouched.  Called by Apply on every scene load, by
+        /// the settings-panel slider as the user drags, and after the base game
+        /// re-applies its own scale (see <see cref="OnBaseMinimapScaleChanged"/>).
+        /// No-op outside the open world.
+        /// </summary>
+        public static void ApplyMinimapScale()
+        {
+            if (!_active) return;
+            if (_cachedMinimapVE == null) return;
+            float baseScale = SettingsManager.MinimapScale;
+            if (baseScale <= 0f) baseScale = 1f;
+            float s = baseScale * Mathf.Max(0.01f, OWPKeybindManager.Config.MinimapScale);
+            _cachedMinimapVE.style.scale = new StyleScale(new Scale(new UnityEngine.Vector2(s, s)));
         }
 
         // The vanilla UIMinimapController.Event_Everyone_OnLevelSpawned
@@ -175,6 +349,43 @@ namespace MyPuckMod.Net
             catch { }
             _hookedLevelSpawn = false;
         }
+
+        // Cached delegate for the base-game minimap-scale event so Disable can
+        // unsubscribe without re-allocating a new closure.
+        private static Action<Dictionary<string, object>> _onMinimapScaleChanged;
+        private static bool _hookedMinimapScale;
+
+        // When the player drags the VANILLA Minimap Scale slider, the base
+        // UIMinimapController re-writes the "Minimap" element's scale to the raw
+        // SettingsManager.MinimapScale — blowing away our composed value.  Hook
+        // the same event AFTER the controller (it registers in Awake, long
+        // before mod activate, so our handler runs second) and re-multiply our
+        // independent multiplier back on top, keeping the two sliders composed
+        // live without waiting for the next scene-load Apply.
+        private static void HookMinimapScale()
+        {
+            if (_hookedMinimapScale) return;
+            try
+            {
+                if (_onMinimapScaleChanged == null) _onMinimapScaleChanged = OnBaseMinimapScaleChanged;
+                EventManager.AddEventListener("Event_OnMinimapScaleChanged", _onMinimapScaleChanged);
+                _hookedMinimapScale = true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] MinimapToggle.HookMinimapScale failed: " + ex.Message);
+            }
+        }
+
+        private static void UnhookMinimapScale()
+        {
+            if (!_hookedMinimapScale) return;
+            try { EventManager.RemoveEventListener("Event_OnMinimapScaleChanged", _onMinimapScaleChanged); }
+            catch { }
+            _hookedMinimapScale = false;
+        }
+
+        private static void OnBaseMinimapScaleChanged(Dictionary<string, object> _) => ApplyMinimapScale();
 
         private static void OnLevelSpawned(Dictionary<string, object> _)
         {
@@ -213,6 +424,9 @@ namespace MyPuckMod.Net
         private static void Apply()
         {
             if (!_active) return;
+            // Defensive: Reapply() is also called from scene-transition hooks
+            // that fire server-side; never touch UI on a headless server.
+            if (NetworkRoles.IsDedicatedServer) return;
 
             if (_cachedMinimap == null)
             {
@@ -375,6 +589,9 @@ namespace MyPuckMod.Net
 
             ApplyPoiVisibility();
 
+            // Independent mod zoom, multiplied on top of the vanilla scale.
+            ApplyMinimapScale();
+
             // Lock the team-flip behaviour: vanilla UIMinimap negates every
             // player / puck world position when the local player is on the
             // Red team so the rink appears "their end at the bottom" — for
@@ -387,7 +604,7 @@ namespace MyPuckMod.Net
             // Marker sizing + puck-rotation cancel now run in the Harmony
             // postfix on UIMinimap.Update (30 Hz, after vanilla writes).
 
-            minimap.Bounds = BuildBoundsFromConfig();
+            minimap.Bounds = BuildBounds();
 
             // Display gating.  Vanilla's UIMinimapController only flips
             // visibility on Event_OnShowMinimapChanged / OnShowGameUI events
@@ -481,6 +698,14 @@ namespace MyPuckMod.Net
 #pragma warning disable CS0618
                         _cachedMinimapVE.style.unityBackgroundScaleMode = StyleKeyword.Null;
 #pragma warning restore CS0618
+                        // Drop our zoom multiplier and put the pure base-game
+                        // scale back (we overwrote the controller's inline value
+                        // in ApplyMinimapScale), so the vanilla Minimap Scale is
+                        // honored after the mod deactivates.
+                        float baseScale = SettingsManager.MinimapScale;
+                        if (baseScale <= 0f) baseScale = 1f;
+                        _cachedMinimapVE.style.scale =
+                            new StyleScale(new Scale(new UnityEngine.Vector2(baseScale, baseScale)));
                     }
                     // Release any display override we wrote during Apply
                     // (Flex when entering Play, None when entering Locker
@@ -594,9 +819,8 @@ namespace MyPuckMod.Net
         private static void ResetChipStylesOnLiveChips(UIMinimap minimap)
         {
             if (minimap == null) return;
-            // Puck chips: every descendant got width/height set + rotate
-            // zeroed.  Reset all back to "use USS / inherited" via the
-            // Initial keyword.
+            // Puck chips: the wrapper had style.scale set + rotate zeroed.
+            // Release both inline overrides so the USS cascade re-applies.
             if (_puckMapField != null)
             {
                 var puckDict = _puckMapField.GetValue(minimap) as IDictionary;
@@ -604,7 +828,9 @@ namespace MyPuckMod.Net
                 {
                     foreach (var val in puckDict.Values)
                     {
-                        if (val is VisualElement chip) ResetSubtreeStyles(chip);
+                        if (!(val is VisualElement chip)) continue;
+                        chip.style.scale  = StyleKeyword.Null;
+                        chip.style.rotate = StyleKeyword.Null;
                     }
                 }
             }
@@ -623,43 +849,17 @@ namespace MyPuckMod.Net
             }
         }
 
-        private static void ResetSubtreeStyles(VisualElement el)
+        private static Bounds BuildBounds()
         {
-            if (el == null) return;
-            // Null releases the inline override → USS cascade re-applies.
-            // (Initial would reset to the spec default — for width/height
-            // that's "auto" which on some VEs resolves to 0 and collapses
-            // the element.  Null is the right keyword here.)
-            el.style.width  = StyleKeyword.Null;
-            el.style.height = StyleKeyword.Null;
-            el.style.rotate = StyleKeyword.Null;
-            int n = el.childCount;
-            for (int i = 0; i < n; i++)
-                ResetSubtreeStyles(el[i]);
-        }
+            // Preferred: the dev's 2-point calibration (solved in
+            // SetCalibrationPoint).  Falls back to the legacy hand-tuned
+            // single-anchor constants until a calibration is captured.
+            if (_calBounds != null) return _calBounds.Value;
 
-        private static Bounds BuildBoundsFromConfig()
-        {
-            // Auto-anchor world (0, 0) to the ANCHOR_X / ANCHOR_Z image
-            // pixel.  The open-world platforms are laid out around world
-            // origin in Puck (spawn ≡ world (0, 0)), so the spawn dot is
-            // pinned to the marked image pixel regardless of where the
-            // player is standing.
-            //
-            // Vanilla minimap formula:
-            //   vector.x = (worldX + bounds.center.x) / bounds.size.x
-            // Chip-final formula (center-anchored chip):
-            //   final.x = (0.5 - vector.x) * width
-            // We want final.x = AnchorX * width when worldX = 0:
-            //   AnchorX = 0.5 - vector.x   → vector.x = 0.5 - AnchorX
-            //   centre.x = (0.5 - AnchorX) * size.x
-            // Same for z (translate.y keeps sign, final.y formula adds:
-            //   final.y = (0.5 + vector.y) * height
-            //   → vector.y = AnchorZ - 0.5 → centre.z = (AnchorZ - 0.5) * size.z).
-            float cx = (0.5f - ANCHOR_X) * SIZE_X;
-            float cz = (ANCHOR_Z - 0.5f) * SIZE_Z;
+            float lcx = (0.5f - ANCHOR_X) * SIZE_X;
+            float lcz = (ANCHOR_Z - 0.5f) * SIZE_Z;
             return new Bounds(
-                new Vector3(cx, 0f, cz),
+                new Vector3(lcx, 0f, lcz),
                 new Vector3(SIZE_X, 1f, SIZE_Z));
         }
 
@@ -717,9 +917,12 @@ namespace MyPuckMod.Net
         {
             if (!_active) return;
 
-            // Puck chips → kill rotate + force subtree square.  Puck visual
-            // is just a dot; ForceSquareSubtree resizes every descendant
-            // so percent-based inner sizing can't produce an oval.
+            // Puck chips → kill rotate + uniform style.scale on the wrapper.
+            // Same mechanism as the player chip: scaling keeps the template's
+            // internal centering intact (so the dot stays anchored on its
+            // translate point) while shrinking the visual.  Writing
+            // width/height across the subtree (the old approach) broke that
+            // centering and pushed the dot up-and-left.
             if (_puckMapField != null)
             {
                 var puckDict = _puckMapField.GetValue(__instance) as IDictionary;
@@ -729,7 +932,7 @@ namespace MyPuckMod.Net
                     {
                         if (!(val is VisualElement chip)) continue;
                         chip.style.rotate = new Rotate(0f);
-                        ForceSquareSubtree(chip, PUCK_CHIP_PX);
+                        chip.style.scale = new StyleScale(new Scale(new Vector2(PUCK_CHIP_SCALE, PUCK_CHIP_SCALE)));
                     }
                 }
             }
@@ -751,21 +954,6 @@ namespace MyPuckMod.Net
                     }
                 }
             }
-        }
-
-        // Recursively set explicit width/height on every descendant of
-        // the chip wrapper.  Aggressive — fine for puck chips because
-        // the puck template is just a dot with no internal layout to
-        // preserve; NOT used on player chips for the opposite reason
-        // (their number/arrow/body would collapse).
-        private static void ForceSquareSubtree(VisualElement el, float px)
-        {
-            if (el == null) return;
-            el.style.width  = px;
-            el.style.height = px;
-            int n = el.childCount;
-            for (int i = 0; i < n; i++)
-                ForceSquareSubtree(el[i], px);
         }
 
         private static Texture2D LoadCustomTexture()

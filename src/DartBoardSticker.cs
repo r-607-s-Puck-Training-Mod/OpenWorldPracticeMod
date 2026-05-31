@@ -206,6 +206,22 @@ namespace MyPuckMod
                 propId, Net.PropType.DartMarker, markerPos, markerRot,
                 MarkerDiameterMeters, ownerId);
 
+            // Floating "+N" / "MISS" pop over the dart — fires in a duel AND
+            // in casual open-world play (same as the marker, which drops both
+            // ways).  Anchored to the (now-stuck) puck so it rises off the
+            // board where the dart landed.
+            try
+            {
+                string popText  = points > 0 ? "+" + points : "MISS";
+                Color  popColor = points > 0
+                    ? DartPopColor(ResolveTeam(ownerId))
+                    : new Color(0.78f, 0.78f, 0.80f);
+                Net.OpenWorldNetworkSync.PopOverPuck(
+                    (ushort)puck.NetworkObjectId, markerPos, popText, popColor);
+            }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] DartBoardSticker float-text pop failed: " + ex.Message); }
+
             if (inDuel)
             {
                 // Append to THIS thrower's current batch.  At the cap
@@ -467,6 +483,19 @@ namespace MyPuckMod
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             Player p = pm != null ? pm.GetPlayerByClientId(clientId) : null;
             return p != null ? p.Team : PlayerTeam.None;
+        }
+
+        // Colour for the floating "+N" dart pop.  Team-tinted to match the
+        // markers; no-team (most casual open-world play) reads gold so it
+        // stays bright and legible against the board.
+        private static Color DartPopColor(PlayerTeam team)
+        {
+            switch (team)
+            {
+                case PlayerTeam.Blue: return new Color(0.55f, 0.75f, 1.00f);
+                case PlayerTeam.Red:  return new Color(1.00f, 0.55f, 0.55f);
+                default:              return new Color(1.00f, 0.85f, 0.35f);
+            }
         }
 
         private static ulong ResolveOwner(Puck puck)

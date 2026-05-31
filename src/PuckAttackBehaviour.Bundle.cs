@@ -178,6 +178,21 @@ namespace MyPuckMod
                 if (assetName == "lights" && asset.EndsWith(".prefab"))
                     lightsPrefab = bundle.LoadAsset<GameObject>(asset);
 
+                // Street-lamp sets.  StreetLights spawns a point light above
+                // every child object in the NIGHT set, then swaps night/day
+                // with the sun.  The bundle ships both as "StreetLightsNight"
+                // and "StreetLightsDay" (note: both plural — an earlier exact
+                // "streetlightday" match silently failed to load the day set,
+                // so the lamps vanished in daylight).  Match on the shared
+                // "streetlight" stem + a day/night discriminator so a future
+                // singular/plural rename can't break it again.  Restrict to the
+                // .prefab (each ships a .fbx too) so only one binds.
+                if (asset.EndsWith(".prefab") && assetName.Contains("streetlight"))
+                {
+                    if      (assetName.Contains("night")) streetLightsNightPrefab = bundle.LoadAsset<GameObject>(asset);
+                    else if (assetName.Contains("day"))   streetLightsDayPrefab   = bundle.LoadAsset<GameObject>(asset);
+                }
+
                 // AreaIndicators prefab — root containing per-area trigger
                 // children (CaveAI, DownstreamAI, TimeTrialAI, …) used by
                 // ActivityHud to drive the location label.  The artist
@@ -188,7 +203,80 @@ namespace MyPuckMod
                 if (assetName == "areaindicators"
                     && (asset.EndsWith(".prefab") || asset.EndsWith(".fbx")))
                     areaIndicatorsPrefab = bundle.LoadAsset<GameObject>(asset);
+
+                // "NightSkybox" material (assets/openworld/matirials/hdri/
+                // nightskybox.mat) — a Skybox/Panoramic wrapping a single
+                // equirect star photo.  We don't install it as the skybox (that
+                // killed the moving disc + showed stars by day); SpawnSunLight
+                // pulls its _MainTex star texture and DayNightCycle overlays it
+                // as an additive night-only dome (see StarDome).
+                if (asset.EndsWith(".mat") && assetName == "nightskybox")
+                {
+                    nightSkyboxMaterial = bundle.LoadAsset<Material>(asset);
+                    DumpSkyboxMaterialDiag(nightSkyboxMaterial);
+                }
+
+                // Raw equirect star EXR in the hdri folder — the HDR source the
+                // NightSkybox material wraps.  Loaded directly so the star dome
+                // can use the full-quality texture rather than the material's
+                // _MainTex binding (see StarDome / SpawnSunLight).  Matched on
+                // the .exr extension under the hdri path; there's only one.
+                if (asset.EndsWith(".exr") && lower.Contains("/hdri/"))
+                    nightSkyTexture = bundle.LoadAsset<Texture>(asset);
             }
+        }
+
+        // One-time diagnostic: log the skybox material's shader and EVERY
+        // shader property (name + type), so we can see what this HDRI actually
+        // supports — e.g. whether there's a day/night blend float, an exposure,
+        // a rotation, or separate day/night cubemaps — before wiring
+        // DayNightCycle to drive it.  Guarded so a disable→re-enable cycle
+        // (which re-runs LoadAssetsFromBundle) doesn't spam the log.
+        private static bool _skyboxDiagLogged;
+        private static void DumpSkyboxMaterialDiag(Material mat)
+        {
+            if (_skyboxDiagLogged) return;
+            _skyboxDiagLogged = true;
+
+            if (mat == null) { Debug.Log("[OWP] Skybox diag: NightSkybox material is null."); return; }
+
+            Shader sh = mat.shader;
+            var sb = new System.Text.StringBuilder();
+            sb.Append("[OWP] Skybox diag: material='").Append(mat.name)
+              .Append("' shader='").Append(sh != null ? sh.name : "<null>").Append("' props:");
+
+            if (sh != null)
+            {
+                int count = sh.GetPropertyCount();
+                for (int i = 0; i < count; i++)
+                {
+                    string pName = sh.GetPropertyName(i);
+                    var pType = sh.GetPropertyType(i);
+                    sb.Append("\n    ").Append(pName).Append(" : ").Append(pType);
+
+                    // Inline the current value for the scalar/colour types so we
+                    // can see, e.g., the authored exposure / blend at a glance.
+                    switch (pType)
+                    {
+                        case UnityEngine.Rendering.ShaderPropertyType.Float:
+                        case UnityEngine.Rendering.ShaderPropertyType.Range:
+                            sb.Append(" = ").Append(mat.GetFloat(pName));
+                            break;
+                        case UnityEngine.Rendering.ShaderPropertyType.Color:
+                            sb.Append(" = ").Append(mat.GetColor(pName));
+                            break;
+                        case UnityEngine.Rendering.ShaderPropertyType.Vector:
+                            sb.Append(" = ").Append(mat.GetVector(pName));
+                            break;
+                        case UnityEngine.Rendering.ShaderPropertyType.Texture:
+                            Texture t = mat.GetTexture(pName);
+                            sb.Append(" = ").Append(t != null ? t.name + " (" + t.GetType().Name + ")" : "<none>");
+                            break;
+                    }
+                }
+            }
+
+            Debug.Log(sb.ToString());
         }
     }
 }

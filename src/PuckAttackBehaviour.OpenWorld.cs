@@ -526,19 +526,61 @@ namespace MyPuckMod
 
             if (!source.isReadable)
             {
-                // No triangle access → can't split.  No fallback:
-                // wiring the whole merged mesh as one trigger would
-                // produce false-bounds scoring (e.g. the 10000
-                // trigger spanning the pink area between the two
-                // green discs).  Author must either split each disc
-                // into its own GameObject in the prefab OR enable
-                // Read/Write on the mesh so the splitter below runs.
-                Debug.LogWarning("[OWP] Skeeball zone '" + rend.name
-                                 + "' (" + points + " pts) SKIPPED — mesh '" + source.name
-                                 + "' is NOT Read/Write enabled.  Either split each disc into "
-                                 + "its own GameObject (one mesh per disc) OR enable Read/Write "
-                                 + "on the mesh import settings + rebuild the bundle.");
-                return 0;
+                // No triangle access → can't split.  Use the
+                // renderer's pre-computed bounds as a disc-size
+                // sanity check: if both horizontal axes are within
+                // DiscMaxAxis, the mesh is already per-disc (the
+                // asset author split each disc into its own
+                // GameObject), so wiring the whole mesh as a single
+                // trigger gives correct disc-sized bounds.  If the
+                // bounds are bigger than that, multiple discs are
+                // still welded into one mesh and we'd produce the
+                // false-bounds scoring we want to avoid — skip with
+                // a loud warning instead.
+                //
+                // Threshold = 4m so the 1000-point base disc (3.07m
+                // wide on the live asset) still wires.  Catches the
+                // pre-split merged-mesh case (10000 was 4.1m across
+                // two welded discs); the legit per-disc sizes top
+                // out around 3m for the big base, 1m for the small
+                // upper discs, both well under the cap.
+                const float DiscMaxAxis = 4f;
+                Vector3 b = rend.bounds.size;
+                if (b.x > DiscMaxAxis || b.z > DiscMaxAxis)
+                {
+                    Debug.LogWarning("[OWP] Skeeball zone '" + rend.name
+                                     + "' (" + points + " pts) SKIPPED — mesh '" + source.name
+                                     + "' is NOT Read/Write enabled AND its bounds " + b
+                                     + " are too large for a single disc (probably multiple "
+                                     + "discs merged into one mesh).  Either split each disc "
+                                     + "into its own GameObject OR enable Read/Write on the "
+                                     + "mesh so the splitter can isolate each disc.");
+                    return 0;
+                }
+
+                // Per-disc asset, no Read/Write — wire the whole mesh.
+                var mcWhole = rend.gameObject.AddComponent<MeshCollider>();
+                try
+                {
+                    mcWhole.convex     = true;
+                    mcWhole.sharedMesh = source;
+                    mcWhole.isTrigger  = true;
+                }
+                catch (System.Exception ex)
+                {
+                    Debug.LogWarning("[OWP] Skeeball zone '" + rend.name
+                                     + "' whole-mesh MeshCollider failed: " + ex.Message);
+                    if (mcWhole != null) Destroy(mcWhole);
+                    return 0;
+                }
+                if (iceLayer >= 0) rend.gameObject.layer = iceLayer;
+                var zoneWhole = rend.gameObject.AddComponent<SkeeballZone>();
+                zoneWhole.Points = points;
+                Debug.Log("[OWP] Skeeball zone wired — points=" + points
+                          + " go='" + rend.name + "' kind=whole-mesh"
+                          + " bounds=" + b
+                          + " layer=" + LayerMask.LayerToName(rend.gameObject.layer));
+                return 1;
             }
 
             // Read/Write IS enabled — split into connected components.
@@ -1067,15 +1109,18 @@ namespace MyPuckMod
         /// This walks the dartboard's hierarchy and:
         ///   1. Force-activates every disabled GameObject.
         ///   2. Force-enables every disabled Renderer.
-        ///   3. Swaps any material whose shader resolved to the magenta
-        ///      <c>Hidden/InternalErrorShader</c> onto a sensible URP
-        ///      fallback: URP/Unlit for materials that look text-like
-        ///      (the number meshes use a flat solid colour), URP/Lit
-        ///      otherwise.
+        ///   3. Rebinds every material onto the running game's URP shader
+        ///      instance (URP/Unlit for text-like number meshes, URP/Lit
+        ///      otherwise).  The bundle ships its OWN stripped-variant copy
+        ///      of URP/Lit — same name, no lighting variant — so the board
+        ///      renders unlit until rebound to Shader.Find's result; see the
+        ///      inline comment on the rebind for the full rationale.
+        ///   4. Normalizes lit segments (opaque + emission off) and sets the
+        ///      standard receive-shadows / probe-blend renderer flags.
         ///
-        /// Diagnostic: logs the counts so it's obvious from a single
-        /// log line whether the fix did anything on a given spawn.
-        /// No-op if <paramref name="root"/> is null.
+        /// Logs a one-line summary so it's obvious from the session log
+        /// whether the fix did anything on a given spawn.  No-op if
+        /// <paramref name="root"/> is null.
         /// </summary>
         private static void FixDartBoardVisuals(GameObject root)
         {
@@ -1084,13 +1129,7 @@ namespace MyPuckMod
             Shader urpLit   = Shader.Find("Universal Render Pipeline/Lit");
             Shader urpUnlit = Shader.Find("Universal Render Pipeline/Unlit");
 
-            int enabledGOs = 0, enabledRenderers = 0, fixedShaders = 0;
-            // Distinct shader names seen on the dartboard prefab —
-            // logged below as a single-line census so we can grep the
-            // session log and see what the artist actually authored
-            // (helps diagnose "numbers don't render" when a stale
-            // built-in shader is present but invisible under URP).
-            var shaderSeen = new System.Collections.Generic.Dictionary<string, int>();
+            int enabledGOs = 0, enabledRenderers = 0, fixedShaders = 0, litNormalized = 0;
 
             foreach (var t in root.GetComponentsInChildren<Transform>(true))
             {
@@ -1127,100 +1166,73 @@ namespace MyPuckMod
                     if (mat == null) continue;
 
                     string sname = mat.shader != null ? mat.shader.name : "(null)";
-                    shaderSeen.TryGetValue(sname, out int seen);
-                    shaderSeen[sname] = seen + 1;
 
                     bool broken = mat.shader == null
                                || sname == "Hidden/InternalErrorShader";
 
-                    // Legacy / built-in / sprite / text shaders that
-                    // don't render correctly under URP.  Swap them.
-                    bool legacy =
-                           sname == "Standard"
-                        || sname.StartsWith("Legacy Shaders/")
-                        || sname == "Mobile/Diffuse"
-                        || sname == "Diffuse"
-                        || sname == "GUI/Text Shader"
-                        || sname == "Sprites/Default"
-                        || sname == "UI/Default"
-                        || sname.StartsWith("Unlit/");
+                    // Number / text meshes use a flat solid colour and should
+                    // stay unlit; everything else is board geometry that must
+                    // shade under the sun + lamps.
+                    bool wantsUnlit = looksLikeNumber || isText || sname == "GUI/Text Shader";
+                    Shader pick = wantsUnlit ? (urpUnlit ?? urpLit) : (urpLit ?? urpUnlit);
 
-                    if (!broken && !legacy && !isText && !looksLikeNumber) continue;
-
-                    Shader pick = (looksLikeNumber || isText || sname == "GUI/Text Shader")
-                        ? (urpUnlit ?? urpLit)
-                        : (urpLit ?? urpUnlit);
-                    if (pick != null && mat.shader != pick)
+                    // ── THE actual "no light lands on the dartboard" fix ──
+                    // Rebind EVERY material onto the running GAME's shader
+                    // instance, even when the material already REPORTS
+                    // "Universal Render Pipeline/Lit".  A material loaded from
+                    // the AssetBundle carries the BUNDLE'S OWN copy of that
+                    // shader, compiled in the asset-authoring project with its
+                    // lighting variants stripped — so it renders unlit despite
+                    // the matching name (which is why fixing emission / renderer
+                    // flags alone changed nothing).  Shader.Find returned the
+                    // game's fully-variant shader (urpLit/urpUnlit above);
+                    // assigning it is what lets the sun reach the surface.  This
+                    // is exactly what ApplyLighting does unconditionally for every
+                    // other world prop — the dartboard just never went through it.
+                    if (pick != null && !ReferenceEquals(mat.shader, pick))
                     {
                         mat.shader = pick;
-                        // URP/Unlit + URP/Lit need _BaseColor / _Color
-                        // re-asserted after a shader swap or the
-                        // material can come back fully transparent
-                        // (the previous shader may have left _Color = 0).
-                        if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", Color.white);
-                        if (mat.HasProperty("_Color"))     mat.SetColor("_Color",     Color.white);
                         fixedShaders++;
+                        // Re-assert colour ONLY when the previous shader was the
+                        // magenta error shader (its _Color/_BaseColor is
+                        // meaningless).  For a name-matched rebind Unity carries
+                        // property values across, so leave the artist's
+                        // per-segment colour intact — forcing white here is what
+                        // would paint the whole board a flat white.
+                        if (broken)
+                        {
+                            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", Color.white);
+                            if (mat.HasProperty("_Color"))     mat.SetColor("_Color",     Color.white);
+                        }
+                    }
+
+                    // Lit-segment normalization: force opaque + kill any baked
+                    // emission so the segment shades instead of self-lighting.
+                    if (!wantsUnlit && mat.shader != null
+                        && mat.shader.name == "Universal Render Pipeline/Lit")
+                    {
+                        if (mat.HasProperty("_Surface"))       mat.SetFloat("_Surface", 0f);
+                        if (mat.HasProperty("_EmissionColor")) mat.DisableKeyword("_EMISSION");
+                        litNormalized++;
                     }
                 }
+
+                // Renderer-level light setup (harmless on unlit number/text
+                // segments): receive the sun's shadows, cast our own, and blend
+                // light + reflection probes so the board picks up scene ambient
+                // exactly like the platform geometry.  ApplyLighting sets these
+                // on every other prop; the dartboard skipped them entirely.
+                r.shadowCastingMode    = UnityEngine.Rendering.ShadowCastingMode.On;
+                r.receiveShadows       = true;
+                r.lightProbeUsage      = UnityEngine.Rendering.LightProbeUsage.BlendProbes;
+                r.reflectionProbeUsage = UnityEngine.Rendering.ReflectionProbeUsage.BlendProbes;
             }
 
             Debug.Log("[OWP] FixDartBoardVisuals — enabled "
                       + enabledGOs + " GO(s), "
                       + enabledRenderers + " renderer(s), fixed "
-                      + fixedShaders + " shader(s).");
-            var sb = new System.Text.StringBuilder("[OWP] Dartboard shader census:");
-            foreach (var kvp in shaderSeen)
-                sb.Append("  ").Append(kvp.Key).Append('×').Append(kvp.Value);
-            Debug.Log(sb.ToString());
-
-            // Texture diagnostic — if the numbers are baked into a
-            // texture overlay on the dartboard segments and that
-            // texture didn't survive the AssetBundle build, we'd see
-            // solid colour fills (which render fine) but no numbers.
-            // Count materials with vs without a main texture so we can
-            // tell from the log which case we're in.
-            int matsWithTex = 0, matsWithoutTex = 0;
-            var missingTexExamples = new System.Collections.Generic.List<string>();
-            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
-            {
-                if (r == null) continue;
-                var mats = r.sharedMaterials;
-                if (mats == null) continue;
-                foreach (var m in mats)
-                {
-                    if (m == null) continue;
-                    Texture tex = null;
-                    if (m.HasProperty("_BaseMap")) tex = m.GetTexture("_BaseMap");
-                    if (tex == null && m.HasProperty("_MainTex")) tex = m.GetTexture("_MainTex");
-                    if (tex != null) matsWithTex++;
-                    else
-                    {
-                        matsWithoutTex++;
-                        if (missingTexExamples.Count < 8) missingTexExamples.Add(m.name);
-                    }
-                }
-            }
-            string examples = missingTexExamples.Count > 0
-                ? "  examples: " + string.Join(", ", missingTexExamples)
-                : "";
-            Debug.Log("[OWP] Dartboard texture census: with-texture=" + matsWithTex
-                      + " without-texture=" + matsWithoutTex + examples);
-
-            // GameObject census — log the names of every child GO
-            // under the dartboard hierarchy.  If the numbers are
-            // authored as separate text/mesh GameObjects (e.g.
-            // "Num_20"), they'll appear here.  Helps diagnose the
-            // "numbers not showing" case where they're not part of
-            // the main mesh.
-            var goNames = new System.Collections.Generic.List<string>();
-            foreach (var t in root.GetComponentsInChildren<Transform>(true))
-            {
-                if (t == null) continue;
-                if (t == root.transform) continue;
-                goNames.Add(t.name);
-                if (goNames.Count >= 30) break;
-            }
-            Debug.Log("[OWP] Dartboard GO hierarchy (first 30): " + string.Join(", ", goNames));
+                      + fixedShaders + " shader(s), light-normalized "
+                      + litNormalized + " lit material(s).");
         }
 
         /// <summary>
@@ -1333,6 +1345,11 @@ namespace MyPuckMod
                 Destroy(lightsObject);
                 lightsObject = null;
             }
+            if (streetLightsObject != null)
+            {
+                Destroy(streetLightsObject);
+                streetLightsObject = null;
+            }
 
             Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
             if (scoreboard != null)
@@ -1398,6 +1415,11 @@ namespace MyPuckMod
             // single root.  Preserve the authored transform so each speaker
             // lands where the artist positioned it.
             GameObject workingSpeakersObj = SpawnClientSideObjectPreserveTransform(workingSpeakersPrefab);
+            // The speaker models are visible bundle geometry but spawn via the
+            // transform-preserving path that skips ApplyLighting — rebind their
+            // stock-URP/Lit shaders so they shade under the sun + lamps.  Custom
+            // Shader Graph / emissive materials are left untouched.
+            RelightRuntimePropVisual(workingSpeakersObj);
 
             // Attach a WorkingSpeakerAudio driver to every "WorkingSpeakers"-
             // named GameObject in the open world.  Each driver runs its own
@@ -1431,6 +1453,10 @@ namespace MyPuckMod
             // either/or, so adding the prefab silently killed the sun.)
             SpawnSunLight();
             if (lightsPrefab != null) SpawnLightsFromPrefab();
+            SpawnStreetLights();
+            // Player-following snowfall (parented to the sun → torn down with
+            // it).  Self-gates on the SnowEnabled config, so off by default.
+            SpawnSnow();
 
             // Bump reflection probes + pixel light count for the open world
             // and remember the originals so /rinkreturn can restore them.
@@ -1838,6 +1864,11 @@ namespace MyPuckMod
                 Destroy(lightsObject);
                 lightsObject = null;
             }
+            if (streetLightsObject != null)
+            {
+                Destroy(streetLightsObject);
+                streetLightsObject = null;
+            }
 
             // Re-enable the base-game directional lights + scoreboard that
             // ApplyOpenWorldClientSide turned off on entry.  This lives here
@@ -1902,6 +1933,11 @@ namespace MyPuckMod
             {
                 Destroy(lightsObject);
                 lightsObject = null;
+            }
+            if (streetLightsObject != null)
+            {
+                Destroy(streetLightsObject);
+                streetLightsObject = null;
             }
 
             // Same reason as in ApplyReturnClientSide: detach the video
@@ -1985,6 +2021,20 @@ namespace MyPuckMod
             Debug.Log("[OWP] Lights prefab spawned at world origin (directional lights stripped).");
         }
 
+        /// <summary>
+        /// Spawn the street-lamp sets and their point lights via
+        /// <see cref="StreetLights.Create"/>.  No-op if neither prefab loaded
+        /// (so vanilla bundles without the lamps are unaffected) or if already
+        /// spawned.  Tracked in <c>streetLightsObject</c> so every open-world
+        /// teardown path destroys it alongside the sun.
+        /// </summary>
+        void SpawnStreetLights()
+        {
+            if (streetLightsObject != null) return;
+            if (streetLightsNightPrefab == null && streetLightsDayPrefab == null) return;
+            streetLightsObject = StreetLights.Create(streetLightsNightPrefab, streetLightsDayPrefab);
+        }
+
         void SpawnSunLight()
         {
             if (sunLightObject != null) return;
@@ -2000,9 +2050,35 @@ namespace MyPuckMod
             // ApplyOpenWorldClientSide respawns it whenever the open world is
             // re-entered, and DayNightCycle.OnDestroy restores RenderSettings
             // on teardown, so persistence buys nothing.
-            sunLightObject = DayNightCycle.Create();
+            //
+            // Installing the "NightSkybox" material AS the skybox removed the
+            // moving sun/moon disc, showed stars in daylight, and hitched on
+            // reflection-probe rebakes.  Instead we keep the procedural sky and
+            // hand DayNightCycle just the star TEXTURE, which it overlays as an
+            // additive night-only dome (see StarDome).  Prefer the raw EXR
+            // (full-quality HDR source); fall back to the material's _MainTex if
+            // the EXR didn't load.  Null (neither present) ⇒ no stars,
+            // procedural sky unchanged.
+            Texture starTex = nightSkyTexture != null
+                ? nightSkyTexture
+                : (nightSkyboxMaterial != null ? nightSkyboxMaterial.GetTexture("_MainTex") : null);
+            sunLightObject = DayNightCycle.Create(starTex);
 
             Debug.Log("[OWP] Day/night sun spawned above course");
+        }
+
+        /// <summary>
+        /// Spawn the player-following snowfall via <see cref="SnowEffect.Create"/>,
+        /// parented to the sun object so every open-world teardown path that
+        /// destroys the sun also takes the snow down with it (no separate
+        /// tracking).  The system reads the SnowEnabled / SnowIntensity config on
+        /// start, so it comes up already on/off at the saved amount.  No-op if
+        /// the sun hasn't spawned yet (must run after SpawnSunLight).
+        /// </summary>
+        void SpawnSnow()
+        {
+            if (sunLightObject == null) return;
+            SnowEffect.Create(sunLightObject.transform);
         }
 
         void ApplyLighting(GameObject obj)

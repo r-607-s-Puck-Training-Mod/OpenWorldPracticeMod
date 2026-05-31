@@ -21,27 +21,36 @@ namespace MyPuckMod
     /// Driven once per server frame by <see cref="PuckAttackBehaviour"/>
     /// with the set of currently-racing client ids (collected from
     /// <see cref="TimeTrial.CollectProtectedRunners"/>).  Fully self-
-    /// healing: every Tick restores last frame's pairs and re-derives
-    /// the current set from scratch, so a puck respawn, the trial
-    /// ending, or a player leaving all resolve automatically — an
-    /// empty set restores normal collisions.
+    /// healing: each Tick rebuilds the desired pair set and
+    /// <see cref="IgnoreCollisionSet"/> applies the DIFFERENCE (only pairs
+    /// that entered/left toggle), so a puck respawn, the trial ending, or a
+    /// player leaving all resolve automatically — an empty set restores
+    /// normal collisions.
     /// </summary>
     public static class TimeTrialPuckShield
     {
-        private struct Pair { public Collider A; public Collider B; }
-        private static readonly List<Pair> _pairs = new List<Pair>(128);
+        // Differential ignore-pair tracker — pure restore (no puck-lock guard:
+        // TimeTrial pucks are never taken over by PuckPlayerCollisionLock).
+        private static readonly IgnoreCollisionSet _set = new IgnoreCollisionSet(128);
 
-        // Scratch lists reused each Tick to avoid per-frame List churn.
-        private static readonly List<Collider> _puckCols  = new List<Collider>(4);
+        // Scratch lists reused each Tick — non-allocating collider gathers.
         private static readonly List<Collider> _otherCols = new List<Collider>(16);
+        private static readonly List<Collider> _scratch   = new List<Collider>(16);
 
         public static void Tick(HashSet<ulong> runnerIds)
         {
             if (!NetworkRoles.IsServer) return;
 
-            RestoreLastFrame();
+            _set.BeginFrame();
+            if (runnerIds != null && runnerIds.Count > 0)
+                Build(runnerIds);
+            // Empty desired set ⇒ EndFrame restores everything (no runners
+            // clears all shield pairs, as before).
+            _set.EndFrame();
+        }
 
-            if (runnerIds == null || runnerIds.Count == 0) return;
+        private static void Build(HashSet<ulong> runnerIds)
+        {
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             if (pm == null) return;
             var players = pm.GetPlayers();
@@ -52,16 +61,14 @@ namespace MyPuckMod
                 var runner = pm.GetPlayerByClientId(runnerId);
                 if (runner == null) continue;
 
-                // TimeTrial spawns each racer's puck through the
-                // standard per-player path, so the registry resolves
-                // the right puck across respawns mid-run.
+                // TimeTrial spawns each racer's puck through the standard
+                // per-player path, so the registry resolves the right puck
+                // across respawns mid-run.
                 Puck puck = PerPlayerConfigManager.TryGetPuck(runner);
                 if (puck == null) continue;
 
-                _puckCols.Clear();
-                if (puck.IceCollider   != null) _puckCols.Add(puck.IceCollider);
-                if (puck.StickCollider != null) _puckCols.Add(puck.StickCollider);
-                if (_puckCols.Count == 0) continue;
+                Collider puckIce = puck.IceCollider, puckStick = puck.StickCollider;
+                if (puckIce == null && puckStick == null) continue;
 
                 foreach (var other in players)
                 {
@@ -69,29 +76,18 @@ namespace MyPuckMod
 
                     _otherCols.Clear();
                     if (other.PlayerBody != null)
-                    {
-                        var oc = other.PlayerBody.GetComponentsInChildren<Collider>(true);
-                        if (oc != null) _otherCols.AddRange(oc);
-                    }
+                        other.PlayerBody.GetComponentsInChildren(true, _otherCols);
                     if (other.Stick != null)
                     {
-                        var sc = other.Stick.GetComponentsInChildren<Collider>(true);
-                        if (sc != null) _otherCols.AddRange(sc);
+                        other.Stick.GetComponentsInChildren(true, _scratch);
+                        _otherCols.AddRange(_scratch);
                     }
-                    if (_otherCols.Count == 0) continue;
 
-                    for (int i = 0; i < _puckCols.Count; i++)
+                    for (int j = 0; j < _otherCols.Count; j++)
                     {
-                        var ca = _puckCols[i];
-                        if (ca == null) continue;
-                        for (int j = 0; j < _otherCols.Count; j++)
-                        {
-                            var cb = _otherCols[j];
-                            if (cb == null) continue;
-                            try { Physics.IgnoreCollision(ca, cb, true); }
-                            catch { continue; }
-                            _pairs.Add(new Pair { A = ca, B = cb });
-                        }
+                        var cb = _otherCols[j];
+                        _set.Want(puckIce,   cb);   // Want() null-checks both args
+                        _set.Want(puckStick, cb);
                     }
                 }
             }
@@ -100,17 +96,6 @@ namespace MyPuckMod
         /// <summary>Hard restore of every pair we currently hold —
         /// used on open-world teardown so no shield pair leaks past
         /// the next Update.</summary>
-        public static void Clear() => RestoreLastFrame();
-
-        private static void RestoreLastFrame()
-        {
-            for (int i = 0; i < _pairs.Count; i++)
-            {
-                var pair = _pairs[i];
-                if (pair.A == null || pair.B == null) continue;
-                try { Physics.IgnoreCollision(pair.A, pair.B, false); } catch { }
-            }
-            _pairs.Clear();
-        }
+        public static void Clear() => _set.Clear();
     }
 }

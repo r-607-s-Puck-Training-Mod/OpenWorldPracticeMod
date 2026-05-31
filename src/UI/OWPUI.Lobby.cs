@@ -81,6 +81,41 @@ namespace MyPuckMod.UI
         public bool QueuePromptVisible => _queuePromptPanel != null
                                            && _queuePromptPanel.style.display == UITK.DisplayStyle.Flex;
 
+        // ── Leave-Game prompt (floating popup shown while the local
+        //    player is a PARTICIPANT in a running minigame but has
+        //    skated out of that game's queue/play area).  Mirrors the
+        //    queue-prompt styling + position (bottom-center).  The two
+        //    never overlap: the queue prompt hard-hides during a running
+        //    activity, and this one only shows during one.
+        private UITK.VisualElement _leaveGamePanel;
+        private UITK.Label         _leaveGameTitle;
+        private UITK.Label         _leaveGameStatus;
+        // The kind currently rendered (read by the K hotkey).  null when
+        // the prompt is hidden.
+        private LobbyKind?         _leaveGameShownKind;
+        // User-dismissed-via-× state.  Resets when the player re-enters
+        // their play area (so leaving again re-prompts) or the game ends.
+        private bool               _leaveGameDismissed;
+        // Wallclock (unscaled) the player first crossed out of the play
+        // area; 0 while inside.  Drives the short anti-flicker debounce.
+        private float              _leaveGameOutsideSinceAbs;
+        private const float        LeaveGameDebounceSec = 1.0f;
+        public bool LeaveGamePromptVisible => _leaveGamePanel != null
+                                              && _leaveGamePanel.style.display == UITK.DisplayStyle.Flex;
+
+        // ── Respawn-puck start tip (transient floating popup shown for a
+        //    few seconds when a minigame begins, reminding the player how
+        //    to get a fresh puck).  Same bottom-center popup styling as the
+        //    queue / leave-game prompts, sat a notch higher so it never
+        //    overlaps them.  Driven entirely by a server-sent CMM
+        //    (OpenWorldNetworkSync.RespawnTip) routed through ShowRespawnTip;
+        //    auto-hides on its own timer.
+        private UITK.VisualElement _respawnTipPanel;
+        private UITK.Label         _respawnTipTitle;
+        private UITK.Label         _respawnTipStatus;
+        // Unscaled-time wallclock at which the tip auto-hides; 0 when hidden.
+        private float              _respawnTipHideAtAbs;
+
         // ── Invite-picker modal (host clicks INVITE → picks a player) ─
         // Reuses the existing duel-picker overlay (BuildDuelPickerRow
         // etc.) by routing through OpenLobbyInvitePicker.
@@ -89,6 +124,8 @@ namespace MyPuckMod.UI
         {
             BuildLobbyInvitePopup(root);
             BuildQueuePromptPanel(root);
+            BuildLeaveGamePanel(root);
+            BuildRespawnTipPanel(root);
             BuildLobbySidePanel(root);
 
             // Subscribe to server snapshots — fires every time someone
@@ -106,6 +143,19 @@ namespace MyPuckMod.UI
             OpenWorldNetworkSync.OnActiveActivityChanged += RefreshLobbyUI;
             OpenWorldNetworkSync.OnActiveActivityChanged -= RefreshQueuePrompt;
             OpenWorldNetworkSync.OnActiveActivityChanged += RefreshQueuePrompt;
+
+            // Leave-game prompt: driven by the per-frame PollQueueAreaPresence
+            // (main thread) plus ActivityHud.OnStateChanged for instant
+            // teardown when the local player's game ends.  Deliberately NOT
+            // subscribed to OnActiveActivityChanged — that event fires from
+            // the CMM handler on the NETWORK thread (unlike the deferred
+            // lobby-snapshot path), and RefreshLeaveGamePrompt reads a
+            // Unity transform + mutates UI Toolkit, neither of which is
+            // safe off the main thread.  The prompt never reads the
+            // active-activity mask anyway, so nothing is lost.  OnStateChanged
+            // fires from the main-thread PendingActivities drain, so it's safe.
+            UI.ActivityHud.OnStateChanged -= RefreshLeaveGamePrompt;
+            UI.ActivityHud.OnStateChanged += RefreshLeaveGamePrompt;
 
             // Admin status can arrive via CMM after the panel is built —
             // rebuild so the running-activity CANCEL button (admin-only)
@@ -434,7 +484,7 @@ namespace MyPuckMod.UI
             // ActiveActivityMask which may land a beat before the detail
             // broadcast, so hasDetail gates the fields that would otherwise
             // render a misleading DEFAULT (mode byte 0 is a *valid* value —
-            // DoubleOut / PvP / Normal — so we must not show it until the
+            // HighScore / PvP / Normal — so we must not show it until the
             // real mode arrives).  The first RefreshRunningActivityDetail
             // in-place update fills everything in.
             bool hasDetail = TryGetRunningDetail(kind, out var detail);
@@ -753,6 +803,11 @@ namespace MyPuckMod.UI
                         AccentDim,
                         () => RequestLobbyLaunch(kind));
                 }
+                // LEAVE hands the lobby off to the next member (server-side
+                // host handoff); CANCEL disbands it for everyone.
+                AddLobbyAction(actionRow, "LEAVE",
+                    Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
+                    () => SendLobbyAction(2, kind, 0));
                 AddLobbyAction(actionRow, "CANCEL",
                     Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
                     () => SendLobbyAction(3, kind, 0));
@@ -1201,6 +1256,14 @@ namespace MyPuckMod.UI
             catch { /* never let UI polling tear down the frame */ }
 
             OnQueueAreaPresenceChanged(insideKind, isSpectator);
+
+            // Leave-game prompt depends on both queue-area presence
+            // (refreshed just above) and live ActivityHud state, so drive
+            // it every frame here rather than off snapshot events.
+            RefreshLeaveGamePrompt();
+
+            // Respawn-puck start tip — transient; auto-hide on its timer.
+            TickRespawnTip();
         }
 
         /// <summary>
@@ -1434,6 +1497,273 @@ namespace MyPuckMod.UI
             _queuePromptButtonRow.Add(b);
         }
 
+        // ─────────────────────────────────────────────────────────────
+        // Leave-Game prompt — bottom-center popup shown to a participant
+        // of a running minigame who has skated out of that game's play
+        // area.  Same styling as the queue prompt but danger-tinted, with
+        // a single LEAVE GAME (K) button that forfeits the player's spot.
+        // ─────────────────────────────────────────────────────────────
+
+        private void BuildLeaveGamePanel(UITK.VisualElement root)
+        {
+            Color dangerBg = new Color(Danger.r * 0.45f, Danger.g * 0.2f, Danger.b * 0.2f, 1f);
+
+            _leaveGamePanel = new UITK.VisualElement { name = "OWP_LeaveGamePanel" };
+            _leaveGamePanel.style.position = UITK.Position.Absolute;
+            // Bottom-center, same slot as the queue prompt (they never
+            // show at the same time — queue prompt hides during a running
+            // activity, this only shows during one).
+            _leaveGamePanel.style.left   = new UITK.Length(50, UITK.LengthUnit.Percent);
+            _leaveGamePanel.style.bottom = 140;
+            _leaveGamePanel.style.translate = new UITK.StyleTranslate(
+                new UITK.Translate(new UITK.Length(-50, UITK.LengthUnit.Percent), 0));
+            _leaveGamePanel.style.width  = 360;
+            _leaveGamePanel.style.paddingLeft  = 14; _leaveGamePanel.style.paddingRight  = 14;
+            _leaveGamePanel.style.paddingTop   = 12; _leaveGamePanel.style.paddingBottom = 12;
+            _leaveGamePanel.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _leaveGamePanel.style.borderTopLeftRadius = 10; _leaveGamePanel.style.borderTopRightRadius = 10;
+            _leaveGamePanel.style.borderBottomLeftRadius = 10; _leaveGamePanel.style.borderBottomRightRadius = 10;
+            SetBorderColor(_leaveGamePanel, Danger);
+            SetBorderWidth(_leaveGamePanel, 1f);
+            _leaveGamePanel.style.display = UITK.DisplayStyle.None;
+            _leaveGamePanel.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+            _leaveGameTitle = new UITK.Label("MINIGAME");
+            _leaveGameTitle.style.fontSize = 11;
+            _leaveGameTitle.style.color = TextDim;
+            _leaveGameTitle.style.unityFontStyleAndWeight = FontStyle.Bold;
+            _leaveGameTitle.style.letterSpacing = 3;
+            _leaveGameTitle.style.marginBottom = 4;
+            _leaveGameTitle.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(_leaveGameTitle);
+            _leaveGamePanel.Add(_leaveGameTitle);
+
+            _leaveGameStatus = new UITK.Label("You've left the play area. Leave the game?");
+            _leaveGameStatus.style.fontSize = 12;
+            _leaveGameStatus.style.color = TextPrimary;
+            _leaveGameStatus.style.whiteSpace = UITK.WhiteSpace.Normal;
+            _leaveGameStatus.style.marginBottom = 8;
+            _leaveGameStatus.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(_leaveGameStatus);
+            _leaveGamePanel.Add(_leaveGameStatus);
+
+            var btnRow = new UITK.VisualElement();
+            btnRow.style.flexDirection = UITK.FlexDirection.Row;
+            btnRow.style.justifyContent = UITK.Justify.Center;
+            var leaveBtn = MakePopupButton("LEAVE GAME (K)", Danger, dangerBg);
+            leaveBtn.clicked += LeaveRunningGameFromPrompt;
+            btnRow.Add(leaveBtn);
+            _leaveGamePanel.Add(btnRow);
+
+            var hint = new UITK.Label("Hotkey works even while skating.");
+            hint.style.fontSize = 10;
+            hint.style.color = TextDim;
+            hint.style.marginTop = 6;
+            hint.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(hint);
+            _leaveGamePanel.Add(hint);
+
+            // Dismiss × — top-right.  Sticks until the player re-enters
+            // their play area or the game ends (see RefreshLeaveGamePrompt).
+            var dismissBtn = new UITK.Button { text = "×" };
+            dismissBtn.style.position = UITK.Position.Absolute;
+            dismissBtn.style.top = 2; dismissBtn.style.right = 4;
+            dismissBtn.style.width = 22; dismissBtn.style.height = 22;
+            dismissBtn.style.marginLeft = 0; dismissBtn.style.marginRight = 0;
+            dismissBtn.style.marginTop = 0; dismissBtn.style.marginBottom = 0;
+            dismissBtn.style.paddingLeft = 0; dismissBtn.style.paddingRight = 0;
+            dismissBtn.style.paddingTop = 0; dismissBtn.style.paddingBottom = 0;
+            dismissBtn.style.backgroundColor = new UITK.StyleColor(new Color(0, 0, 0, 0));
+            dismissBtn.style.color = TextDim;
+            dismissBtn.style.fontSize = 18;
+            dismissBtn.style.unityFontStyleAndWeight = FontStyle.Bold;
+            dismissBtn.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            SetBorderWidth(dismissBtn, 0f);
+            ForceUIFont(dismissBtn);
+            AddButtonFlash(dismissBtn);
+            dismissBtn.clicked += DismissLeaveGamePrompt;
+            _leaveGamePanel.Add(dismissBtn);
+
+            root.Add(_leaveGamePanel);
+        }
+
+        private void HideLeaveGamePrompt()
+        {
+            if (_leaveGamePanel != null && _leaveGamePanel.style.display != UITK.DisplayStyle.None)
+                _leaveGamePanel.style.display = UITK.DisplayStyle.None;
+        }
+
+        private void DismissLeaveGamePrompt()
+        {
+            _leaveGameDismissed = true;
+            HideLeaveGamePrompt();
+        }
+
+        private void LeaveRunningGameFromPrompt()
+        {
+            if (!_leaveGameShownKind.HasValue) return;
+            // Op 8 = leave running game.  Kind is informational only —
+            // the server resolves which game the sender is in.
+            SendLobbyAction(8, _leaveGameShownKind.Value, 0);
+            // Suppress re-showing until the server's removal lands and
+            // clears our ParticipantKind.  On a remote client that's a
+            // round-trip; without this the prompt re-appears for the
+            // frames between the click and the EndActivity.  Mark
+            // dismissed (NOT null the shown kind — a null would make the
+            // next refresh see a "kind change" and reset the dismissal,
+            // re-showing the prompt).  The dismissal clears automatically
+            // when the game ends (pk → null) or the player re-enters.
+            _leaveGameDismissed = true;
+            HideLeaveGamePrompt();
+        }
+
+        /// <summary>
+        /// Recomputes the leave-game prompt's visibility.  Shown when the
+        /// local player is a participant in a running lobby minigame
+        /// (<see cref="UI.ActivityHud.ParticipantKind"/> is set) AND has
+        /// skated out of that game's queue/play area.  Hidden while the
+        /// F1 panel is open, for spectators, and once the user dismisses
+        /// it (until they re-enter their area or the game ends).  Called
+        /// every frame from <see cref="PollQueueAreaPresence"/>.
+        /// </summary>
+        private void RefreshLeaveGamePrompt()
+        {
+            if (_leaveGamePanel == null) return;
+
+            // Inert on the title screen / vanilla servers.
+            if (!Net.ModPresence.Active) { HideLeaveGamePrompt(); return; }
+
+            // F1 open — the lobby side panel already lives here and would
+            // overlap the prompt; the player can leave from there.
+            if (_isVisible) { HideLeaveGamePrompt(); return; }
+
+            var hud = UI.ActivityHud.Instance;
+            LobbyKind? pk = (hud != null && hud.IsActive) ? hud.ParticipantKind : null;
+            if (!pk.HasValue)
+            {
+                // Not in a lobby minigame (idle, or solo target practice).
+                _leaveGameShownKind = null;
+                _leaveGameDismissed = false;
+                HideLeaveGamePrompt();
+                return;
+            }
+
+            // Suppress for spectator / team-None — the server's per-player
+            // teardown removes them from the game within ~0.5s anyway.
+            ulong selfId = ResolveLocalClientId();
+            if (selfId != ulong.MaxValue
+                && PuckAttackBehaviour.IsPlayerEffectivelyDisconnected(selfId))
+            {
+                HideLeaveGamePrompt();
+                return;
+            }
+
+            LobbyKind kind = pk.Value;
+
+            // Test the SAME out-of-area boundary each game uses to drive
+            // its all-players auto-cancel countdown (<Game>.IsPositionInPlayArea):
+            // when a single player crosses it, prompt just them.  If we
+            // can't resolve the body this frame, assume in-area (hide) so
+            // a transient lookup miss never flashes the prompt.
+            bool insideArea = true;
+            try
+            {
+                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                if (pm != null && selfId != ulong.MaxValue)
+                {
+                    var p = pm.GetPlayerByClientId(selfId);
+                    if (p != null && p.PlayerBody != null)
+                        insideArea = IsInsidePlayEnvelope(kind, p.PlayerBody.transform.position);
+                }
+            }
+            catch { insideArea = true; }
+
+            if (insideArea)
+            {
+                // Actively playing — reset the debounce + dismissal so the
+                // next exit re-prompts.
+                _leaveGameOutsideSinceAbs = 0f;
+                _leaveGameDismissed = false;
+                _leaveGameShownKind = kind;
+                HideLeaveGamePrompt();
+                return;
+            }
+
+            // Outside the play area.  A new game since last render drops a
+            // stale dismissal + restarts the debounce.
+            if (_leaveGameShownKind != kind)
+            {
+                _leaveGameDismissed = false;
+                _leaveGameOutsideSinceAbs = 0f;
+            }
+            _leaveGameShownKind = kind;
+
+            // Grace before the prompt appears.  Time trial matches its
+            // own out-of-area cancel grace (you skate away from the start
+            // to race, so a brief excursion off the course shouldn't nag);
+            // the fixed throw-stand games keep a short anti-flicker
+            // debounce since leaving their tight area is deliberate.
+            if (_leaveGameOutsideSinceAbs <= 0f) _leaveGameOutsideSinceAbs = Time.unscaledTime;
+            if (Time.unscaledTime - _leaveGameOutsideSinceAbs < LeaveGameGraceSec(kind))
+            {
+                HideLeaveGamePrompt();
+                return;
+            }
+
+            if (_leaveGameDismissed) { HideLeaveGamePrompt(); return; }
+
+            if (_leaveGameTitle  != null) _leaveGameTitle.text = kind.DisplayName().ToUpper();
+            if (_leaveGameStatus != null)
+                _leaveGameStatus.text = "You've left the play area. Leave the game?";
+            _leaveGamePanel.style.display = UITK.DisplayStyle.Flex;
+            _leaveGamePanel.BringToFront();
+        }
+
+        // Seconds the local player must be continuously outside the play
+        // area before the prompt appears.  Time trial uses its own
+        // out-of-area cancel grace so racing the course never nags;
+        // the others use a short anti-flicker debounce.
+        private static float LeaveGameGraceSec(LobbyKind kind)
+        {
+            switch (kind)
+            {
+                case LobbyKind.TimeTrial: return TimeTrial.OutOfAreaGracePeriod;
+                default:                  return LeaveGameDebounceSec;
+            }
+        }
+
+        // Mirror of each game's own out-of-area boundary (the one that
+        // drives its all-players cancel countdown) for a single position.
+        // Keeps the leave prompt's trigger identical to the auto-cancel's.
+        private static bool IsInsidePlayEnvelope(LobbyKind kind, Vector3 pos)
+        {
+            switch (kind)
+            {
+                case LobbyKind.DartsDuel:    return DartsDuel.IsPositionInPlayArea(pos);
+                case LobbyKind.SkeeballDuel: return SkeeballDuel.IsPositionInPlayArea(pos);
+                case LobbyKind.CurlingDuel:  return CurlingDuel.IsPositionInPlayArea(pos);
+                case LobbyKind.TimeTrial:    return TimeTrial.IsPositionInPlayArea(pos);
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// K-hotkey handler for the leave-game prompt.  Returns true when
+        /// the key fired (so Update can early-return).  Only active while
+        /// the prompt is visible.
+        /// </summary>
+        public bool TryHandleLeaveGameHotkey(UnityEngine.InputSystem.Key key)
+        {
+            if (!LeaveGamePromptVisible) return false;
+            if (!_leaveGameShownKind.HasValue) return false;
+            if (key == UnityEngine.InputSystem.Key.K)
+            {
+                LeaveRunningGameFromPrompt();
+                return true;
+            }
+            return false;
+        }
+
         // Walk the current LobbySnapshots for the given activity kind.
         // Returns false-default values when no matching lobby exists.
         private static void ResolveLobbyView(LobbyKind kind, out bool exists, out bool selfIsHost,
@@ -1505,6 +1835,155 @@ namespace MyPuckMod.UI
                     return false;
             }
             return false;
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // Respawn-puck start tip — transient bottom-center popup shown to
+        // a participant for a few seconds when their minigame begins.
+        // Same styling as the queue / leave-game prompts; no buttons (it's
+        // informational and self-dismisses).  Sat a notch above the
+        // queue/leave slot so the rare overlap with a leave prompt can't
+        // hide either.
+        // ─────────────────────────────────────────────────────────────
+
+        private void BuildRespawnTipPanel(UITK.VisualElement root)
+        {
+            _respawnTipPanel = new UITK.VisualElement { name = "OWP_RespawnTipPanel" };
+            _respawnTipPanel.style.position = UITK.Position.Absolute;
+            _respawnTipPanel.style.left   = new UITK.Length(50, UITK.LengthUnit.Percent);
+            // Higher than the queue/leave prompts (bottom: 140) so it never
+            // overlaps a leave-game prompt that could appear in the same
+            // window if the player skates out of the play area at the start.
+            _respawnTipPanel.style.bottom = 290;
+            _respawnTipPanel.style.translate = new UITK.StyleTranslate(
+                new UITK.Translate(new UITK.Length(-50, UITK.LengthUnit.Percent), 0));
+            _respawnTipPanel.style.width  = 360;
+            _respawnTipPanel.style.paddingLeft  = 14; _respawnTipPanel.style.paddingRight  = 14;
+            _respawnTipPanel.style.paddingTop   = 12; _respawnTipPanel.style.paddingBottom = 12;
+            _respawnTipPanel.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _respawnTipPanel.style.borderTopLeftRadius = 10; _respawnTipPanel.style.borderTopRightRadius = 10;
+            _respawnTipPanel.style.borderBottomLeftRadius = 10; _respawnTipPanel.style.borderBottomRightRadius = 10;
+            SetBorderColor(_respawnTipPanel, Accent);
+            SetBorderWidth(_respawnTipPanel, 1f);
+            _respawnTipPanel.style.display = UITK.DisplayStyle.None;
+            // Don't steal clicks — purely informational.
+            _respawnTipPanel.pickingMode = UITK.PickingMode.Ignore;
+
+            _respawnTipTitle = new UITK.Label("PRACTICE");
+            _respawnTipTitle.style.fontSize = 11;
+            _respawnTipTitle.style.color = TextDim;
+            _respawnTipTitle.style.unityFontStyleAndWeight = FontStyle.Bold;
+            _respawnTipTitle.style.letterSpacing = 3;
+            _respawnTipTitle.style.marginBottom = 4;
+            _respawnTipTitle.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(_respawnTipTitle);
+            _respawnTipPanel.Add(_respawnTipTitle);
+
+            _respawnTipStatus = new UITK.Label("Press [MMB] to respawn your puck");
+            _respawnTipStatus.style.fontSize = 13;
+            _respawnTipStatus.style.color = TextPrimary;
+            _respawnTipStatus.style.whiteSpace = UITK.WhiteSpace.Normal;
+            _respawnTipStatus.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(_respawnTipStatus);
+            _respawnTipPanel.Add(_respawnTipStatus);
+
+            root.Add(_respawnTipPanel);
+        }
+
+        /// <summary>
+        /// Show the respawn-puck start tip for <paramref name="seconds"/>.
+        /// Called from the CMM drain (OpenWorldNetworkSync.ApplyRespawnTipLocally)
+        /// when the server announces a minigame start for this client.
+        /// <paramref name="participantKind"/> is the LobbyKind byte, or 0xFF
+        /// for solo target practice.
+        /// </summary>
+        public void ShowRespawnTip(byte participantKind, float seconds)
+        {
+            if (_respawnTipPanel == null) return;
+            // Inert on the title screen / vanilla servers.
+            if (!Net.ModPresence.Active) return;
+
+            string title = participantKind == 0xFF
+                ? "PRACTICE"
+                : ((LobbyKind)participantKind).DisplayName().ToUpper();
+            // Curling resets a stone rather than respawning a puck — match
+            // the in-game "Stone reset" wording so the tip reads true there.
+            string action = participantKind == (byte)LobbyKind.CurlingDuel
+                ? "reset your stone"
+                : "respawn your puck";
+            string keyText = ResolveSpawnKeyText();
+
+            if (_respawnTipTitle != null) _respawnTipTitle.text = title;
+            if (_respawnTipStatus != null)
+                _respawnTipStatus.text = keyText != null
+                    ? ("Press [" + keyText + "] to " + action)
+                    : ("Bind a Spawn Puck key to " + action);
+
+            _respawnTipHideAtAbs = Time.unscaledTime + Mathf.Max(0.5f, seconds);
+            // Actual show/hide is tick-managed (see TickRespawnTip) so the
+            // tip respects the F1 menu without being dropped: when the HOST
+            // launches from the F1 panel the launch runs synchronously and
+            // ShowRespawnTip fires BEFORE HideUI closes the menu, so showing
+            // here unconditionally would either draw over F1 or — with an
+            // _isVisible guard — drop the tip outright.  Reveal immediately
+            // only when the menu is already closed; otherwise the next tick
+            // shows it the instant F1 closes (same frame, for the host).
+            if (!_isVisible)
+            {
+                _respawnTipPanel.style.display = UITK.DisplayStyle.Flex;
+                _respawnTipPanel.BringToFront();
+            }
+        }
+
+        private void HideRespawnTip()
+        {
+            _respawnTipHideAtAbs = 0f;
+            if (_respawnTipPanel != null && _respawnTipPanel.style.display != UITK.DisplayStyle.None)
+                _respawnTipPanel.style.display = UITK.DisplayStyle.None;
+        }
+
+        // Per-frame upkeep for the respawn tip.  Ends it once its window
+        // elapses (or the mod goes inert); while the window is live, the
+        // tip is visible only when the F1 menu is closed — opening F1
+        // merely parks it (without resetting the timer) and closing F1
+        // brings it back for whatever time remains.  Called from
+        // PollQueueAreaPresence (runs every frame).
+        private void TickRespawnTip()
+        {
+            if (_respawnTipHideAtAbs <= 0f) return;
+            if (!Net.ModPresence.Active || Time.unscaledTime >= _respawnTipHideAtAbs)
+            {
+                HideRespawnTip();
+                return;
+            }
+            if (_respawnTipPanel == null) return;
+            var want = _isVisible ? UITK.DisplayStyle.None : UITK.DisplayStyle.Flex;
+            if (_respawnTipPanel.style.display != want)
+            {
+                _respawnTipPanel.style.display = want;
+                if (want == UITK.DisplayStyle.Flex) _respawnTipPanel.BringToFront();
+            }
+        }
+
+        // Friendly name of the key currently bound to /owp_spawn (Spawn
+        // Puck), e.g. "MMB" or "Ctrl+G".  null when the command is unbound.
+        private static string ResolveSpawnKeyText()
+        {
+            try
+            {
+                var binds = OWPKeybindManager.Config != null ? OWPKeybindManager.Config.commandBinds : null;
+                if (binds == null) return null;
+                foreach (var entry in binds)
+                {
+                    if (!OWPKeybindManager.ParseCommandEntry(entry, out var cmd, out var keySpec)) continue;
+                    if (!string.Equals(cmd, "/owp_spawn", StringComparison.OrdinalIgnoreCase)) continue;
+                    return OWPKeybindManager.TryParseChord(keySpec, out var kc)
+                        ? OWPKeybindManager.ChordToString(kc)
+                        : keySpec;
+                }
+            }
+            catch { /* fall through to null */ }
+            return null;
         }
 
         // ─────────────────────────────────────────────────────────────

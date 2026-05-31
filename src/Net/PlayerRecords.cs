@@ -20,7 +20,7 @@ namespace MyPuckMod.Net
         public string tgEasyName      = "";  public int   tgEasyHits      = -1;
         public string tgMedName       = "";  public int   tgMedHits       = -1;
         public string tgHardName      = "";  public int   tgHardHits      = -1;
-        public string dtDoubleOutName = "";  public int   dtDoubleOutDarts = -1;
+        public string dtHiScoreName   = "";  public int   dtHiScore       = -1;
         public string dtBustName      = "";  public int   dtBustDarts     = -1;
         public string dtNoBustName    = "";  public int   dtNoBustDarts   = -1;
     }
@@ -48,11 +48,11 @@ namespace MyPuckMod.Net
         public int targetMaxHits     = -1;
         public int targetHardMaxHits = -1;
 
-        // Darts — fewest darts thrown to check out, per rule set.  Lower
-        // is better; the "PB" reads naturally as "won in N darts".  Default
-        // / disconnect wins don't update this since the player didn't
-        // actually check out on a dart.
-        public int dartsBestDartsDoubleOut = -1;
+        // Darts.  Bust / NoBust track FEWEST darts thrown to check out
+        // (lower is better; reads as "won in N darts").  HighScore tracks
+        // the HIGHEST 1-round total (higher is better).  Default / discon-
+        // nect wins don't update the checkout PBs (no real dart finish).
+        public int dartsBestHighScore      = -1;
         public int dartsBestDartsBust      = -1;
         public int dartsBestDartsNoBust    = -1;
     }
@@ -499,12 +499,28 @@ namespace MyPuckMod.Net
                     if (rec.dartsBestDartsNoBust < 0 || dartsThrown < rec.dartsBestDartsNoBust)
                     { rec.dartsBestDartsNoBust = dartsThrown; improved = true; }
                     break;
+                // High Score doesn't check out on a dart — it records via
+                // UpdateDartsHighScore instead, so it never reaches here.
                 default:
-                    if (rec.dartsBestDartsDoubleOut < 0 || dartsThrown < rec.dartsBestDartsDoubleOut)
-                    { rec.dartsBestDartsDoubleOut = dartsThrown; improved = true; }
                     break;
             }
             if (improved) PersistAndSync(clientId, rec);
+        }
+
+        /// <summary>Higher is better.  No-op unless <paramref name="score"/>
+        /// beats the stored High Score best.</summary>
+        public static void UpdateDartsHighScore(ulong clientId, int score)
+        {
+            if (!NetworkRoles.IsServer) return;
+            EnsureLoaded();
+            if (score <= 0) return;
+            if (!ResolveIdentity(clientId, out var steamId, out var name)) return;
+            var rec = GetOrCreate(steamId, name);
+            if (score > rec.dartsBestHighScore)
+            {
+                rec.dartsBestHighScore = score;
+                PersistAndSync(clientId, rec);
+            }
         }
 
         private static void PersistAndSync(ulong clientId, PlayerRecord rec)
@@ -551,9 +567,10 @@ namespace MyPuckMod.Net
                 if (r.targetMaxHits     > lb.tgMedHits)  { lb.tgMedHits  = r.targetMaxHits;     lb.tgMedName  = nm; }
                 if (r.targetHardMaxHits > lb.tgHardHits) { lb.tgHardHits = r.targetHardMaxHits; lb.tgHardName = nm; }
 
-                // Darts — fewer darts is better.
-                if (r.dartsBestDartsDoubleOut > 0 && (lb.dtDoubleOutDarts < 0 || r.dartsBestDartsDoubleOut < lb.dtDoubleOutDarts))
-                { lb.dtDoubleOutDarts = r.dartsBestDartsDoubleOut; lb.dtDoubleOutName = nm; }
+                // Darts High Score — higher is better.
+                if (r.dartsBestHighScore > 0 && r.dartsBestHighScore > lb.dtHiScore)
+                { lb.dtHiScore = r.dartsBestHighScore; lb.dtHiScoreName = nm; }
+                // Darts checkout modes — fewer darts is better.
                 if (r.dartsBestDartsBust     > 0 && (lb.dtBustDarts     < 0 || r.dartsBestDartsBust     < lb.dtBustDarts))
                 { lb.dtBustDarts     = r.dartsBestDartsBust;     lb.dtBustName     = nm; }
                 if (r.dartsBestDartsNoBust   > 0 && (lb.dtNoBustDarts   < 0 || r.dartsBestDartsNoBust   < lb.dtNoBustDarts))
@@ -692,14 +709,16 @@ namespace MyPuckMod.Net
             }
             if (upper.Contains("DART"))
             {
-                int best = -1;
-                if (_mine.dartsBestDartsDoubleOut > 0) best = _mine.dartsBestDartsDoubleOut;
-                if (_mine.dartsBestDartsBust      > 0 && (best < 0 || _mine.dartsBestDartsBust   < best))
-                    best = _mine.dartsBestDartsBust;
-                if (_mine.dartsBestDartsNoBust    > 0 && (best < 0 || _mine.dartsBestDartsNoBust < best))
-                    best = _mine.dartsBestDartsNoBust;
-                if (best <= 0) return "";
-                return " · PB " + best + " darts";
+                // Fewest darts across the two checkout modes (lower is
+                // better) + the High Score best (higher is better).
+                int bestDarts = -1;
+                if (_mine.dartsBestDartsBust      > 0) bestDarts = _mine.dartsBestDartsBust;
+                if (_mine.dartsBestDartsNoBust    > 0 && (bestDarts < 0 || _mine.dartsBestDartsNoBust < bestDarts))
+                    bestDarts = _mine.dartsBestDartsNoBust;
+                string s = "";
+                if (bestDarts > 0) s += " · PB " + bestDarts + " darts";
+                if (_mine.dartsBestHighScore > 0) s += " · HI " + _mine.dartsBestHighScore;
+                return s;
             }
             return "";
         }

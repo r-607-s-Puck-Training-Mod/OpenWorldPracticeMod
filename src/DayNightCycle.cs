@@ -11,7 +11,9 @@ namespace MyPuckMod
     /// Where the open-world day/night cycle gets its time of day.  Persisted on
     /// <see cref="OWPKeybindConfig.LightingSource"/>.  Server / Local follow a
     /// real clock 1:1; Manual pins the time to
-    /// <see cref="OWPKeybindConfig.ManualHour"/> (driven by the F1 slider).
+    /// <see cref="OWPKeybindConfig.ManualHour"/> (driven by the F1 slider);
+    /// Cycle24 runs an accelerated day/night (a full 24h every
+    /// <see cref="DayNightCycle.CYCLE_DAY_MINUTES"/> real minutes).
     /// </summary>
     public enum DayNightSource
     {
@@ -22,6 +24,11 @@ namespace MyPuckMod
         Local = 1,
         // Fixed time of day from the F1 slider (ManualHour, 0..24).
         Manual = 2,
+        // Accelerated visual cycle: a full 24-hour day sweeps past every
+        // CYCLE_DAY_MINUTES of real time.  Client-side/visual like Local &
+        // Manual (not synced across the lobby).  Appended last so existing
+        // saved configs (0/1/2) keep their meaning.
+        Cycle24 = 3,
     }
 
     /// <summary>
@@ -38,7 +45,8 @@ namespace MyPuckMod
     ///
     /// Time of day comes from <see cref="DayNightSource"/>: Server / Local
     /// track the real wall clock 1:1 (changes slowly over a session); Manual
-    /// pins it to the slider so you can scrub the sun/moon across the sky.
+    /// pins it to the slider so you can scrub the sun/moon across the sky;
+    /// Cycle24 sweeps a full day past every CYCLE_DAY_MINUTES real minutes.
     ///
     /// Lives on the GameObject tracked by <c>PuckAttackBehaviour.sunLightObject</c>,
     /// so every existing open-world teardown path (which destroys that object)
@@ -57,10 +65,17 @@ namespace MyPuckMod
         private Light _light;
 
         // Recompute cadence.  Real-clock 1:1 means the light barely moves, so a
-        // few times a second is plenty; we also recompute immediately on spawn
-        // and whenever the config changes (including every manual-slider drag).
+        // few times a second is plenty; even Cycle24's accelerated sweep only
+        // moves the sun ~0.06° per tick at this rate, so it still reads smooth.
+        // We also recompute immediately on spawn and whenever the config changes
+        // (including every manual-slider drag).
         private const float UPDATE_INTERVAL_SEC = 0.25f;
         private float _nextUpdate;
+
+        // Real minutes for one full 24-hour day in the Cycle24 source — a brisk
+        // "watch the sun race across the sky" mode.  The 0.25s update cadence
+        // above is still smooth at this speed (the sun moves ~1° per tick).
+        private const float CYCLE_DAY_MINUTES = 24f;
 
         // Player bodies don't cast shadows out of the box, so we flip their
         // renderers' shadow-casting on while the open world is up.  Bodies
@@ -87,19 +102,32 @@ namespace MyPuckMod
         // lights from above (casting soft shadows) and the ambient floor keeps
         // shadowed areas readable.  The skybox is dimmed (SKY_NIGHT_EXPOSURE)
         // rather than crushed to black.
-        private const float DAY_INTENSITY  = 1.0f;   // midday sun
+        private const float DAY_INTENSITY  = 0.8f;   // midday sun
         private const float MOON_INTENSITY = 0.1f;   // deep-night moon — dim/moody, still casts soft shadows
+
+        // Daylight amount (dayT) at/above which the night stars are fully gone.
+        // Stars ramp from full at deep night (dayT 0) to nothing once the sun is
+        // this far up, so they fade in through dusk and out through dawn.
+        private const float STAR_DAY_CUTOFF = 0.6f;
 
         // How far the procedural skybox is dimmed at deep night, as a fraction
         // of its captured daytime exposure.  Higher = brighter/bluer night sky
         // (less of a black void); 1 = no dimming.
         private const float SKY_NIGHT_EXPOSURE = 0.1f;
 
-        private static readonly Color DayColor     = new Color(1.00f, 0.96f, 0.86f); // warm white sun
+        private static readonly Color DayColor     = new Color(0.99216f, 0.95686f, 0.86275f); // warm white sun (#FDF4DC)
         private static readonly Color HorizonColor = new Color(1.00f, 0.55f, 0.25f); // dawn/dusk orange
         private static readonly Color MoonColor    = new Color(0.60f, 0.70f, 1.00f); // cool blue moon
 
-        private static readonly Color AmbientDay   = new Color(0.55f, 0.57f, 0.62f);
+        // Daytime ambient fill shares the sun's warm hue (so lit and shadowed
+        // areas read as the same light) at ~60% of its brightness — a soft fill,
+        // not a second sun.  Derived from DayColor so it tracks any sun-colour
+        // change automatically.  Previous value was a cool blue-grey, which
+        // clashed with the warm sun.  RGB-only (alpha stays 1): Color * float
+        // would scale alpha to 0.6, a junk value that ambientLight ignores but
+        // that would then get lerped against AmbientNight below.
+        private static readonly Color AmbientDay   = new Color(
+            DayColor.r * 0.6f, DayColor.g * 0.6f, DayColor.b * 0.6f);
         private static readonly Color AmbientNight = new Color(0.22f, 0.25f, 0.36f); // darker night fill (more shadow contrast)
 
         // ── Captured RenderSettings originals ───────────────────────────────
@@ -120,13 +148,28 @@ namespace MyPuckMod
         private static bool         _skyHasExposure;
         private static float        _origSkyExposure;
 
+        // Open-world night-sky stars.  Rather than swapping the procedural sky
+        // for the bundle's star panorama (which removed the moving sun/moon
+        // disc, showed stars in daylight, and hitched on every reflection-probe
+        // rebake), we keep the procedural sky and overlay the star texture as a
+        // separate additive dome that fades in only at night.  _starTexture is
+        // the equirect star photo to use (null = no stars); set on every
+        // Create().  _starDome is this cycle's dome instance, parented to the
+        // sun object so it tears down with it.  See StarDome.
+        private static Texture      _starTexture;
+        private StarDome            _starDome;
+
         /// <summary>
         /// Build the celestial GameObject + Light + this driver.  Caller assigns
         /// the returned object to <c>sunLightObject</c>; the component takes over
         /// all lighting (sun/moon arc, ambient, skybox) from there.
         /// </summary>
-        public static GameObject Create()
+        public static GameObject Create(Texture starTexture = null)
         {
+            // Remember the star texture to overlay (null = no star dome); the
+            // DayNightCycle component builds the dome in Awake.
+            _starTexture = starTexture;
+
             var go = new GameObject("ModSunLight");
 
             var light = go.AddComponent<Light>();
@@ -156,6 +199,13 @@ namespace MyPuckMod
             if (_liveCount == 0)
                 CaptureRenderSettings();
             _liveCount++;
+
+            // Build the night-star dome (no-op if no star texture was supplied
+            // or no additive shader is available).  Parented to this sun object
+            // so every open-world teardown path that destroys the sun also takes
+            // the dome down with it.
+            if (_starTexture != null)
+                _starDome = StarDome.Create(_starTexture, transform);
         }
 
         private void OnEnable()
@@ -253,6 +303,13 @@ namespace MyPuckMod
             RenderSettings.ambientIntensity = 1f;
             RenderSettings.sun              = _light;
 
+            // Night-star dome: fade the additive star overlay in as it gets
+            // dark and out by day, in lock-step with the sun/moon.  dayT is 0 at
+            // deep night and 1 in full day, so stars peak at night and vanish
+            // once the sun is well up (STAR_DAY_CUTOFF).
+            if (_starDome != null)
+                _starDome.SetFade(1f - Mathf.SmoothStep(0f, STAR_DAY_CUTOFF, dayT));
+
             // Best-effort: dim a procedural skybox at night so the dome reads
             // as dusk/night rather than perpetual noon blue.  Skipped silently
             // if the active skybox has no _Exposure (non-procedural material).
@@ -283,11 +340,31 @@ namespace MyPuckMod
             {
                 case DayNightSource.Manual:
                     return Mathf.Repeat(OWPKeybindManager.Config.ManualHour, 24f);
+                case DayNightSource.Cycle24:
+                    // 24 game-hours per CYCLE_DAY_MINUTES of real time, off the
+                    // monotonic unscaled clock so it's continuous (never jumps
+                    // when you switch into this mode).
+                    return Mathf.Repeat(
+                        Time.unscaledTime * (24f / (CYCLE_DAY_MINUTES * 60f)), 24f);
                 case DayNightSource.Local:
                     return (float)DateTime.Now.TimeOfDay.TotalHours;
                 default: // Server
                     return OpenWorldNetworkSync.GetServerTimeOfDayHours();
             }
+        }
+
+        /// <summary>
+        /// True when the celestial body is below the horizon (the moon is up) —
+        /// i.e. the same sun-height test <see cref="Apply"/> uses to switch the
+        /// directional from sun to moon.  Pure function of the current
+        /// time-of-day source, so it works even before a cycle instance exists;
+        /// the street lamps poll it to come on at dusk and off at dawn in
+        /// lock-step with the sky.
+        /// </summary>
+        public static bool IsNight()
+        {
+            float hours = EffectiveTimeOfDayHours();
+            return Mathf.Sin((hours - 6f) / 12f * Mathf.PI) < 0f;
         }
 
         // ── Player body shadows ──────────────────────────────────────────────
@@ -443,10 +520,14 @@ namespace MyPuckMod
                 _origSun              = RenderSettings.sun;
                 _origSkybox           = RenderSettings.skybox;
 
-                // Reset first so a no-_Exposure skybox this session can't inherit
-                // a previous session's "true" (static state lives across entries).
+                // Reset first so stale flags can't leak through from a previous
+                // session (static state lives across entries).
                 _skyHasExposure  = false;
                 _origSkyExposure = 0f;
+
+                // Keep the scene's own (procedural) skybox and dim its exposure
+                // at night so the dome reads as dusk/night; the stars are an
+                // additive overlay on top of it (see StarDome), not a swap.
                 if (_origSkybox != null && _origSkybox.HasProperty("_Exposure"))
                 {
                     _skyHasExposure  = true;
@@ -459,8 +540,7 @@ namespace MyPuckMod
                 // night sky comes from the scene's own skybox material, not us.
                 Debug.Log("[OWP] DayNight capture: skybox="
                     + (_origSkybox != null ? _origSkybox.name : "<null>")
-                    + " shader=" + (_origSkybox != null && _origSkybox.shader != null
-                                        ? _origSkybox.shader.name : "<none>")
+                    + " stars=" + (_starTexture != null ? _starTexture.name : "<none>")
                     + " hasExposure=" + _skyHasExposure
                     + " exposure=" + _origSkyExposure
                     + " ambientMode=" + _origAmbientMode);

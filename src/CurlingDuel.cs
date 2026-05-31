@@ -48,7 +48,7 @@ namespace MyPuckMod
         // ── Tunables ────────────────────────────────────────────────────
         public const int   MaxPlayers           = 4;
         public const int   ThrowsPerPlayer      = 4;
-        public const float ResultsLingerSec     = 10f;
+        public const float ResultsLingerSec     = 5f;
         public const float ForcedPuckScale      = 1.5f;
         private const float HudBroadcastInterval = 0.25f;
 
@@ -501,6 +501,13 @@ namespace MyPuckMod
                 : "Curling started. " + ThrowsPerPlayer + " throws each.";
             Announce(opener);
             BroadcastHud(Time.time);
+
+            // Brief start tip on each participant's HUD.  /owp_spawn is a
+            // do-over of the un-thrown stone here (CurlingDuel.HandleSpawnRequest),
+            // so the popup phrases it as "reset your stone" client-side.
+            foreach (var id in _players.Keys)
+                OpenWorldNetworkSync.Server_AnnounceRespawnTip(
+                    id, (byte)LobbyKind.CurlingDuel);
         }
 
         public static void Cancel(ulong callerId)
@@ -609,7 +616,10 @@ namespace MyPuckMod
             return best;
         }
 
-        public static void OnClientDisconnect(ulong clientId)
+        // <paramref name="voluntary"/> = forfeit via the play-area LEAVE
+        // prompt rather than a hard disconnect; only the announce wording
+        // differs from a real drop.
+        public static void OnClientDisconnect(ulong clientId, bool voluntary = false)
         {
             if (!NetworkRoles.IsServer) return;
             if (_state == GlobalState.Idle) return;
@@ -661,7 +671,7 @@ namespace MyPuckMod
                 }
             }
 
-            Announce(leavingName + " disconnected.");
+            Announce(leavingName + (voluntary ? " left the game." : " disconnected."));
             _nextHudBroadcastAbs = 0f;
         }
 
@@ -882,6 +892,12 @@ namespace MyPuckMod
             // actually did (in-house at X.X m, out of house, etc.).
             CaptureLastShotInfo(/*invalidated*/false, /*fellOff*/false, _activeStone.Rigidbody.position, now);
 
+            // Float a "<thrower> · <dist>m" label over the settled stone for
+            // the rest of the round (auto-clears when the stone despawns at
+            // teardown).  Only valid, on-sheet stones get one — invalid /
+            // off-sheet throws have no rock left to label.
+            EmitStoneLabel(_activeStone);
+
             // Active stone settled → advance.  If the current thrower is
             // out of throws (this WAS their 4th), the rotation handles
             // that by ending the round once everyone's empty.
@@ -909,11 +925,15 @@ namespace MyPuckMod
             {
                 info = "<color=#FF5252>" + viewerName + " stone OFF THE SHEET</color>";
                 Announce(name + "'s stone fell off the sheet — throw lost.");
+                // Brief "INVALID" pop over the thrower — the stone's gone, so
+                // there's no rock to label; it shows over them for ~a second.
+                EmitFailPop(throwerId);
             }
             else if (invalidated)
             {
                 info = "<color=#FF5252>" + viewerName + " stone INVALID</color>";
                 Announce(name + "'s stone was invalidated (touched after release).");
+                EmitFailPop(throwerId);
             }
             else
             {
@@ -934,6 +954,52 @@ namespace MyPuckMod
             }
             _lastShotInfo         = info;
             _lastShotInfoUntilAbs = now + LastShotInfoSec;
+        }
+
+        /// <summary>
+        /// Float a persistent "&lt;thrower&gt; · &lt;dist&gt;m" label over a
+        /// just-settled stone — green if it's in the house, yellow if not,
+        /// matching the HUD between-attempt palette.  The label follows the
+        /// stone and auto-clears when the stone despawns at round teardown,
+        /// so there's no per-label bookkeeping here.
+        /// </summary>
+        /// <summary>
+        /// Brief red "INVALID" pop over the thrower when their stone falls
+        /// off the sheet or is invalidated — the stone itself is gone, so
+        /// the label sits over the player for the default pop window.
+        /// </summary>
+        private static void EmitFailPop(ulong throwerId)
+        {
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            Player p = pm != null ? pm.GetPlayerByClientId(throwerId) : null;
+            Vector3 pos = (p != null && p.PlayerBody != null)
+                ? p.PlayerBody.transform.position : Vector3.zero;
+            try
+            {
+                OpenWorldNetworkSync.PopOverHead(throwerId, pos, "INVALID",
+                    new Color(1f, 0.32f, 0.32f));
+            }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] CurlingDuel fail-pop failed: " + ex.Message); }
+        }
+
+        private static void EmitStoneLabel(Puck stone)
+        {
+            if (stone == null || stone.Rigidbody == null) return;
+            if (_throwOrder.Count == 0) return;
+            ulong throwerId = _throwOrder[_throwOrderIdx];
+            string name = _players.TryGetValue(throwerId, out var e) ? e.Name : "Player";
+            float dist = XZDistanceToHouseCenter(stone.Rigidbody.position);
+            bool  inHouse = dist <= HouseRadius;
+            Color c = inHouse ? new Color(0.40f, 1f, 0.55f) : new Color(1f, 0.85f, 0.35f);
+            string text = name + " · " + dist.ToString("0.0") + "m";
+            try
+            {
+                OpenWorldNetworkSync.SetPuckLabel((ushort)stone.NetworkObjectId,
+                    stone.Rigidbody.position, text, c, 0f);
+            }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] CurlingDuel stone-label failed: " + ex.Message); }
         }
 
         private static void AdvanceThrower()
@@ -1942,20 +2008,32 @@ namespace MyPuckMod
         {
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             if (pm == null) return false;
-            Vector3 mid = (StandCentroid + ActivityTeleports.CurlingHouseCenter) * 0.5f;
-            float sqLimit = OutOfAreaDistance * OutOfAreaDistance;
             int resolvable = 0;
             foreach (var entry in _players.Values)
             {
                 Player p = pm.GetPlayerByClientId(entry.ClientId);
                 if (p == null || p.PlayerBody == null) continue;
                 resolvable++;
-                Vector3 pos = p.PlayerBody.transform.position;
-                float dx = pos.x - mid.x;
-                float dz = pos.z - mid.z;
-                if (dx * dx + dz * dz <= sqLimit) return false;
+                if (IsPositionInPlayArea(p.PlayerBody.transform.position)) return false;
             }
             return resolvable > 0;
+        }
+
+        /// <summary>
+        /// True when <paramref name="pos"/> is within
+        /// <see cref="OutOfAreaDistance"/> of the sheet midpoint
+        /// (stand centroid ↔ house) on the XZ plane.  Single source of
+        /// truth shared by the all-participants auto-cancel above and the
+        /// client-side leave-game prompt — the wide 25 m envelope means
+        /// following / sweeping a stone toward the house never counts as
+        /// leaving, only skating clear off the sheet does.
+        /// </summary>
+        public static bool IsPositionInPlayArea(Vector3 pos)
+        {
+            Vector3 mid = (StandCentroid + ActivityTeleports.CurlingHouseCenter) * 0.5f;
+            float dx = pos.x - mid.x;
+            float dz = pos.z - mid.z;
+            return dx * dx + dz * dz <= OutOfAreaDistance * OutOfAreaDistance;
         }
 
         // Tint every renderer on <paramref name="puck"/> to
@@ -2032,10 +2110,16 @@ namespace MyPuckMod
         private static void BroadcastHud(float now)
         {
             string timeText = BuildTimeText(now);
+            // 0xFF "none" during the results linger so the leave-game
+            // prompt doesn't pop over the FINAL banner — the round
+            // auto-finalises on its own.  Stays Curling through Settling
+            // (the round isn't scored yet, so leaving is still valid).
+            byte hudKind = _state == GlobalState.Ending
+                ? (byte)0xFF : (byte)LobbyKind.CurlingDuel;
             foreach (var entry in _players.Values)
             {
                 string phase = BuildPhase(entry, now);
-                try { OpenWorldNetworkSync.SendScoreActivityToClient(entry.ClientId, phase, timeText); }
+                try { OpenWorldNetworkSync.SendScoreActivityToClient(entry.ClientId, phase, timeText, hudKind); }
                 catch { }
             }
         }

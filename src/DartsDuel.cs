@@ -16,26 +16,25 @@ namespace MyPuckMod
     ///   - <see cref="LaunchMulti"/> — 1 to 4 players from lobby.  No
     ///     team check.
     ///
-    /// Once Active, gameplay is identical for any participant count:
-    ///   - All start at <see cref="StartingScore"/> (501).
-    ///   - Each turn, 3 darts.  SUBTRACT each dart's points.
-    ///   - Round-robin turn order — index 0, 1, 2, … wraps mod count.
-    ///   - BUST (revert to start-of-turn, end turn): remaining went
-    ///     below 0; equals 1 (can't finish from 1); or hit 0 without
-    ///     a double.
-    ///   - FIRST player to check out (0 remaining on a double) WINS.
+    /// Once Active, gameplay depends on the mode:
+    ///   - 501 modes (Bust / No Bust): start at 501, SUBTRACT each
+    ///     dart, round-robin turns; FIRST player to check out (0
+    ///     remaining) WINS.  Bust reverts the turn on overshoot.
+    ///   - High Score: start at 0, ADD each dart, ONE round of a
+    ///     host-picked number of darts each (default 3); HIGHEST total
+    ///     when everyone has thrown WINS.
     /// </summary>
     /// <summary>
     /// Game-mode rule sets — picked at launch via the lobby's mode
-    /// modal (Double Out / Bust / No Bust).  Affects bust + win
+    /// modal (High Score / Bust / No Bust).  Affects scoring + win
     /// detection inside <see cref="DartsDuel.OnScoringHit"/>.
     /// </summary>
     public enum DartsGameMode
     {
-        /// Tournament 501 double-out: must finish on a double (outer
-        /// ring or bullseye).  Bust on overshoot, landing on 1, or
-        /// reaching 0 without a double.  Hardest variant.
-        DoubleOut = 0,
+        /// 1-round high score: each player throws ONE turn of 3 darts,
+        /// accumulating points from 0.  Highest total once everyone has
+        /// thrown wins.  No bust, no checkout — just rack up points.
+        HighScore = 0,
         /// 501 with bust on overshoot.  Any dart that brings you to
         /// EXACTLY 0 finishes you (no double required).  Bust ONLY
         /// when you go below 0 — single 1 finishes from 1, no
@@ -52,8 +51,18 @@ namespace MyPuckMod
         private enum State { Idle, PendingChallenge, Active, Ending }
 
         public const int   StartingScore        = 501;
+        // Default darts-per-turn — the 501 modes (Bust / No Bust) always use
+        // this.  High Score's per-player dart count is host-configurable at
+        // launch (see _throwsPerTurn / StartGameInternal); this stays the
+        // fallback for the chat /darts challenge path and as the default
+        // count when the host doesn't specify one.
         public const int   ThrowsPerTurn        = 3;
-        public const float ResultsLingerSec     = 8f;
+        // Bounds for the host-picked High Score dart count, so a stray
+        // command argument can't ask for 0 darts (instant finish) or an
+        // absurdly long round.
+        public const int   MinHighScoreDarts    = 1;
+        public const int   MaxHighScoreDarts    = 12;
+        public const float ResultsLingerSec     = 5f;
         private const float HudBroadcastInterval = 0.25f;
         private const float ScoreFlashSec       = 2f;
         // Auto-cancel: if EVERY participant strays beyond this XZ
@@ -67,9 +76,9 @@ namespace MyPuckMod
 
         private static State _state = State.Idle;
         // Rule set for the CURRENT duel.  Set on Accept / StartSolo /
-        // LaunchMulti from the picker modal; defaults to DoubleOut
-        // when the chat /darts command path is used (no UI).
-        private static DartsGameMode _mode = DartsGameMode.DoubleOut;
+        // LaunchMulti from the picker modal; defaults to Bust when the
+        // chat /darts command path is used (no UI).
+        private static DartsGameMode _mode = DartsGameMode.Bust;
 
         // ── Pending-challenge state (1v1 chat-command path only) ───────
         private static ulong  _pendingChallengerId;
@@ -98,6 +107,13 @@ namespace MyPuckMod
         private static int _currentPlayerIdx;        // index into _players
         private static int _throwsRemainingThisTurn;
         private static int _startOfTurnRemaining;    // for bust revert
+        // Darts per turn for the CURRENT duel.  Set in StartGameInternal:
+        // the 501 modes always use ThrowsPerTurn (3); High Score uses the
+        // host-picked count (clamped to Min/MaxHighScoreDarts).  All the
+        // turn bookkeeping + HUD "dart X/Y" readouts key off this rather
+        // than the const so a longer High Score round is reflected
+        // everywhere.  Reset to ThrowsPerTurn in Reset().
+        private static int _throwsPerTurn = ThrowsPerTurn;
         // Index of the player who WON, set in EndDuel and read by the
         // HUD during the results linger so every viewer gets a correct
         // WIN/LOST line.
@@ -429,21 +445,21 @@ namespace MyPuckMod
                 (_pendingChallengerId, _pendingChallengerName),
                 (_pendingOpponentId,   _pendingOpponentName),
             };
-            // Chat /darts challenge path always uses the tournament-
-            // standard DoubleOut ruleset.  Lobby launches go through
-            // LaunchMulti and pick the mode explicitly.
-            StartGameInternal(participants, useTeamSpots: true, mode: DartsGameMode.DoubleOut);
+            // Chat /darts challenge path always uses the standard 501
+            // Bust ruleset.  Lobby launches go through LaunchMulti and
+            // pick the mode explicitly.
+            StartGameInternal(participants, useTeamSpots: true, mode: DartsGameMode.Bust);
         }
 
         /// <summary>
         /// Solo-practice entry point.  Called by the lobby launcher when
-        /// a single player queues for darts.  Defaults to DoubleOut;
-        /// the lobby's mode picker calls <see cref="LaunchMulti"/>
-        /// directly with the chosen mode.
+        /// a single player queues for darts.  Defaults to Bust; the
+        /// lobby's mode picker calls <see cref="LaunchMulti"/> directly
+        /// with the chosen mode.
         /// </summary>
         public static void StartSoloPractice(ulong playerId, string playerName)
         {
-            LaunchMulti(new List<(ulong, string)> { (playerId, playerName ?? "Player") }, DartsGameMode.DoubleOut);
+            LaunchMulti(new List<(ulong, string)> { (playerId, playerName ?? "Player") }, DartsGameMode.Bust);
         }
 
         /// <summary>
@@ -451,10 +467,14 @@ namespace MyPuckMod
         /// lobby launcher.  No team check; everyone teleports to
         /// ThrowSpotA (stacked).  Turn order is the participant list
         /// order (first member throws first).  <paramref name="mode"/>
-        /// picks the rule set (DoubleOut / Bust / NoBust).
+        /// picks the rule set (HighScore / Bust / NoBust).
+        /// <paramref name="highScoreDarts"/> is the host-picked darts-per-
+        /// player count for High Score (ignored by the 501 modes, which
+        /// always throw <see cref="ThrowsPerTurn"/>).
         /// </summary>
         public static void LaunchMulti(List<(ulong id, string name)> participants,
-                                       DartsGameMode mode = DartsGameMode.DoubleOut)
+                                       DartsGameMode mode = DartsGameMode.Bust,
+                                       int highScoreDarts = ThrowsPerTurn)
         {
             if (!NetworkRoles.IsServer) return;
             if (participants == null || participants.Count == 0) return;
@@ -466,32 +486,41 @@ namespace MyPuckMod
                         : "A challenge is already pending.");
                 return;
             }
-            StartGameInternal(participants, useTeamSpots: false, mode: mode);
+            StartGameInternal(participants, useTeamSpots: false, mode: mode,
+                              highScoreDarts: highScoreDarts);
         }
 
         // Shared bootstrap for every entry path.  Populates _players,
         // resets turn / flash state, broadcasts the active-activity
         // flag, teleports everyone, and pushes the first HUD.
         private static void StartGameInternal(List<(ulong id, string name)> participants, bool useTeamSpots,
-                                              DartsGameMode mode)
+                                              DartsGameMode mode, int highScoreDarts = ThrowsPerTurn)
         {
             _players.Clear();
+            // High Score counts UP from 0; the 501 modes count DOWN from 501.
+            int startScore = mode == DartsGameMode.HighScore ? 0 : StartingScore;
             foreach (var p in participants)
             {
                 _players.Add(new Entry
                 {
                     ClientId  = p.id,
                     Name      = string.IsNullOrEmpty(p.name) ? "Player" : p.name,
-                    Remaining = StartingScore,
+                    Remaining = startScore,
                 });
             }
+
+            // 501 modes always throw 3 per turn; High Score uses the
+            // host-picked count, clamped to a sane range.
+            _throwsPerTurn = mode == DartsGameMode.HighScore
+                ? Mathf.Clamp(highScoreDarts, MinHighScoreDarts, MaxHighScoreDarts)
+                : ThrowsPerTurn;
 
             _state                   = State.Active;
             _startTimeAbs            = Time.time;
             _mode                    = mode;
             _currentPlayerIdx        = 0;
-            _throwsRemainingThisTurn = ThrowsPerTurn;
-            _startOfTurnRemaining    = StartingScore;
+            _throwsRemainingThisTurn = _throwsPerTurn;
+            _startOfTurnRemaining    = startScore;
             _winnerIdx               = -1;
             _lastScorerId            = 0;
             _lastScoreEarned         = 0;
@@ -530,14 +559,33 @@ namespace MyPuckMod
                 MyPuckMod.Lobby.LobbyKind.DartsDuel, pids);
 
             string modeLabel = ModeShortName(mode);
-            string opener = _players.Count == 1
-                ? ("Solo darts. 501 " + modeLabel + ". 3 darts per turn. /darts cancel to end.")
-                : (_players.Count == 2
-                    ? ("Minigame started. 501 " + modeLabel + ". " + _players[0].Name + " throws first.")
-                    : ("Darts started. " + _players.Count + " players, 501 " + modeLabel + ". "
-                       + _players[0].Name + " throws first."));
+            string opener;
+            if (mode == DartsGameMode.HighScore)
+            {
+                opener = _players.Count == 1
+                    ? ("Solo darts. High Score — 1 round, " + _throwsPerTurn
+                       + " darts. Rack up the most points! /darts cancel to end.")
+                    : ("Darts: High Score. " + _players.Count + " players, 1 round of "
+                       + _throwsPerTurn + " darts each. " + _players[0].Name + " throws first.");
+            }
+            else
+            {
+                opener = _players.Count == 1
+                    ? ("Solo darts. 501 " + modeLabel + ". 3 darts per turn. /darts cancel to end.")
+                    : (_players.Count == 2
+                        ? ("Minigame started. 501 " + modeLabel + ". " + _players[0].Name + " throws first.")
+                        : ("Darts started. " + _players.Count + " players, 501 " + modeLabel + ". "
+                           + _players[0].Name + " throws first."));
+            }
             Announce(opener);
             BroadcastHud(Time.time);
+
+            // Brief "press X to respawn your puck" tip on each participant's
+            // HUD as the duel starts.  /owp_spawn drops a fresh throwing
+            // puck here (DartsDuel.HandleSpawnRequest), so it always applies.
+            foreach (var entry in _players)
+                OpenWorldNetworkSync.Server_AnnounceRespawnTip(
+                    entry.ClientId, (byte)MyPuckMod.Lobby.LobbyKind.DartsDuel);
         }
 
         // Short user-facing name for each mode — used in chat
@@ -546,7 +594,7 @@ namespace MyPuckMod
         {
             switch (mode)
             {
-                case DartsGameMode.DoubleOut: return "double-out";
+                case DartsGameMode.HighScore: return "high score";
                 case DartsGameMode.Bust:      return "bust";
                 case DartsGameMode.NoBust:    return "no-bust";
                 default:                       return mode.ToString();
@@ -558,7 +606,7 @@ namespace MyPuckMod
         {
             switch (mode)
             {
-                case DartsGameMode.DoubleOut: return "D-OUT";
+                case DartsGameMode.HighScore: return "HI-SCORE";
                 case DartsGameMode.Bust:      return "BUST";
                 case DartsGameMode.NoBust:    return "NO-BUST";
                 default:                       return "DARTS";
@@ -609,7 +657,11 @@ namespace MyPuckMod
             Reset();
         }
 
-        public static void OnClientDisconnect(ulong clientId)
+        // <paramref name="voluntary"/> distinguishes a player who pressed
+        // LEAVE on the play-area prompt (forfeit) from a hard disconnect
+        // — only the announce wording changes; the rotation / end-of-duel
+        // fix-up is identical.
+        public static void OnClientDisconnect(ulong clientId, bool voluntary = false)
         {
             if (!NetworkRoles.IsServer) return;
             if (_state == State.Idle) return;
@@ -632,7 +684,7 @@ namespace MyPuckMod
             int leavingIdx = FindEntryIndex(clientId);
             if (leavingIdx < 0) return;
             string leaverName = _players[leavingIdx].Name;
-            Announce(leaverName + " disconnected.");
+            Announce(leaverName + (voluntary ? " left the game." : " disconnected."));
             // Clear the leaver's HUD before pulling them from the
             // _players list — ClearAllHuds below iterates _players,
             // so without an explicit per-leaver End the player who
@@ -665,14 +717,14 @@ namespace MyPuckMod
             if (_currentPlayerIdx >= _players.Count) _currentPlayerIdx = 0;
             if (currentThrowerLeft)
             {
-                _throwsRemainingThisTurn = ThrowsPerTurn;
+                _throwsRemainingThisTurn = _throwsPerTurn;
                 _startOfTurnRemaining    = _players[_currentPlayerIdx].Remaining;
             }
 
             // Same fixup for _winnerIdx — only relevant when state is
             // Ending (a winner has been resolved and we're mid results
             // linger).  Without this, a winner disconnecting during
-            // the 8s linger leaves _winnerIdx pointing at a different
+            // the results linger leaves _winnerIdx pointing at a different
             // player, so the HUD attributes the win to whoever now
             // occupies that slot.  Setting to -1 makes BuildPhase fall
             // back to "?".
@@ -758,24 +810,37 @@ namespace MyPuckMod
             _throwsRemainingThisTurn--;
             current.DartsThrown++;
 
+            // ── High Score: accumulate from 0, no bust, no checkout ──
+            // 1 round only — each player throws a single turn of 3 darts;
+            // highest total once everyone has thrown wins.  Remaining
+            // doubles as the running total in this mode (counts UP).
+            if (_mode == DartsGameMode.HighScore)
+            {
+                current.Remaining += credited;
+                string hsVerb = credited > 0
+                    ? (isDouble ? "+" + credited + " (D)" : "+" + credited)
+                    : "MISS";
+                Debug.Log("[OWP] DartsDuel HighScore " + hsVerb + " to " + throwerName
+                          + " (total " + current.Remaining + ", "
+                          + _throwsRemainingThisTurn + " darts left)");
+                Feedback(throwerId, hsVerb + "  →  " + current.Remaining + " pts"
+                    + " (dart " + (_throwsPerTurn - _throwsRemainingThisTurn) + "/" + _throwsPerTurn + ")");
+                if (_throwsRemainingThisTurn <= 0) EndTurnHighScore();
+                _nextHudBroadcastAbs = 0f;
+                return;
+            }
+
             // ── Per-mode bust + win evaluation ───────────────────────
-            // Three rule sets:
-            //   DoubleOut — bust on <0, ==1, or 0-without-double; win
-            //               on EXACTLY 0 with a double.
-            //   Bust      — bust on <0; win on EXACTLY 0 any dart.
-            //   NoBust    — NEVER bust; overshoot WINS (any dart that
-            //               brings remaining to 0 OR BELOW finishes).
+            // Two rule sets reach here:
+            //   Bust   — bust on <0; win on EXACTLY 0 any dart.
+            //   NoBust — NEVER bust; overshoot WINS (any dart that
+            //            brings remaining to 0 OR BELOW finishes).
             bool bust = false;
             string bustReason = null;
             bool overshoot = newRemaining < 0;
 
             switch (_mode)
             {
-                case DartsGameMode.DoubleOut:
-                    if (overshoot)                          { bust = true; bustReason = "overshot " + newRemaining; }
-                    else if (newRemaining == 1)             { bust = true; bustReason = "landed on 1 (can't finish)"; }
-                    else if (newRemaining == 0 && !isDouble){ bust = true; bustReason = "finished without a double"; }
-                    break;
                 case DartsGameMode.Bust:
                     if (overshoot)                          { bust = true; bustReason = "overshot " + newRemaining; }
                     break;
@@ -809,14 +874,11 @@ namespace MyPuckMod
                       + " (remaining " + newRemaining + ", "
                       + _throwsRemainingThisTurn + " darts left)");
             Feedback(throwerId, verb + "  →  " + newRemaining + " left"
-                + " (dart " + (ThrowsPerTurn - _throwsRemainingThisTurn) + "/" + ThrowsPerTurn + ")");
+                + " (dart " + (_throwsPerTurn - _throwsRemainingThisTurn) + "/" + _throwsPerTurn + ")");
 
             // ── Win check ────────────────────────────────────────────
-            // DoubleOut requires the finishing dart to be a double; the
-            // earlier bust check already rejected the 0-without-double
-            // case so reaching 0 here means a valid checkout.  Bust
-            // wins on EXACTLY 0; NoBust wins on 0 OR BELOW (overshoot
-            // counts as a finish).
+            // Bust wins on EXACTLY 0; NoBust wins on 0 OR BELOW
+            // (overshoot counts as a finish).
             bool checkoutReached = (_mode == DartsGameMode.NoBust)
                 ? (newRemaining <= 0)
                 : (newRemaining == 0);
@@ -839,7 +901,7 @@ namespace MyPuckMod
         {
             if (_players.Count <= 1)
             {
-                _throwsRemainingThisTurn = ThrowsPerTurn;
+                _throwsRemainingThisTurn = _throwsPerTurn;
                 _startOfTurnRemaining    = _players[0].Remaining;
                 _nextHudBroadcastAbs     = 0f;
                 return;
@@ -852,7 +914,7 @@ namespace MyPuckMod
             try { DartBoardSticker.ClearDuelMarkers(); } catch { }
 
             _currentPlayerIdx        = (_currentPlayerIdx + 1) % _players.Count;
-            _throwsRemainingThisTurn = ThrowsPerTurn;
+            _throwsRemainingThisTurn = _throwsPerTurn;
             _startOfTurnRemaining    = _players[_currentPlayerIdx].Remaining;
 
             // New thrower's slate clear of miss-counted state so their
@@ -861,6 +923,56 @@ namespace MyPuckMod
 
             var up = _players[_currentPlayerIdx];
             Announce("─── " + up.Name + "'s turn: " + up.Remaining + " left ───");
+            _nextHudBroadcastAbs = 0f;
+        }
+
+        // High Score end-of-turn: advance to the next thrower, or finish
+        // the 1-round duel once everyone (or the solo player) has thrown.
+        private static void EndTurnHighScore()
+        {
+            // Solo, or the last thrower in the order just finished → the
+            // single round is complete; highest total wins.
+            if (_players.Count <= 1 || _currentPlayerIdx >= _players.Count - 1)
+            {
+                FinishHighScore();
+                return;
+            }
+            try { DartBoardSticker.ClearDuelMarkers(); } catch { }
+            _currentPlayerIdx++;
+            _throwsRemainingThisTurn = _throwsPerTurn;
+            _startOfTurnRemaining    = _players[_currentPlayerIdx].Remaining;
+            _missCountedForThrower.Clear();
+            var up = _players[_currentPlayerIdx];
+            Announce("─── " + up.Name + "'s turn: " + _throwsPerTurn + " darts ───");
+            _nextHudBroadcastAbs = 0f;
+        }
+
+        // Resolve the 1-round High Score result (highest total wins; ties
+        // resolve to the earliest thrower) and enter the results linger.
+        // Every participant's score is offered as a personal-best update.
+        private static void FinishHighScore()
+        {
+            int bestIdx = 0, bestScore = int.MinValue;
+            for (int i = 0; i < _players.Count; i++)
+                if (_players[i].Remaining > bestScore) { bestScore = _players[i].Remaining; bestIdx = i; }
+            _winnerIdx = bestIdx;
+
+            var winner = _players[_winnerIdx];
+            Announce(_players.Count == 1
+                ? ("─── Final score: " + winner.Remaining + " ───")
+                : ("─── " + winner.Name + " WINS with " + winner.Remaining + "! ───"));
+
+            // PB metric for High Score is HIGHEST total (higher is better),
+            // recorded for every thrower regardless of win/loss.  ERROR (not
+            // warning): server-side writes are the only persistence.
+            foreach (var e in _players)
+            {
+                try { Net.PlayerRecords.UpdateDartsHighScore(e.ClientId, e.Remaining); }
+                catch (System.Exception ex) { Debug.LogError("[OWP] PlayerRecords.UpdateDartsHighScore failed — PB not persisted: " + ex); }
+            }
+
+            _state         = State.Ending;
+            _resultsEndAbs = Time.time + ResultsLingerSec;
             _nextHudBroadcastAbs = 0f;
         }
 
@@ -1045,20 +1157,32 @@ namespace MyPuckMod
         {
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             if (pm == null) return false;
-            Vector3 center = (ThrowSpotA + ThrowSpotB) * 0.5f;
-            float sqLimit = OutOfAreaDistance * OutOfAreaDistance;
             int resolvable = 0;
             foreach (var e in _players)
             {
                 Player p = pm.GetPlayerByClientId(e.ClientId);
                 if (p == null || p.PlayerBody == null) continue;
                 resolvable++;
-                Vector3 pos = p.PlayerBody.transform.position;
-                float dx = pos.x - center.x;
-                float dz = pos.z - center.z;
-                if (dx * dx + dz * dz <= sqLimit) return false;
+                if (IsPositionInPlayArea(p.PlayerBody.transform.position)) return false;
             }
             return resolvable > 0;
+        }
+
+        /// <summary>
+        /// True when <paramref name="pos"/> is within
+        /// <see cref="OutOfAreaDistance"/> of the throw-area centroid
+        /// (midpoint of ThrowSpotA / ThrowSpotB) on the XZ plane.  Single
+        /// source of truth shared by the all-participants auto-cancel
+        /// above and the client-side leave-game prompt, so the popup
+        /// fires on exactly the same boundary that drives the cancel
+        /// countdown when everyone leaves.
+        /// </summary>
+        public static bool IsPositionInPlayArea(Vector3 pos)
+        {
+            Vector3 center = (ThrowSpotA + ThrowSpotB) * 0.5f;
+            float dx = pos.x - center.x;
+            float dz = pos.z - center.z;
+            return dx * dx + dz * dz <= OutOfAreaDistance * OutOfAreaDistance;
         }
 
         // ── Teleport ──────────────────────────────────────────────────
@@ -1230,13 +1354,31 @@ namespace MyPuckMod
             }
             else
             {
-                time = "501 " + ModeHudTag(_mode);
+                time = _mode == DartsGameMode.HighScore
+                    ? "HI-SCORE"
+                    : "501 " + ModeHudTag(_mode);
             }
+            // Tag as a leaveable participant only while the duel is live;
+            // during the results linger (Ending) send the 0xFF "none"
+            // sentinel so the leave-game prompt doesn't pop over the
+            // results — the round auto-finalises on its own.
+            byte hudKind = _state == State.Ending
+                ? (byte)0xFF : (byte)MyPuckMod.Lobby.LobbyKind.DartsDuel;
             foreach (var e in _players)
             {
                 string phase = BuildPhase(e.ClientId, now);
-                try { OpenWorldNetworkSync.SendScoreActivityToClient(e.ClientId, phase, time); } catch { }
+                try { OpenWorldNetworkSync.SendScoreActivityToClient(e.ClientId, phase, time, hudKind); } catch { }
             }
+        }
+
+        // Per-dart flash verb: "+12" / "+40 (D)" for High Score (counts
+        // up), "-12" / "-40 (D)" for the 501 modes (counts down), or
+        // "MISS" for a 0-point dart.  Reads the last-scored bookkeeping.
+        private static string ScoreVerb()
+        {
+            if (_lastScoreEarned <= 0) return "MISS";
+            string sign = _mode == DartsGameMode.HighScore ? "+" : "-";
+            return sign + _lastScoreEarned + (_lastScoreWasDouble ? " (D)" : "");
         }
 
         // Per-viewer phase line.  Colour codes:
@@ -1272,14 +1414,18 @@ namespace MyPuckMod
             // ── Ending state ─────────────────────────────────────────
             if (_state == State.Ending)
             {
+                bool hiScore = _mode == DartsGameMode.HighScore;
                 if (_players.Count == 1)
-                    return "<color=#33FF66>CHECKED OUT!</color>";
+                    return hiScore
+                        ? "<color=#33FF66>FINAL " + viewer.Remaining + "</color>"
+                        : "<color=#33FF66>CHECKED OUT!</color>";
                 if (viewerIdx == _winnerIdx)
                     return "<color=#33FF66>WIN!</color> · " + JoinAllScores(viewerIdx);
                 string winnerName = (_winnerIdx >= 0 && _winnerIdx < _players.Count) ? _players[_winnerIdx].Name : "?";
                 // Red (not grey) for the loss readout so it's
                 // unmistakable at a glance which side dropped.
-                return "<color=#FF5252>LOST · " + winnerName + " checked out</color> · "
+                string lostVerb = hiScore ? " won" : " checked out";
+                return "<color=#FF5252>LOST · " + winnerName + lostVerb + "</color> · "
                        + JoinAllScores(viewerIdx);
             }
 
@@ -1297,16 +1443,13 @@ namespace MyPuckMod
             // Solo branch — single player, no opponents on HUD.
             if (_players.Count == 1)
             {
+                string scoreNoun = _mode == DartsGameMode.HighScore ? " pts" : " left";
                 string head = showFlash
-                    ? "<color=#33FF66>"
-                        + (_lastScoreEarned > 0
-                            ? (_lastScoreWasDouble ? "-" + _lastScoreEarned + " (D)" : "-" + _lastScoreEarned)
-                            : "MISS")
-                        + " → " + viewer.Remaining + "</color>"
-                    : "<color=#33FF66>" + viewer.Remaining + "</color> left";
+                    ? "<color=#33FF66>" + ScoreVerb() + " → " + viewer.Remaining + "</color>"
+                    : "<color=#33FF66>" + viewer.Remaining + "</color>" + scoreNoun;
                 return head
-                    + " · dart " + (ThrowsPerTurn - _throwsRemainingThisTurn + 1)
-                    + "/" + ThrowsPerTurn;
+                    + " · dart " + (_throwsPerTurn - _throwsRemainingThisTurn + 1)
+                    + "/" + _throwsPerTurn;
             }
 
             // Multi (2-4) — show every player's remaining + turn tag.
@@ -1316,10 +1459,7 @@ namespace MyPuckMod
             string youSegment;
             if (showFlash)
             {
-                string verb = _lastScoreEarned > 0
-                    ? (_lastScoreWasDouble ? "-" + _lastScoreEarned + " (D)" : "-" + _lastScoreEarned)
-                    : "MISS";
-                youSegment = "<color=#33FF66>YOU " + verb + " → " + viewer.Remaining + "</color>";
+                youSegment = "<color=#33FF66>YOU " + ScoreVerb() + " → " + viewer.Remaining + "</color>";
             }
             else
             {
@@ -1333,7 +1473,7 @@ namespace MyPuckMod
                 ? "<color=#33FF66>YOUR TURN</color>"
                 : "<color=#FFD43B>" + (current != null ? current.Name : "?") + "'s turn</color>";
             string turnLine = yourTurn
-                ? " (dart " + (ThrowsPerTurn - _throwsRemainingThisTurn + 1) + "/" + ThrowsPerTurn + ")"
+                ? " (dart " + (_throwsPerTurn - _throwsRemainingThisTurn + 1) + "/" + _throwsPerTurn + ")"
                 : "";
 
             return body + " · " + turnTag + turnLine;
@@ -1362,10 +1502,7 @@ namespace MyPuckMod
                 string seg;
                 if (flashing && other.ClientId == _lastScorerId)
                 {
-                    string verb = _lastScoreEarned > 0
-                        ? (_lastScoreWasDouble ? "-" + _lastScoreEarned + " (D)" : "-" + _lastScoreEarned)
-                        : "MISS";
-                    seg = "<color=#33FF66>" + other.Name + " " + verb + " → " + other.Remaining + "</color>";
+                    seg = "<color=#33FF66>" + other.Name + " " + ScoreVerb() + " → " + other.Remaining + "</color>";
                 }
                 else
                 {
@@ -1419,7 +1556,8 @@ namespace MyPuckMod
         {
             bool wasActive = _state == State.Active || _state == State.Ending;
             _state                   = State.Idle;
-            _mode                    = DartsGameMode.DoubleOut;   // default for the next duel's chat-command path
+            _mode                    = DartsGameMode.Bust;   // default for the next duel's chat-command path
+            _throwsPerTurn           = ThrowsPerTurn;        // default until the next duel sets it
             _players.Clear();
             _currentPlayerIdx        = 0;
             _throwsRemainingThisTurn = 0;

@@ -40,12 +40,19 @@ namespace MyPuckMod.Lobby
             public bool IsOpen => HostId != NoHost;
             // Activity-specific game mode picked by the host at lobby
             // open.  Generic byte so the same field serves Darts (0/1/2
-            // = DoubleOut/Bust/NoBust) and TimeTrial (0/1 = Normal/Hard).
+            // = HighScore/Bust/NoBust) and TimeTrial (0/1 = Normal/Hard).
             // Set on Open / OpenWithMode; broadcast in the snapshot so
             // members can see what they're joining.  Ignored by kinds
             // that have no mode (CurlingDuel, SkeeballDuel — those
             // currently leave it at 0 which is harmless).
             public byte Mode;
+            // Secondary mode parameter, kind-specific.  Currently used only
+            // by Darts High Score, where it carries the host-picked
+            // darts-per-player count (3 / 6 / 9, see the lobby mode picker).
+            // 0 = "unset" → the launcher falls back to the default count.
+            // Set alongside Mode on OpenWithMode; not broadcast in the
+            // snapshot (server-only — clients don't need it to render).
+            public byte ModeParam;
 
             // ── Launch-queue state ──────────────────────────────────
             // Host pressed LAUNCH while same-kind activity was running;
@@ -140,7 +147,8 @@ namespace MyPuckMod.Lobby
             string name = ResolveName(hostId);
             s.HostId = hostId;
             s.HostName = name;
-            s.Mode    = 0;   // default — kinds with a mode picker will set it via OpenWithMode
+            s.Mode      = 0;   // default — kinds with a mode picker will set it via OpenWithMode
+            s.ModeParam = 0;   // default — only set for kinds that carry a secondary param (Darts hi-score count)
             s.Members.Clear(); s.MemberNames.Clear();
             s.Members.Add(hostId); s.MemberNames.Add(name);
 
@@ -155,7 +163,7 @@ namespace MyPuckMod.Lobby
         /// in so members joining later see what they're signing up
         /// for (mode broadcasts in the lobby snapshot).
         /// </summary>
-        public static void OpenWithMode(LobbyKind kind, ulong hostId, byte mode)
+        public static void OpenWithMode(LobbyKind kind, ulong hostId, byte mode, byte modeParam = 0)
         {
             if (!NetworkRoles.IsServer) return;
             Open(kind, hostId);
@@ -164,8 +172,16 @@ namespace MyPuckMod.Lobby
             // only stamp the mode if WE actually became the host.
             if (s != null && s.IsOpen && s.HostId == hostId)
             {
-                s.Mode = mode;
-                Feedback(hostId, kind.DisplayName() + " mode: " + DescribeMode(kind, mode));
+                s.Mode      = mode;
+                s.ModeParam = modeParam;
+                // Append the secondary param to the confirmation where it's
+                // meaningful (Darts High Score dart count) so the host sees
+                // exactly what they picked.
+                string desc = DescribeMode(kind, mode);
+                if (kind == LobbyKind.DartsDuel
+                    && (DartsGameMode)mode == DartsGameMode.HighScore && modeParam > 0)
+                    desc += " (" + modeParam + " darts)";
+                Feedback(hostId, kind.DisplayName() + " mode: " + desc);
                 Broadcast();
             }
         }
@@ -180,7 +196,7 @@ namespace MyPuckMod.Lobby
                 case LobbyKind.DartsDuel:
                     switch ((DartsGameMode)mode)
                     {
-                        case DartsGameMode.DoubleOut: return "Double Out";
+                        case DartsGameMode.HighScore: return "High Score";
                         case DartsGameMode.Bust:      return "Bust";
                         case DartsGameMode.NoBust:    return "No Bust";
                     }
@@ -345,18 +361,30 @@ namespace MyPuckMod.Lobby
             if (s == null || !s.IsOpen) return;
             if (!s.Members.Contains(clientId)) return;
 
-            if (s.HostId == clientId)
-            {
-                CloseInternal(s, "Host left.");
-                Broadcast();
-                return;
-            }
-
-            int idx = s.Members.IndexOf(clientId);
-            string name = s.MemberNames[idx];
-            s.Members.RemoveAt(idx); s.MemberNames.RemoveAt(idx);
-            Announce(s, name + " left the " + kind.DisplayName() + " lobby.");
+            // A non-host member is simply dropped; a host leaving hands the
+            // crown to the next member (or closes if they were the last one).
+            RemoveMemberOrHandoff(s, clientId);
             Broadcast();
+        }
+
+        /// <summary>
+        /// Forfeit / leave a RUNNING minigame (op 8).  Distinct from
+        /// <see cref="Leave"/>, which only removes a player from the
+        /// pre-launch lobby queue — by the time a match is running the
+        /// lobby is already closed (see <see cref="LaunchInternal"/>), so
+        /// participation lives on each game's own roster.  Routes to the
+        /// game the caller is actually in and reuses its disconnect
+        /// removal (turn fix-up, end-of-match collapse, HUD teardown) with
+        /// a "left" announce instead of "disconnected".  No-op if the
+        /// caller isn't a participant in any running game.
+        /// </summary>
+        public static void LeaveRunningGame(ulong clientId)
+        {
+            if (!NetworkRoles.IsServer) return;
+            try { if (DartsDuel.IsActive    && DartsDuel.IsParticipant(clientId))    { DartsDuel.OnClientDisconnect(clientId, voluntary: true);    return; } } catch { }
+            try { if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(clientId)) { SkeeballDuel.OnClientDisconnect(clientId, voluntary: true); return; } } catch { }
+            try { if (CurlingDuel.IsActive  && CurlingDuel.IsParticipant(clientId))  { CurlingDuel.OnClientDisconnect(clientId, voluntary: true);  return; } } catch { }
+            try { if (TimeTrial.IsActive    && TimeTrial.IsParticipant(clientId))    { TimeTrial.OnClientDisconnect(clientId, voluntary: true);    return; } } catch { }
         }
 
         public static void Cancel(LobbyKind kind, ulong callerId)
@@ -428,14 +456,15 @@ namespace MyPuckMod.Lobby
         {
             LobbyKind kind = s.Kind;
             var snapshot = new List<ulong>(s.Members);
-            byte modeByte = s.Mode;
+            byte modeByte  = s.Mode;
+            byte modeParam = s.ModeParam;
             CloseInternal(s, null);
             Broadcast();
 
             switch (kind)
             {
                 case LobbyKind.DartsDuel:
-                    LaunchDartsDuelWithMode(snapshot, (DartsGameMode)modeByte);
+                    LaunchDartsDuelWithMode(snapshot, (DartsGameMode)modeByte, modeParam);
                     break;
                 case LobbyKind.SkeeballDuel:
                     SkeeballDuel.Start(snapshot, (SkeeballGameMode)modeByte);
@@ -524,29 +553,27 @@ namespace MyPuckMod.Lobby
             foreach (var s in _lobbies)
             {
                 if (!s.IsOpen) continue;
-                if (s.HostId == clientId)
-                {
-                    CloseInternal(s, "Host disconnected. " + s.Kind.DisplayName() + " lobby closed.");
-                    any = true;
-                    continue;
-                }
-                int idx = s.Members.IndexOf(clientId);
-                if (idx >= 0)
-                {
-                    string name = s.MemberNames[idx];
-                    s.Members.RemoveAt(idx); s.MemberNames.RemoveAt(idx);
-                    Announce(s, name + " disconnected.");
-                    any = true;
-                }
+                if (!s.Members.Contains(clientId)) continue;
+                // Same handoff path as the Leave button: a disconnecting host
+                // passes the crown to the next member (the lobby only closes
+                // if they were alone), rather than disbanding everyone.
+                RemoveMemberOrHandoff(s, clientId, "disconnected from the");
+                any = true;
             }
             if (any) Broadcast();
         }
 
         // ── Launchers ────────────────────────────────────────────────
 
-        private static void LaunchDartsDuelWithMode(List<ulong> members, DartsGameMode mode)
+        private static void LaunchDartsDuelWithMode(List<ulong> members, DartsGameMode mode, byte modeParam)
         {
-            Debug.Log("[OWP] LaunchDartsDuel members=" + (members?.Count ?? 0) + " mode=" + mode);
+            // modeParam carries the host-picked High Score dart count; 0
+            // means "unset", so fall back to the standard 3.  The 501 modes
+            // ignore the count entirely (DartsDuel.LaunchMulti only applies
+            // it for High Score).
+            int highScoreDarts = modeParam > 0 ? modeParam : DartsDuel.ThrowsPerTurn;
+            Debug.Log("[OWP] LaunchDartsDuel members=" + (members?.Count ?? 0)
+                      + " mode=" + mode + " hiScoreDarts=" + highScoreDarts);
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             if (members == null || members.Count == 0) return;
 
@@ -559,7 +586,7 @@ namespace MyPuckMod.Lobby
                     : "Player";
                 participants.Add((id, pname));
             }
-            DartsDuel.LaunchMulti(participants, mode);
+            DartsDuel.LaunchMulti(participants, mode, highScoreDarts);
         }
 
         // ── Internals ────────────────────────────────────────────────
@@ -584,6 +611,45 @@ namespace MyPuckMod.Lobby
                     }
                 }
             }
+        }
+
+        // Remove one member from the lobby.  A non-host just drops out.  When
+        // the HOST goes, ownership hands off to the next remaining member
+        // (index 0 = the longest-waiting member, the host being index 0 until
+        // removed) so the lobby stays open under a new host — unless they were
+        // the last one in it, in which case the lobby closes.  Queue / launch
+        // state is preserved across the handoff; launch authority simply moves
+        // with the host crown.  Used by both the deliberate Leave button and
+        // host/member disconnect; <paramref name="verbPhrase"/> tailors the
+        // announce ("left the" vs "disconnected from the").  Caller broadcasts.
+        private static void RemoveMemberOrHandoff(State s, ulong clientId, string verbPhrase = "left the")
+        {
+            int idx = s.Members.IndexOf(clientId);
+            if (idx < 0) return;
+
+            string name = s.MemberNames[idx];
+            bool wasHost = s.HostId == clientId;
+            s.Members.RemoveAt(idx);
+            s.MemberNames.RemoveAt(idx);
+
+            string kindName = s.Kind.DisplayName();
+            if (!wasHost)
+            {
+                Announce(s, name + " " + verbPhrase + " " + kindName + " lobby.");
+                return;
+            }
+
+            if (s.Members.Count == 0)
+            {
+                // Host was the only one in the lobby — nothing to hand off to.
+                CloseInternal(s, null);
+                return;
+            }
+
+            s.HostId   = s.Members[0];
+            s.HostName = s.MemberNames[0];
+            Announce(s, name + " " + verbPhrase + " " + kindName + " lobby — "
+                        + s.HostName + " is now host.");
         }
 
         private static void CloseInternal(State s, string announceMsg)

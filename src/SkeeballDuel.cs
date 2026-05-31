@@ -43,10 +43,10 @@ namespace MyPuckMod
     ///
     /// Puck-spawn (/owp_spawn) stays UNBLOCKED throughout — players
     /// whose puck rolls off the lane need a way to fetch a fresh one
-    /// without forfeiting the round.  The scoring rate limit is a
-    /// per-PLAYER cooldown (<see cref="PlayerCooldownSec"/>), not a
-    /// per-puck one, so alternating between two pucks can't be used
-    /// to bypass it.
+    /// without forfeiting the round.  Scoring is capped at ONCE PER TURN
+    /// (per shot) via <see cref="Entry.ScoredOnShot"/>, so a settled puck
+    /// re-firing OnTriggerEnter — or a player spawning extra pucks — can't
+    /// stack multiple scores onto a single throw.
     /// </summary>
     public static class SkeeballDuel
     {
@@ -86,21 +86,7 @@ namespace MyPuckMod
         // Results-linger window — keeps each participant's final score on
         // their HUD after the round ends so they can see who won before
         // the panel clears.  Matches the TimeTrial convention.
-        public const float ResultsLingerSec      = 10f;
-        // Per-PLAYER cooldown: once a player has scored, ignore further
-        // zone hits from any of their pucks for this many seconds.
-        // Stops a puck that settles inside a trigger volume from
-        // awarding the same points on every OnTriggerEnter re-fire
-        // (Unity sometimes re-emits on sub-collider transitions), stops
-        // a single throw from double-counting when the puck clips
-        // through one zone into another within the same physics frame,
-        // and — critically — stops the abuse vector where a player
-        // spawns multiple pucks to chain hits past the cooldown.
-        // Player-keyed instead of puck-keyed for that last reason: it
-        // means we can leave /owp_spawn unblocked so a player whose
-        // puck falls off the lane can fetch a fresh one without us
-        // freezing them out of the round.
-        public const float PlayerCooldownSec     = 1.5f;
+        public const float ResultsLingerSec      = 5f;
         // How long the colour-coded "+N pts → total" HUD flash sits on a
         // scorer's phase line after a hit.  Mirrors TimeTrial's penalty
         // flash — keeps the per-hit feedback on the HUD where the player
@@ -172,6 +158,15 @@ namespace MyPuckMod
             // speed) this round.  Defines "a shot" for skeeball — used
             // to drive the PvP turn rollover and available for stats.
             public int    Shots;
+            // The shot index (value of Shots) on which this player last
+            // SCORED.  Skeeball scores at most once per shot/turn: a hit is
+            // only credited when ScoredOnShot != Shots, i.e. they haven't
+            // already scored since their last throw.  -1 = never scored.
+            // A puck that clips a lower zone then a higher one within the
+            // same shot still upgrades (see OnPuckHit) — that's one score,
+            // not two.  Resets implicitly each turn because Shots ticks up
+            // on every throw.
+            public int    ScoredOnShot = -1;
             // Per-hit HUD flash: while ScoreFlashUntilAbs is in the
             // future, BuildPhase replaces the normal line with a
             // colour-coded "+LastScoreEarned → Score" so the player sees
@@ -195,13 +190,18 @@ namespace MyPuckMod
         // Wall-clock at which the round went Running — drives the lobby
         // panel's LIVE-card "elapsed" readout (see TryGetRunningSnapshot).
         private static float _startTimeAbs;
-        // Per-PLAYER score-cooldown table.  Keyed by client id — the
-        // value is the wall-clock at which that player becomes eligible
-        // for scoring again.  See the PlayerCooldownSec comment for why
-        // player-keyed instead of puck-keyed.  Cleared in FinalizeDuel
-        // so a fresh duel doesn't inherit stale entries from the last.
-        private static readonly Dictionary<ulong, float> _playerCooldownUntil
-            = new Dictionary<ulong, float>();
+        // ── "MISS" pop bookkeeping ──────────────────────────────────────
+        // When a shot leaves the queue we arm a per-player miss watch; if
+        // the shot hasn't scored within MissPopDelaySec the puck gets a
+        // floating "MISS".  Keyed by client id and overwritten on each new
+        // shot (a fresh throw supersedes the prior one).  Cleared on a
+        // score (OnPuckHit) and on teardown.
+        private struct ShotMiss { public ushort PuckId; public Vector3 Pos; public float Deadline; }
+        private static readonly Dictionary<ulong, ShotMiss> _shotMiss
+            = new Dictionary<ulong, ShotMiss>();
+        // Delay before a no-score shot shows "MISS" — long enough for a
+        // slow puck to still reach a zone first.  User-chosen ~3 s.
+        public const float MissPopDelaySec = 3f;
         // Wall-clock at which the round auto-cancels because every
         // participant has been out-of-area continuously.  0 means at
         // least one participant is still in-range (or we're not yet
@@ -316,9 +316,9 @@ namespace MyPuckMod
             // spawns a fresh per-player puck via SpawnInFront as part of
             // the teleport.  Spawning is intentionally NOT blocked during
             // the round — if a player's puck rolls off the lane they
-            // need a way to fetch a fresh one (/owp_spawn).  The
-            // PER-PLAYER cooldown on OnPuckHit rate-limits scoring so
-            // chaining multiple pucks doesn't bypass the rate.
+            // need a way to fetch a fresh one (/owp_spawn).  Scoring is
+            // capped at once per turn (per shot) in OnPuckHit, so chaining
+            // multiple pucks can't stack extra points onto one throw.
             TeleportParticipants();
 
             // Anti-cheese is two layers that share the ShotDetector signal:
@@ -377,6 +377,14 @@ namespace MyPuckMod
             }
             Announce(opener);
             BroadcastHud(Time.time);
+
+            // Brief "press X to respawn your puck" tip on each participant's
+            // HUD as the round starts.  /owp_spawn stays unblocked in
+            // skeeball so a player whose puck rolls off the lane can fetch
+            // a fresh one — exactly what this reminds them of.
+            foreach (var id in _players.Keys)
+                OpenWorldNetworkSync.Server_AnnounceRespawnTip(
+                    id, (byte)MyPuckMod.Lobby.LobbyKind.SkeeballDuel);
         }
 
         public static void Cancel(ulong callerId)
@@ -413,7 +421,10 @@ namespace MyPuckMod
             FinalizeDuel();
         }
 
-        public static void OnClientDisconnect(ulong clientId)
+        // <paramref name="voluntary"/> = the player pressed LEAVE on the
+        // play-area prompt (forfeit) rather than hard-disconnecting; only
+        // the announce wording differs.
+        public static void OnClientDisconnect(ulong clientId, bool voluntary = false)
         {
             if (!NetworkRoles.IsServer) return;
             if (_state == GlobalState.Idle) return;
@@ -469,7 +480,7 @@ namespace MyPuckMod
             // Tell the remaining participants who dropped — silent
             // drops left them wondering whether their HUD opponent
             // had crashed or just lost track of the round.
-            Announce(leavingName + " disconnected.");
+            Announce(leavingName + (voluntary ? " left the game." : " disconnected."));
 
             // PvP-to-solo collapse: if we WERE turn-based and now have
             // <2 players, the rotation is silently moot — IsTurnBasedRound
@@ -488,8 +499,11 @@ namespace MyPuckMod
         /// Called by <see cref="SkeeballZone.OnTriggerEnter"/> when a puck
         /// enters one of the scoring volumes.  Awards the points to the
         /// puck's owner if they're a participant in the active duel.
+        /// <paramref name="zoneCenter"/> / <paramref name="zoneDiameter"/>
+        /// describe the disc that was hit, so a credited score can light it
+        /// up with a glow halo (see <see cref="SkeeballZone.EmitZoneGlow"/>).
         /// </summary>
-        public static void OnPuckHit(Puck puck, int points)
+        public static void OnPuckHit(Puck puck, int points, Vector3 zoneCenter, float zoneDiameter)
         {
             if (!NetworkRoles.IsServer) return;
             if (puck == null || points <= 0) return;
@@ -522,7 +536,7 @@ namespace MyPuckMod
             // skeeball queue volume — closes the chase-and-tap exploit
             // where a player nudges a slow puck into a high-value zone
             // after release.  Retry semantics: silently void this score,
-            // don't consume cooldown, HUD-flash the offender.
+            // don't lock the turn's score, HUD-flash the offender.
             if (!LastTouchGate.Passes(puck, ownerId, MyPuckMod.Lobby.LobbyKind.SkeeballDuel))
             {
                 entry.RetryFlashUntilAbs = Time.time + ScoreFlashSec;
@@ -548,19 +562,47 @@ namespace MyPuckMod
                 return;
             }
 
-            // Per-player cooldown: if this player just scored, drop the
-            // re-entry quietly (no log spam — it's expected).  Keyed by
-            // player rather than puck so /owp_spawn can't be used to
-            // chain hits past the cooldown by alternating fresh pucks.
+            // Score AT MOST ONCE PER TURN (per shot).  A player's Shots
+            // counter ticks up on every throw (see TickShotDetection), so
+            // "already scored this shot" is simply ScoredOnShot == Shots.
+            // EXCEPTION — the UPGRADE case: when the new hit is HIGHER than
+            // the score already credited this shot, the puck rolled from a
+            // lower zone onto a higher one within the SAME throw (the big
+            // 1000 base disc trigger overlaps the smaller 5000/10000 discs,
+            // so a real 5000 hit usually fires ~100 ms AFTER an incidental
+            // 1000 entry).  Refund the lower and credit the higher — that's
+            // still one score for the turn, just corrected upward.  Anything
+            // equal-or-lower while already scored is ignored, which also
+            // absorbs Unity's OnTriggerEnter re-fires on a settled puck.
             float now = Time.time;
-            if (_playerCooldownUntil.TryGetValue(ownerId, out var until) && now < until) return;
-            _playerCooldownUntil[ownerId] = now + PlayerCooldownSec;
+            bool alreadyScoredThisShot = entry.ScoredOnShot == entry.Shots;
+            if (alreadyScoredThisShot)
+            {
+                int prevScore = entry.LastScoreEarned;
+                if (points <= prevScore) return;
+                int delta = points - prevScore;
+                entry.Score             += delta;
+                entry.LastScoreEarned    = points;
+                entry.ScoreFlashUntilAbs = now + ScoreFlashSec;
+                Debug.Log("[OWP] SkeeballDuel upgrade — replaced earlier "
+                          + prevScore + " with " + points + " for " + entry.Name
+                          + " (now " + entry.Score + ")");
+                EmitScorePop(puck, points);
+                SkeeballZone.EmitZoneGlow(zoneCenter, zoneDiameter, points);
+                _shotMiss.Remove(ownerId);   // scored — cancel the MISS watch
+                _nextHudBroadcastAbs = 0f;
+                return;
+            }
 
+            entry.ScoredOnShot       = entry.Shots;   // lock scoring for this turn
             entry.Score             += points;
             entry.LastScoreEarned    = points;
             entry.ScoreFlashUntilAbs = now + ScoreFlashSec;
             Debug.Log("[OWP] SkeeballDuel +" + points + " to " + entry.Name
                       + " (now " + entry.Score + ")");
+            EmitScorePop(puck, points);
+            SkeeballZone.EmitZoneGlow(zoneCenter, zoneDiameter, points);
+            _shotMiss.Remove(ownerId);   // scored — cancel the MISS watch
             // Force an immediate HUD push so the scorer sees the flash on
             // the same frame the puck enters the zone instead of waiting
             // up to HudBroadcastInterval (~250 ms) for the next throttle.
@@ -620,6 +662,10 @@ namespace MyPuckMod
                 // in PvP, ends the active player's turn the moment they
                 // take their shot.
                 TickShotDetection();
+
+                // Fire "MISS" over any shot that's gone MissPopDelaySec
+                // without scoring.
+                TickMissPops(now);
 
                 // PvP shot-clock expiry — the active player didn't throw
                 // in time, so that shot is FORFEITED (counts toward their
@@ -915,7 +961,7 @@ namespace MyPuckMod
 
         /// <summary>
         /// Hard teardown — clears each participant's HUD, drops the
-        /// participant + cooldown tables, and returns the state machine
+        /// participant + miss-watch tables, and returns the state machine
         /// to Idle.  Safe to call from any state (Idle is a no-op).
         /// </summary>
         private static void FinalizeDuel()
@@ -940,7 +986,7 @@ namespace MyPuckMod
             PuckPlayerCollisionLock.ClearForKind(MyPuckMod.Lobby.LobbyKind.SkeeballDuel);
 
             _players.Clear();
-            _playerCooldownUntil.Clear();
+            _shotMiss.Clear();
             _turnOrder.Clear();
             _currentTurnIdx       = 0;
             _turnEndAbs           = 0f;
@@ -961,20 +1007,31 @@ namespace MyPuckMod
         {
             var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
             if (pm == null) return false;
-            Vector3 center = ActivityTeleports.Skeeball_Body;
-            float sqLimit = OutOfAreaDistance * OutOfAreaDistance;
             int resolvable = 0;
             foreach (var entry in _players.Values)
             {
                 Player p = pm.GetPlayerByClientId(entry.ClientId);
                 if (p == null || p.PlayerBody == null) continue;
                 resolvable++;
-                Vector3 pos = p.PlayerBody.transform.position;
-                float dx = pos.x - center.x;
-                float dz = pos.z - center.z;
-                if (dx * dx + dz * dz <= sqLimit) return false;
+                if (IsPositionInPlayArea(p.PlayerBody.transform.position)) return false;
             }
             return resolvable > 0;
+        }
+
+        /// <summary>
+        /// True when <paramref name="pos"/> is within
+        /// <see cref="OutOfAreaDistance"/> of the queue centroid
+        /// (Skeeball_Body) on the XZ plane.  Single source of truth
+        /// shared by the all-participants auto-cancel above and the
+        /// client-side leave-game prompt, so the popup fires on exactly
+        /// the same boundary that drives the cancel countdown.
+        /// </summary>
+        public static bool IsPositionInPlayArea(Vector3 pos)
+        {
+            Vector3 center = ActivityTeleports.Skeeball_Body;
+            float dx = pos.x - center.x;
+            float dz = pos.z - center.z;
+            return dx * dx + dz * dz <= OutOfAreaDistance * OutOfAreaDistance;
         }
 
         /// <summary>
@@ -1033,6 +1090,16 @@ namespace MyPuckMod
                 Debug.Log("[OWP] SkeeballDuel — shot " + entry.Shots + " registered for "
                           + entry.Name + (turnBased ? " (turn ends)." : "."));
 
+                // Arm the miss watch for this shot — fires "MISS" over the
+                // puck if it hasn't scored within MissPopDelaySec.  A new
+                // shot by the same player overwrites the prior watch.
+                _shotMiss[entry.ClientId] = new ShotMiss
+                {
+                    PuckId   = (ushort)puck.NetworkObjectId,
+                    Pos      = puck.transform.position,
+                    Deadline = now + MissPopDelaySec,
+                };
+
                 // Turn ends on the taken shot in PvP.  Advance and stop
                 // for this frame so the freshly-active player isn't also
                 // processed against the now-stale activeId snapshot.
@@ -1082,7 +1149,11 @@ namespace MyPuckMod
                         ? shotsLeft + " left · " + turnSecs + "s"
                         : shotsLeft + " shots left";
                 }
-                try { OpenWorldNetworkSync.SendScoreActivityToClient(entry.ClientId, phase, timeText); }
+                // 0xFF "none" during the results linger so the leave-game
+                // prompt doesn't pop over the FINAL banner — the round
+                // auto-finalises on its own.
+                byte hudKind = ending ? (byte)0xFF : (byte)MyPuckMod.Lobby.LobbyKind.SkeeballDuel;
+                try { OpenWorldNetworkSync.SendScoreActivityToClient(entry.ClientId, phase, timeText, hudKind); }
                 catch { }
             }
         }
@@ -1245,6 +1316,56 @@ namespace MyPuckMod
         private static void Announce(string msg)
         {
             foreach (var entry in _players.Values) Feedback(entry.ClientId, msg);
+        }
+
+        // ── Floating score pops ─────────────────────────────────────────
+
+        /// <summary>Zone-tinted colour for a floating "+N" skeeball pop —
+        /// pink 1000, cyan 5000, green 10000.  Public so the open-world
+        /// (no-duel) path in <see cref="SkeeballZone"/> shares the palette.</summary>
+        public static Color PopColor(int points)
+        {
+            if (points >= 10000) return new Color(0.40f, 1.00f, 0.55f);   // green
+            if (points >= 5000)  return new Color(0.45f, 0.80f, 1.00f);   // blue/cyan
+            return new Color(1.00f, 0.55f, 0.85f);                        // pink
+        }
+
+        // Fire a floating "MISS" over any shot whose miss-watch deadline has
+        // passed without a score.  Anchored to the puck by id so it appears
+        // wherever the puck ended up.
+        private static void TickMissPops(float now)
+        {
+            if (_shotMiss.Count == 0) return;
+            List<ulong> fire = null;
+            foreach (var kv in _shotMiss)
+                if (now >= kv.Value.Deadline)
+                    (fire ?? (fire = new List<ulong>())).Add(kv.Key);
+            if (fire == null) return;
+            foreach (var id in fire)
+            {
+                ShotMiss w = _shotMiss[id];
+                _shotMiss.Remove(id);
+                try
+                {
+                    OpenWorldNetworkSync.PopOverPuck(w.PuckId, w.Pos, "MISS",
+                        new Color(0.80f, 0.80f, 0.82f));
+                }
+                catch (System.Exception ex)
+                { Debug.LogWarning("[OWP] SkeeballDuel miss-pop failed: " + ex.Message); }
+            }
+        }
+
+        // Float a "+N" over the scoring puck (in-duel path).
+        private static void EmitScorePop(Puck puck, int points)
+        {
+            if (puck == null || points <= 0) return;
+            try
+            {
+                OpenWorldNetworkSync.PopOverPuck((ushort)puck.NetworkObjectId,
+                    puck.transform.position, "+" + points, PopColor(points));
+            }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] SkeeballDuel score-pop failed: " + ex.Message); }
         }
     }
 }

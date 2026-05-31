@@ -466,6 +466,35 @@ CTRL+CapsLock - Teleport to Spawn Point
                     feedback = "Body " + body + " | Blade " + blade;
                     break;
                 }
+                // ── Minimap calibration (host/admin dev tool) ───────────
+                // Two-point solve for the exact marker bounds.  Skate to a
+                // landmark you can pinpoint on MiniMap.png, read its pixel
+                // (top-left origin) in an image editor, and run mapcal1 there;
+                // repeat at a second, well-separated landmark with mapcal2.
+                // Applies live; solved size/center are logged to bake in.
+                case "/owp_mapcal1":
+                case "/owp_mapcal2":
+                {
+                    if (!IsHostOrAdmin(clientId)) { feedback = "Admin or host only"; break; }
+                    if (player.PlayerBody == null) { feedback = "No player body to read position from"; break; }
+                    if (parts.Length < 3
+                        || !float.TryParse(parts[1], System.Globalization.NumberStyles.Float,
+                                           System.Globalization.CultureInfo.InvariantCulture, out float px)
+                        || !float.TryParse(parts[2], System.Globalization.NumberStyles.Float,
+                                           System.Globalization.CultureInfo.InvariantCulture, out float py))
+                    {
+                        feedback = "Usage: " + cmd + " <pixelX> <pixelY>  (pixel on MiniMap.png, top-left origin)";
+                        break;
+                    }
+                    int idx = cmd == "/owp_mapcal1" ? 1 : 2;
+                    feedback = Net.MinimapToggle.SetCalibrationPoint(
+                        idx, player.PlayerBody.transform.position, px, py);
+                    break;
+                }
+                case "/owp_mapcal_clear":
+                    if (!IsHostOrAdmin(clientId)) { feedback = "Admin or host only"; break; }
+                    feedback = Net.MinimapToggle.ClearCalibration();
+                    break;
                 // Puck-manipulation shortcuts (ground/air pass, lift,
                 // random hit) — these operate on the caller's
                 // per-player puck.  Block them outright while the
@@ -840,15 +869,20 @@ CTRL+CapsLock - Teleport to Spawn Point
             // command also get this.
             if (args.StartsWith("host ", StringComparison.OrdinalIgnoreCase))
             {
-                string modeArg = args.Substring("host ".Length).Trim().ToLowerInvariant();
+                // "host <mode> [count]" — count is the optional High Score
+                // darts-per-player value picked by the host (the mode picker
+                // sends e.g. "host hiscore 6"); ignored for the 501 modes.
+                string[] tok = args.Substring("host ".Length)
+                    .Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                string modeArg = tok.Length > 0 ? tok[0].ToLowerInvariant() : "";
                 DartsGameMode mode;
                 switch (modeArg)
                 {
-                    case "dout":
-                    case "doubleout":
-                    case "double-out":
-                    case "double_out":
-                        mode = DartsGameMode.DoubleOut; break;
+                    case "hiscore":
+                    case "highscore":
+                    case "high-score":
+                    case "high_score":
+                        mode = DartsGameMode.HighScore; break;
                     case "bust":
                         mode = DartsGameMode.Bust; break;
                     case "nobust":
@@ -857,11 +891,21 @@ CTRL+CapsLock - Teleport to Spawn Point
                         mode = DartsGameMode.NoBust; break;
                     default:
                         SendOwpFeedback("Unknown mode '" + modeArg
-                            + "'. Expected dout / bust / nobust.", clientId);
+                            + "'. Expected hiscore / bust / nobust.", clientId);
                         return;
                 }
+                // Parse + clamp the optional High Score dart count.  0 leaves
+                // it unset (launcher uses the default 3).
+                byte modeParam = 0;
+                if (mode == DartsGameMode.HighScore && tok.Length > 1
+                    && int.TryParse(tok[1], out int cnt))
+                {
+                    if (cnt < DartsDuel.MinHighScoreDarts) cnt = DartsDuel.MinHighScoreDarts;
+                    else if (cnt > DartsDuel.MaxHighScoreDarts) cnt = DartsDuel.MaxHighScoreDarts;
+                    modeParam = (byte)cnt;
+                }
                 MyPuckMod.Lobby.ActivityLobby.OpenWithMode(
-                    MyPuckMod.Lobby.LobbyKind.DartsDuel, clientId, (byte)mode);
+                    MyPuckMod.Lobby.LobbyKind.DartsDuel, clientId, (byte)mode, modeParam);
                 return;
             }
 

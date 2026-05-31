@@ -1,4 +1,5 @@
 using System.Reflection;
+using MyPuckMod.Lobby;
 using UnityEngine;
 using UnityEngine.UIElements;
 
@@ -85,6 +86,23 @@ namespace MyPuckMod.UI
 
         public bool IsActive => _activeLabel != null;
 
+        // Which lobby minigame the local player is currently a participant
+        // of, or -1 when idle / in a non-lobby activity (e.g. solo target
+        // practice).  Set from the per-participant score-HUD message
+        // (BeginScoreActivity) and cleared on EndActivity / a non-lobby
+        // BeginActivity.  The lobby UI's "leave the play area" prompt reads
+        // this to know which game to offer a LEAVE button for.
+        private int _participantKind = -1;
+
+        /// <summary>
+        /// The lobby minigame the local player is participating in, or
+        /// null when idle or in a non-lobby activity.  Used by the
+        /// Leave-Game prompt to decide visibility + which queue area to
+        /// watch.
+        /// </summary>
+        public LobbyKind? ParticipantKind =>
+            _participantKind < 0 ? (LobbyKind?)null : (LobbyKind)_participantKind;
+
         /// <summary>
         /// Label of the currently-active activity (e.g. "Target" / "Target
         /// Easy" / "Target Hard"), or null when idle.  Read-only snapshot;
@@ -150,6 +168,10 @@ namespace MyPuckMod.UI
             _countdownEndsAt = Time.unscaledTime + 4f;  // 3,2,1,GO ~ 4 s
             _scoreMode      = false;
             _scoreTimeText  = null;
+            // Countdown-mode activities are the non-lobby ones (solo
+            // target practice); they're not leaveable via the play-area
+            // prompt, so clear any stale participant kind.
+            _participantKind = -1;
             FireStateChanged();
         }
 
@@ -160,12 +182,15 @@ namespace MyPuckMod.UI
         /// push live scores per dart hit.  Idempotent: subsequent calls
         /// just update the text without restarting any countdown.
         /// </summary>
-        public void BeginScoreActivity(string phaseText, string timeText)
+        public void BeginScoreActivity(string phaseText, string timeText, byte participantKind = 0xFF)
         {
             bool wasActive = _activeLabel != null && _scoreMode;
             _activeLabel    = phaseText ?? "";
             _scoreTimeText  = timeText ?? "";
             _scoreMode      = true;
+            // Refresh the participant kind every score tick — cheap, and
+            // self-heals if a late-join client missed the first message.
+            _participantKind = participantKind == 0xFF ? -1 : participantKind;
             // Push the countdown into the past so the LateUpdate's
             // "secsToCountdownEnd > 0" branch never fires for score
             // mode.  Belt and braces — _scoreMode short-circuits anyway.
@@ -205,6 +230,7 @@ namespace MyPuckMod.UI
             _countdownEndsAt = 0f;
             _scoreMode       = false;
             _scoreTimeText   = null;
+            _participantKind = -1;
             // Clear any warning overlay too — if the activity itself
             // ends (target expired, server-side teardown) the warning
             // banner has nothing left to warn about.

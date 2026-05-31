@@ -748,6 +748,11 @@ namespace MyPuckMod.UI
             if (!Net.ModPresence.Active)
             {
                 if (_isVisible) HideUI();
+                // Update early-returns here, so the per-frame TickRespawnTip
+                // never runs while the mod is inert — clear any in-flight
+                // respawn tip directly so a mid-tip disconnect can't strand
+                // it on the menu / locker-room screen.
+                HideRespawnTip();
                 return;
             }
 
@@ -800,6 +805,14 @@ namespace MyPuckMod.UI
                 if (kb.jKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.J)) return;
                 if (kb.lKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.L)) return;
                 if (kb.kKey.wasPressedThisFrame && TryHandleQueuePromptHotkey(UnityEngine.InputSystem.Key.K)) return;
+            }
+
+            // Leave-game prompt hotkey — K forfeits the running minigame
+            // the player has skated away from.  The queue prompt is
+            // hidden during a running game, so K never conflicts.
+            if (LeaveGamePromptVisible && kb != null && !IsChatOpen() && !_isCapturing)
+            {
+                if (kb.kKey.wasPressedThisFrame && TryHandleLeaveGameHotkey(UnityEngine.InputSystem.Key.K)) return;
             }
 
             // Lobby-invite popup hotkeys — Y accepts, N declines.  Same
@@ -1524,21 +1537,48 @@ namespace MyPuckMod.UI
                     MinimapToggle.ApplyPoiVisibility();
                 }));
 
+            // Mod-side minimap zoom, independent of the vanilla Minimap Scale
+            // (Settings → Game): the two multiply, so 1.0× leaves the base size
+            // untouched and this knob scales the open-world map on top of it.
+            _settingsSectionVE.Add(BuildSliderRow(
+                "MINIMAP SCALE",
+                "Resize the open-world minimap. Multiplies on top of the base "
+              + "game's Minimap Scale (Settings → Game), so it stays independent "
+              + "of it — 1.0× is the vanilla size.",
+                min: 0.5f, max: 2.5f, valueFormat: "0.00",
+                getter: () => OWPKeybindManager.Config.MinimapScale,
+                liveSetter: v =>
+                {
+                    OWPKeybindManager.Config.MinimapScale = v;
+                    MinimapToggle.ApplyMinimapScale();
+                },
+                commitSetter: v =>
+                {
+                    OWPKeybindManager.Config.MinimapScale = v;
+                    MinimapToggle.ApplyMinimapScale();
+                    OWPKeybindManager.SaveConfig();
+                },
+                valueFormatter: v => v.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + "×"));
+
             // Day/night lighting source.  SERVER / LOCAL follow a real clock
             // 1:1; MANUAL reveals the time-of-day slider below so you can scrub
-            // the sun across the sky and pin any look (day / dusk / night).
+            // the sun across the sky and pin any look (day / dusk / night);
+            // 24 MIN races a full day/night cycle past every 24 real minutes.
             // Applies live to the spawned DayNightCycle if one is active.
             _settingsSectionVE.Add(BuildChipChoiceRow(
                 "DAY / NIGHT LIGHTING",
                 "SERVER matches the host's clock so everyone sees the same sky. "
               + "LOCAL uses your own machine's time. MANUAL lets you set the "
-              + "time of day with the slider below.",
+              + "time of day with the slider below. 24 MIN runs an accelerated "
+              + "cycle — a full day and night every 24 minutes.",
                 ("SERVER", () => OWPKeybindManager.Config.LightingSource == DayNightSource.Server,
                            () => SetLightingSource(DayNightSource.Server)),
                 ("LOCAL",  () => OWPKeybindManager.Config.LightingSource == DayNightSource.Local,
                            () => SetLightingSource(DayNightSource.Local)),
                 ("MANUAL", () => OWPKeybindManager.Config.LightingSource == DayNightSource.Manual,
-                           () => SetLightingSource(DayNightSource.Manual))));
+                           () => SetLightingSource(DayNightSource.Manual)),
+                ("24 MIN", () => OWPKeybindManager.Config.LightingSource == DayNightSource.Cycle24,
+                           () => SetLightingSource(DayNightSource.Cycle24))));
 
             // Manual time-of-day slider — only shown while MANUAL is selected.
             _dayNightSliderVE = new UITK.VisualElement();
@@ -1556,6 +1596,43 @@ namespace MyPuckMod.UI
                     OWPKeybindManager.Config.BodyShadows = v;
                     OWPKeybindManager.SaveConfig();
                     DayNightCycle.RefreshBodyShadowsNow();
+                }));
+
+            // Snowfall weather: a particle system that follows you around the
+            // open world.  The toggle turns it on/off and the SNOW AMOUNT slider
+            // below scales how heavily it falls; both apply live to the spawned
+            // SnowEffect if one is active.
+            _settingsSectionVE.Add(BuildToggleRow(
+                "SNOWFALL",
+                "Make snow fall around you in the open world — it follows you "
+              + "wherever you go. Off is clear weather. Use SNOW AMOUNT below to "
+              + "set how heavily it falls.",
+                () => OWPKeybindManager.Config.SnowEnabled,
+                v =>
+                {
+                    OWPKeybindManager.Config.SnowEnabled = v;
+                    OWPKeybindManager.SaveConfig();
+                    SnowEffect.RefreshFromConfig();
+                }));
+
+            _settingsSectionVE.Add(BuildSliderRow(
+                "SNOW AMOUNT",
+                "How heavy the snowfall is, from a few stray flakes to a thick "
+              + "blizzard. Takes effect while SNOWFALL is on.",
+                min: 0f, max: 1f, valueFormat: "0%",
+                getter: () => OWPKeybindManager.Config.SnowIntensity,
+                liveSetter: v =>
+                {
+                    // Live: scale the emission as you drag (visible immediately
+                    // when snow is on), but don't hit disk every pixel.
+                    OWPKeybindManager.Config.SnowIntensity = v;
+                    SnowEffect.RefreshFromConfig();
+                },
+                commitSetter: v =>
+                {
+                    OWPKeybindManager.Config.SnowIntensity = v;
+                    SnowEffect.RefreshFromConfig();
+                    OWPKeybindManager.SaveConfig();
                 }));
 
             _settingsSectionVE.Add(BuildSliderRow(
@@ -3470,7 +3547,7 @@ namespace MyPuckMod.UI
             return row;
         }
 
-        // ── Darts mode picker (Double Out / Bust / No Bust) ────────────
+        // ── Darts mode picker (High Score / Bust / No Bust) ────────────
         // Mirrors the target-difficulty modal pattern.  Shown when the
         // host clicks LAUNCH in the darts lobby — picks the rule set
         // (see DartsGameMode) and sends `/darts launch <mode>` to the
@@ -3535,7 +3612,7 @@ namespace MyPuckMod.UI
             ForceUIFont(title);
             _dartsModePickerPanel.Add(title);
 
-            var blurb = new UITK.Label("Pick how the game finishes. 501 either way, 3 darts per turn.");
+            var blurb = new UITK.Label("Pick the rules. 501 modes throw 3 per turn; choose your dart count for High Score.");
             blurb.style.fontSize = 11;
             blurb.style.color = TextMuted;
             blurb.style.whiteSpace = UITK.WhiteSpace.Normal;
@@ -3543,9 +3620,10 @@ namespace MyPuckMod.UI
             ForceUIFont(blurb);
             _dartsModePickerPanel.Add(blurb);
 
-            _dartsModePickerPanel.Add(BuildDartsModeButton(
-                "DOUBLE OUT", "Must finish on a double.  Bust on overshoot / land on 1 / 0-without-double.",
-                "/darts host dout", Accent, AccentDim));
+            // High Score uses a dart-count picker (3 / 6 / 9) rather than a
+            // single button — the host chooses how many darts each player
+            // throws in the one round.
+            _dartsModePickerPanel.Add(BuildDartsHighScoreRow());
             _dartsModePickerPanel.Add(BuildDartsModeButton(
                 "BUST", "Any dart finishes you at exactly 0.  Bust on overshoot only.",
                 "/darts host bust",
@@ -3884,6 +3962,67 @@ namespace MyPuckMod.UI
                 HideTimeTrialModePickerModal();
             if (_skeeballModePickerBackdrop != null && _skeeballModePickerBackdrop.style.display == UITK.DisplayStyle.Flex)
                 HideSkeeballModePickerModal();
+        }
+
+        // High Score row for the darts mode picker — a name + sublabel on
+        // the left and a group of dart-count buttons (3 / 6 / 9) on the
+        // right.  Each count hosts the darts lobby in High Score with that
+        // many darts per player via "/darts host hiscore <n>", mirroring the
+        // single-button modes' click behaviour (close modal, expand the
+        // lobby pullout if F1 is open).
+        private UITK.VisualElement BuildDartsHighScoreRow()
+        {
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 6;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 12; row.style.paddingRight = 8;
+            row.style.paddingTop = 8; row.style.paddingBottom = 8;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 10;
+
+            var name = new UITK.Label("HIGH SCORE");
+            name.style.fontSize = 12; name.style.color = TextPrimary;
+            name.style.unityFontStyleAndWeight = FontStyle.Bold;
+            ForceUIFont(name);
+            textCol.Add(name);
+
+            var sub = new UITK.Label("1 round — pick your darts. Rack up the most points; no bust, no checkout.");
+            sub.style.fontSize = 11; sub.style.color = TextMuted;
+            sub.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(sub);
+            textCol.Add(sub);
+            row.Add(textCol);
+
+            var btnGroup = new UITK.VisualElement();
+            btnGroup.style.flexDirection = UITK.FlexDirection.Row;
+            btnGroup.style.flexGrow = 0; btnGroup.style.flexShrink = 0;
+            btnGroup.style.alignItems = UITK.Align.Center;
+
+            foreach (int n in new[] { 3, 6, 9 })
+            {
+                var btn = MakePopupButton(n.ToString(), Accent, AccentDim);
+                btn.style.flexGrow = 0; btn.style.flexShrink = 0;
+                btn.style.minWidth = 34; btn.style.maxWidth = 34;
+                btn.style.marginLeft = 4;
+                string command = "/darts host hiscore " + n;
+                btn.clicked += () =>
+                {
+                    try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
+                    catch (Exception ex) { Debug.LogWarning("[OWP] Darts hi-score send failed: " + ex.Message); }
+                    HideDartsModePickerModal();
+                    if (_isVisible) ExpandLobbyPanel();
+                };
+                btnGroup.Add(btn);
+            }
+            row.Add(btnGroup);
+            return row;
         }
 
         private UITK.VisualElement BuildDartsModeButton(
@@ -4377,7 +4516,7 @@ namespace MyPuckMod.UI
                         if (r.targetHardMaxHits > 0) parts.Add("Hard " + r.targetHardMaxHits);
                         break;
                     case "DARTS DUEL":
-                        if (r.dartsBestDartsDoubleOut > 0) parts.Add("D-Out " + r.dartsBestDartsDoubleOut + "d");
+                        if (r.dartsBestHighScore > 0) parts.Add("HiScore " + r.dartsBestHighScore);
                         if (r.dartsBestDartsBust      > 0) parts.Add("Bust "  + r.dartsBestDartsBust      + "d");
                         if (r.dartsBestDartsNoBust    > 0) parts.Add("NoBust " + r.dartsBestDartsNoBust   + "d");
                         break;
@@ -4411,7 +4550,7 @@ namespace MyPuckMod.UI
                         if (lb.tgHardHits > 0) parts.Add("Hard " + lb.tgHardHits + " " + lb.tgHardName);
                         break;
                     case "DARTS DUEL":
-                        if (lb.dtDoubleOutDarts > 0) parts.Add("D-Out " + lb.dtDoubleOutDarts + "d " + lb.dtDoubleOutName);
+                        if (lb.dtHiScore > 0) parts.Add("HiScore " + lb.dtHiScore + " " + lb.dtHiScoreName);
                         if (lb.dtBustDarts      > 0) parts.Add("Bust "  + lb.dtBustDarts      + "d " + lb.dtBustName);
                         if (lb.dtNoBustDarts    > 0) parts.Add("NoBust " + lb.dtNoBustDarts   + "d " + lb.dtNoBustName);
                         break;

@@ -87,6 +87,25 @@ namespace MyPuckMod
         // warm directional sun.
         GameObject lightsPrefab;
 
+        // Street-lamp prefabs.  Each is a container whose direct children are
+        // the individual lamp objects placed around the course; StreetLights
+        // spawns a warm point light above every one and shows the night set
+        // after dusk / the day set after dawn (see StreetLights + DayNightCycle).
+        GameObject streetLightsNightPrefab; // "StreetLightsNight" — lit night set
+        GameObject streetLightsDayPrefab;   // "StreetLightDay"    — daytime set
+
+        // "NightSkybox" material (assets/openworld/matirials/hdri/
+        // nightskybox.mat) — a Skybox/Panoramic wrapping an equirect star photo.
+        // Not installed as the skybox; SpawnSunLight pulls a star texture and
+        // DayNightCycle overlays it as an additive night-only dome (see
+        // StarDome).  Null ⇒ no stars, procedural sky unchanged.
+        Material nightSkyboxMaterial;
+        // The raw equirect star EXR (assets/openworld/matirials/hdri/
+        // deep-dark-space-with-stars_2k…​.exr) — the HDR source the material
+        // wraps.  Preferred over the material's _MainTex for the star dome so we
+        // use the full-quality texture directly; falls back to _MainTex if absent.
+        Texture nightSkyTexture;
+
         // AreaIndicators prefab — root whose direct children are named
         // per-area trigger volumes (CaveAI, DownstreamAI, TimeTrialAI, …).
         // Spawned client-side only; each child is registered with
@@ -101,6 +120,10 @@ namespace MyPuckMod
         // Mirrors sunLightObject's lifecycle — cleaned up in
         // ApplyReturnClientSide / CleanupLocalOpenWorldVisuals.
         private GameObject lightsObject;
+        // "ModStreetLights" root holding the StreetLights driver + both lamp
+        // sets.  Tracked separately (not in openWorldClientObjects) so it's
+        // torn down explicitly alongside sunLightObject / lightsObject.
+        private GameObject streetLightsObject;
         // Spawned game objects we own and clean up.  We split these so that
         // /co (clear) doesn't accidentally tear down the open world for
         // remote players still standing in it.
@@ -642,13 +665,16 @@ namespace MyPuckMod
                         OpenWorldNetworkSync.ApplyActivityLocally(false, null,    0f);
                         break;
                     case OpenWorldNetworkSync.ActivityKind.ScoreDisplay:
-                        OpenWorldNetworkSync.ApplyScoreActivityLocally(a.Label, a.TimeLine);
+                        OpenWorldNetworkSync.ApplyScoreActivityLocally(a.Label, a.TimeLine, a.ParticipantKind);
                         break;
                     case OpenWorldNetworkSync.ActivityKind.Warning:
                         OpenWorldNetworkSync.ApplyWarningLocally(a.Label, a.DurationSeconds);
                         break;
                     case OpenWorldNetworkSync.ActivityKind.WarningClear:
                         OpenWorldNetworkSync.ApplyWarningClearLocally();
+                        break;
+                    case OpenWorldNetworkSync.ActivityKind.RespawnTip:
+                        OpenWorldNetworkSync.ApplyRespawnTipLocally(a.ParticipantKind, a.DurationSeconds);
                         break;
                 }
             }
@@ -722,6 +748,21 @@ namespace MyPuckMod
                 };
             }
             ApplyPendingCurlingVisuals();
+
+            // Floating world-space score labels (darts / skeeball / curling /
+            // time-trial "hit numbers").  Spawn / update / clear on the main
+            // thread — GameObject + TMP creation isn't safe on the network
+            // thread the CMM callback arrives on.  Clear is honoured even
+            // where visuals are off (idempotent); Spawn is gated to render
+            // peers only.
+            while (OpenWorldNetworkSync.PendingFloatTexts.Count > 0)
+            {
+                var ft = OpenWorldNetworkSync.PendingFloatTexts.Dequeue();
+                if (ft.Style == 2) { FloatingWorldText.Clear(ft.Tag); continue; }
+                if (!NetworkRoles.ShouldRenderVisuals) continue;
+                FloatingWorldText.Spawn(ft.AnchorKind, ft.AnchorId, ft.Pos,
+                    ft.Text, ft.Color, ft.Style, ft.Tag, ft.Lifetime, ft.VOffset);
+            }
 
             // Theatre-screen sync from server.  Apply on main thread so
             // VideoPlayer.time writes happen on the rendering thread.

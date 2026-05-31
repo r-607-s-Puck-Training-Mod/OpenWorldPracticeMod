@@ -89,7 +89,7 @@ namespace MyPuckMod.UI
         // the /owp_map_* chat commands.  Those are gone — the anchor /
         // size / chip dimensions are now hardcoded as constants in
         // MinimapToggle (ANCHOR_X / ANCHOR_Z / SIZE_X / SIZE_Z /
-        // PUCK_CHIP_PX / PLAYER_CHIP_SCALE).  The fields below stay on
+        // PUCK_CHIP_SCALE / PLAYER_CHIP_SCALE).  The fields below stay on
         // the serialised model purely so JsonUtility can round-trip older
         // saved configs without losing the rest of the file's contents.
         // Nothing in the runtime reads them.
@@ -112,6 +112,13 @@ namespace MyPuckMod.UI
         // lowering it reveals just the outline beneath.
         public bool ShowPoiOverlay = true;
 
+        // Independent minimap zoom: a multiplier composed ON TOP of the base
+        // game's Minimap Scale (SettingsManager.MinimapScale, Settings → Game).
+        // 1 = exactly the base-game size; MinimapToggle.ApplyMinimapScale writes
+        // (baseScale × this) onto the "Minimap" element, so the two sliders stay
+        // independent and both keep working.  JsonUtility persists a plain float.
+        public float MinimapScale = 1f;
+
         // Master volume for the showcase video (theatre screen + working
         // speakers).  Multiplied into each AudioSource's per-source baseline
         // (TheatreVideoScreen / WorkingSpeakerAudio AUDIO_VOLUME constants),
@@ -120,10 +127,11 @@ namespace MyPuckMod.UI
 
         // ── Open-world day/night lighting (client-side / visual) ─────────
         // Where the cycle gets its time: Server (host clock, broadcast over
-        // CMM so the whole lobby matches), Local (this machine's clock), or
-        // Manual (pinned to ManualHour via the F1 slider).  Server/Local track
-        // the real clock 1:1.  JsonUtility serialises enums/floats fine, so
-        // pre-existing configs load and default in.  Read by DayNightCycle.
+        // CMM so the whole lobby matches), Local (this machine's clock),
+        // Manual (pinned to ManualHour via the F1 slider), or Cycle24 (an
+        // accelerated full day/night every 24 real minutes).  Server/Local
+        // track the real clock 1:1.  JsonUtility serialises enums/floats fine,
+        // so pre-existing configs load and default in.  Read by DayNightCycle.
         public DayNightSource LightingSource = DayNightSource.Server;
         // Manual time of day in hours [0,24): 0 = midnight, 12 = noon.  Only
         // used when LightingSource == Manual.
@@ -134,6 +142,17 @@ namespace MyPuckMod.UI
         // shows).  Off restores the base-game look (no body shadow).  Client-
         // side only; applied/reverted by DayNightCycle.
         public bool BodyShadows = true;
+
+        // ── Open-world snow weather (client-side / visual) ───────────────
+        // When true, a snowfall particle system follows the local player around
+        // the open world (see SnowEffect).  Off (default) is clear weather.
+        // Client-side only; applied/reverted live by SnowEffect.  JsonUtility
+        // persists the bool, so pre-existing configs load and default to off.
+        public bool SnowEnabled = false;
+        // Snow density [0,1]: scales the emission rate from a few stray flakes
+        // (0) to a thick blizzard (1).  Only meaningful while SnowEnabled.
+        // JsonUtility persists a plain float.
+        public float SnowIntensity = 0.5f;
     }
 
     /// <summary>

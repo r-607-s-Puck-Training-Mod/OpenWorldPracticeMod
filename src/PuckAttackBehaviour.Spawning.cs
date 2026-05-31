@@ -275,6 +275,10 @@ namespace MyPuckMod
 
             GameObject obj = Instantiate(zigzagPrefab, spawnPos, rotation);
             spawnedObjects.Add(obj);
+            // The host renders this server instance directly (remote clients
+            // get the ApplyPropSpawnClientSide copy) — rebind its bundle
+            // shaders so it shades under the sun + lamps.
+            RelightRuntimePropVisual(obj);
 
             Collider col = obj.GetComponentInChildren<Collider>();
             if (col != null)
@@ -309,6 +313,7 @@ namespace MyPuckMod
 
             GameObject obj = Instantiate(gridReferencePrefab, spawnPos, rotation);
             spawnedObjects.Add(obj);
+            RelightRuntimePropVisual(obj);   // host renders the server instance — light it
 
             OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.GridReference, spawnPos, rotation, 1f);
             Debug.Log("GridReference spawned + broadcast.");
@@ -351,6 +356,7 @@ namespace MyPuckMod
 
             GameObject obj = Instantiate(preset1Prefab, spawnPos, rotation);
             spawnedObjects.Add(obj);
+            RelightRuntimePropVisual(obj);   // host renders the server instance — light it
 
             OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.Preset1, spawnPos, rotation, 1f);
             Debug.Log("ncPreset1 spawned at center + broadcast.");
@@ -371,6 +377,7 @@ namespace MyPuckMod
 
             GameObject obj = Instantiate(preset1CPrefab, spawnPos, Quaternion.identity);
             spawnedObjects.Add(obj);
+            RelightRuntimePropVisual(obj);   // host renders the server instance — light it
 
             AddMeshCollidersIfMissing(obj);
 
@@ -550,6 +557,9 @@ namespace MyPuckMod
             // GameObject IS the visible one — pure clients get a separate
             // visual via ApplyPropSpawnClientSide which tints there too).
             // Dedicated server skips this branch since there's no UI.
+            // Rebind bundle shaders FIRST so the tint lands on the lit material
+            // and the host's target actually shades under the sun + lamps.
+            RelightRuntimePropVisual(obj);
             TintTargetForLocalViewer(obj, caller.OwnerClientId);
 
             // Owner flows in the wire payload so each remote client can
@@ -567,6 +577,12 @@ namespace MyPuckMod
             // and the activity appear together.
             OpenWorldNetworkSync.SendActivityToClient(
                 caller.OwnerClientId, begin: true, variantLabel, target.durationSeconds);
+
+            // Brief "press X to respawn your puck" tip on the owner's HUD.
+            // 0xFF = solo practice; a short per-client cooldown inside
+            // Server_AnnounceRespawnTip keeps consecutive targets from
+            // re-popping it every round.
+            OpenWorldNetworkSync.Server_AnnounceRespawnTip(caller.OwnerClientId, 0xFF);
         }
 
         /// <summary>
@@ -639,6 +655,9 @@ namespace MyPuckMod
                 spawnedObjects.Add(cgate);
                 GameObject ncgate = Instantiate(ncgatePrefab, spawnPos, rot);
                 spawnedObjects.Add(ncgate);
+                // Host renders these server instances — light both gates.
+                RelightRuntimePropVisual(cgate);
+                RelightRuntimePropVisual(ncgate);
 
                 AddMeshCollidersIfMissing(cgate);
 
@@ -678,6 +697,17 @@ namespace MyPuckMod
                 return;
             }
 
+            // SkeeballGlow — same procedural additive halo as DartMarker,
+            // but tinted to the scoring zone instead of a team.  The zone
+            // POINTS value rides in the ownerClientId field (see PropType
+            // note); map it to the pink / cyan / green disc palette.
+            if (type == Net.PropType.SkeeballGlow)
+            {
+                BuildGlowMarkerClientSide(id, pos, rot, scale,
+                    SkeeballDuel.PopColor((int)ownerClientId));
+                return;
+            }
+
             GameObject prefab = ResolvePropPrefab(type);
             if (prefab == null)
             {
@@ -693,6 +723,13 @@ namespace MyPuckMod
                 if (c != null) Destroy(c);
             foreach (var rb in obj.GetComponentsInChildren<Rigidbody>(true))
                 if (rb != null) Destroy(rb);
+
+            // Rebind bundle shaders to the game's URP/Lit so the prop shades
+            // under the sun + lamps — same fix the dartboard needed (bundle
+            // materials carry a stripped-variant copy of URP/Lit and render
+            // unlit until rebound).  Runs BEFORE the target tint below so the
+            // green/red colour lands on the rebound (lit) material.
+            RelightRuntimePropVisual(obj);
 
             // Per-player target colouring: own target stays green; other
             // players' targets render red so there's no confusion about
@@ -757,6 +794,73 @@ namespace MyPuckMod
             if (_markerShader == null)
                 Debug.LogWarning("[OWP] GlowMarker: no Unlit shader found — glow markers will fail to render.");
             return _markerShader;
+        }
+
+        // Cached URP/Lit shader for runtime-spawned bundle props.  Same
+        // rationale as ResolveMarkerShader — Shader.Find is O(shader_count)
+        // and the result never changes for the process.
+        private static Shader _propLitShader;
+
+        private static Shader ResolvePropLitShader()
+        {
+            if (_propLitShader != null) return _propLitShader;
+            _propLitShader = Shader.Find("Universal Render Pipeline/Lit");
+            if (_propLitShader == null)
+                _propLitShader = Shader.Find("Standard");
+            if (_propLitShader == null)
+                Debug.LogWarning("[OWP] RelightRuntimePropVisual: no Lit shader found — props will render unlit.");
+            return _propLitShader;
+        }
+
+        /// <summary>
+        /// Rebind every material on a runtime-instantiated bundle prop (target,
+        /// zigzag, presets, gates) onto the running GAME's URP/Lit shader and
+        /// apply the standard lit-surface light setup, so the prop shades under
+        /// the sun + lamps.
+        ///
+        /// WHY: a material loaded from the mod AssetBundle carries the BUNDLE'S
+        /// OWN copy of URP/Lit — compiled in the asset-authoring project with
+        /// its lighting variants stripped — so it renders UNLIT even though
+        /// <c>mat.shader.name</c> still reads "Universal Render Pipeline/Lit".
+        /// Pointing the material at <see cref="ResolvePropLitShader"/>'s result
+        /// (the game's shader, every variant compiled in) is what lets light
+        /// land.  Names match but the shader OBJECTS differ, so we rebind on
+        /// reference-inequality.  Authored colour is preserved (Unity carries
+        /// material properties across a same-named rebind), so the per-viewer
+        /// target tint applied afterward still shows.  Materials are also forced
+        /// opaque with baked emission killed so the surface shades instead of
+        /// rendering flat / self-lit — correct for the solid props this is used on.
+        /// </summary>
+        internal static void RelightRuntimePropVisual(GameObject obj)
+        {
+            if (obj == null) return;
+            Shader lit = ResolvePropLitShader();
+            if (lit == null) return;
+
+            foreach (var r in obj.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+
+                var mats = r.sharedMaterials;
+                if (mats != null)
+                {
+                    for (int i = 0; i < mats.Length; i++)
+                    {
+                        var mat = mats[i];
+                        if (mat == null) continue;
+                        if (!ReferenceEquals(mat.shader, lit)) mat.shader = lit;
+                        // Force opaque + kill baked emission so the surface
+                        // shades instead of rendering flat / self-lit.
+                        if (mat.HasProperty("_Surface"))       mat.SetFloat("_Surface", 0f);
+                        if (mat.HasProperty("_EmissionColor")) mat.DisableKeyword("_EMISSION");
+                    }
+                }
+
+                r.shadowCastingMode    = UnityEngine.Rendering.ShadowCastingMode.On;
+                r.receiveShadows       = true;
+                r.lightProbeUsage      = UnityEngine.Rendering.LightProbeUsage.BlendProbes;
+                r.reflectionProbeUsage = UnityEngine.Rendering.ReflectionProbeUsage.BlendProbes;
+            }
         }
 
         // Look up the marker owner's team via PlayerManager → Player.Team.
