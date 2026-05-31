@@ -126,6 +126,14 @@ namespace MyPuckMod.Lobby
             var s = Get(kind);
             if (s == null) return;
 
+            // Block hosting while you're already mid-match in any activity —
+            // launching this lobby would put you in two games at once.
+            if (IsClientInAnyActiveActivity(hostId))
+            {
+                Feedback(hostId, "Finish your current activity before hosting a lobby.");
+                return;
+            }
+
             if (s.IsOpen)
             {
                 if (s.HostId == hostId)
@@ -433,6 +441,19 @@ namespace MyPuckMod.Lobby
             {
                 Feedback(callerId, "Need at least " + min + " players to launch " + kind.DisplayName() + ".");
                 return;
+            }
+            // Belt-and-suspenders: never launch if a member is somehow already
+            // in another running game (Join/Open gate this, but a host could
+            // have entered a game by another route) — a launch must never drop
+            // a player into a second activity.
+            foreach (var id in s.Members)
+            {
+                if (IsClientInAnyActiveActivity(id))
+                {
+                    Feedback(callerId, "Can't launch — " + ResolveName(id)
+                                       + " is still in another activity.");
+                    return;
+                }
             }
 
             // Same-kind activity already running — hold this lobby in

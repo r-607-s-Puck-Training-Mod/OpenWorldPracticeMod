@@ -272,6 +272,14 @@ namespace MyPuckMod
         private static float _activeStoneSpawnedAtAbs;
         // Continuous-rest timer per stone for the standard settle check.
         private static readonly Dictionary<Puck, float> _stoneRestStartAbs = new Dictionary<Puck, float>();
+        // Last floating-label text sent for each labelled stone.  Lets
+        // RefreshStoneLabels resend only when the visible "<thrower> · <dist>m"
+        // string actually changes as the stone moves — a settled rock knocked
+        // by a later throw re-reads its distance — instead of pushing a
+        // network update every frame.  An entry exists iff the stone has
+        // received a label (i.e. has settled at least once); kept parallel to
+        // the other per-stone maps on every add / remove / clear.
+        private static readonly Dictionary<Puck, string> _stoneLabelText = new Dictionary<Puck, string>();
 
         private static float _settleTimeoutAbs;
         private static float _resultsEndAbs;
@@ -486,6 +494,7 @@ namespace MyPuckMod
             _roundPucks.Clear();
             _stoneThrower.Clear();
             _stoneRestStartAbs.Clear();
+            _stoneLabelText.Clear();
             _lastShotInfo             = null;
             _lastShotInfoUntilAbs     = 0f;
             _advanceQueued            = false;
@@ -583,6 +592,7 @@ namespace MyPuckMod
             _roundPucks.Remove(old);
             _stoneThrower.Remove(old);
             _stoneRestStartAbs.Remove(old);
+            _stoneLabelText.Remove(old);
             _activeStone = null;
             entry.ThrowsRemaining++;
             try { TryDespawnPuck(old); }
@@ -712,6 +722,13 @@ namespace MyPuckMod
             // Per-stone tick — release detection, spin-curl, sweep.
             TickStones(now);
 
+            // Keep the floating "<thrower> · <dist>m" rock labels current as
+            // stones move — a settled rock nudged by a later throw re-reads
+            // its distance live.  Only in the active phases, where stones can
+            // still move (Ending just lingers the static result).
+            if (_state == GlobalState.Running || _state == GlobalState.Settling)
+                RefreshStoneLabels();
+
             if (_state == GlobalState.Running)
             {
                 TickThrowFlow(now);
@@ -797,6 +814,7 @@ namespace MyPuckMod
             _roundPucks.Remove(puck);
             _stoneRestStartAbs.Remove(puck);
             _stoneThrower.Remove(puck);
+            _stoneLabelText.Remove(puck);
             if (_activeStone == puck)
             {
                 _activeStone   = null;
@@ -862,6 +880,7 @@ namespace MyPuckMod
                     _roundPucks.Remove(stale);
                     _stoneRestStartAbs.Remove(stale);
                     _stoneThrower.Remove(stale);
+                    _stoneLabelText.Remove(stale);
                     _activeStone = null;
                     CaptureLastShotInfo(/*invalidated*/true, /*fellOff*/false, Vector3.zero, now);
                     try { TryDespawnPuck(stale); }
@@ -986,13 +1005,21 @@ namespace MyPuckMod
         private static void EmitStoneLabel(Puck stone)
         {
             if (stone == null || stone.Rigidbody == null) return;
-            if (_throwOrder.Count == 0) return;
-            ulong throwerId = _throwOrder[_throwOrderIdx];
+            // Resolve the owner from the per-stone map — NOT the current
+            // thrower — so the label stays correct for ANY stone, including an
+            // old one being re-labelled live after a later throw knocks it.
+            if (!_stoneThrower.TryGetValue(stone, out var throwerId)) return;
             string name = _players.TryGetValue(throwerId, out var e) ? e.Name : "Player";
             float dist = XZDistanceToHouseCenter(stone.Rigidbody.position);
             bool  inHouse = dist <= HouseRadius;
             Color c = inHouse ? new Color(0.40f, 1f, 0.55f) : new Color(1f, 0.85f, 0.35f);
             string text = name + " · " + dist.ToString("0.0") + "m";
+            // Skip the resend when nothing visible changed: the client-side
+            // label already follows the rock's transform every frame, so only
+            // a change in the distance text / colour needs a network update.
+            if (_stoneLabelText.TryGetValue(stone, out var prev) && prev == text)
+                return;
+            _stoneLabelText[stone] = text;
             try
             {
                 OpenWorldNetworkSync.SetPuckLabel((ushort)stone.NetworkObjectId,
@@ -1000,6 +1027,38 @@ namespace MyPuckMod
             }
             catch (System.Exception ex)
             { Debug.LogWarning("[OWP] CurlingDuel stone-label failed: " + ex.Message); }
+        }
+
+        /// <summary>
+        /// Re-read distance and resend the label for every stone that should
+        /// carry one, whenever its value changed.  Called each Running/Settling
+        /// tick so:
+        ///   • the live thrown rock shows its distance counting down as it
+        ///     travels — labelled the moment it's released;
+        ///   • a settled rock disturbed by a later throw updates its "<dist>m"
+        ///     live, and a previously-settled rock that gets hit shows its new
+        ///     distance.
+        /// A stone still held at the stand (not yet released) stays label-free,
+        /// and EmitStoneLabel's text dedup keeps the resend cheap.
+        /// </summary>
+        private static void RefreshStoneLabels()
+        {
+            // Iterate the round-puck list (not _stoneLabelText) so EmitStoneLabel
+            // mutating the label-text map mid-loop can't invalidate the enumerator.
+            for (int i = 0; i < _roundPucks.Count; i++)
+            {
+                Puck stone = _roundPucks[i];
+                if (stone == null || stone.Rigidbody == null) continue;
+                // Already-labelled stones always refresh; a not-yet-labelled
+                // stone only starts once it's been released (the in-flight
+                // rock) — stones sitting at the stand get no label.
+                if (!_stoneLabelText.ContainsKey(stone))
+                {
+                    var ex = stone.GetComponent<PuckExtras>();
+                    if (ex == null || !ex.Released) continue;
+                }
+                EmitStoneLabel(stone);
+            }
         }
 
         private static void AdvanceThrower()
@@ -1397,6 +1456,7 @@ namespace MyPuckMod
             _roundPucks.Remove(stone);
             _stoneRestStartAbs.Remove(stone);
             _stoneThrower.Remove(stone);
+            _stoneLabelText.Remove(stone);
             if (_activeStone == stone)
             {
                 _activeStone   = null;
@@ -1904,6 +1964,7 @@ namespace MyPuckMod
             _roundPucks.Clear();
             _stoneThrower.Clear();
             _stoneRestStartAbs.Clear();
+            _stoneLabelText.Clear();
             _lastSweepLogAbs.Clear();
             _settleTimeoutAbs          = 0f;
             _resultsEndAbs             = 0f;
@@ -1928,6 +1989,7 @@ namespace MyPuckMod
             _roundPucks.Clear();
             _stoneThrower.Clear();
             _stoneRestStartAbs.Clear();
+            _stoneLabelText.Clear();
         }
 
         // Mirrors PerPlayerConfigManager.TryDespawn — we don't have

@@ -26,7 +26,8 @@ namespace MyPuckMod.UI
         // ── Side panel + tab ────────────────────────────────────────
 
         private UITK.VisualElement _lobbyTab;       // collapsed strip on screen edge
-        private UITK.Label         _lobbyTabLabel;
+        private UITK.Label         _lobbyTabLabel;  // always reads "LOBBIES"
+        private UITK.Label         _lobbyTabCount;  // activity-count badge: open lobbies + live games (hidden when 0)
         private UITK.VisualElement _lobbyPanel;     // expanded content panel
         private UITK.VisualElement _lobbyList;      // scrollview content host
         private bool               _lobbyPanelExpanded;
@@ -156,6 +157,16 @@ namespace MyPuckMod.UI
             // fires from the main-thread PendingActivities drain, so it's safe.
             UI.ActivityHud.OnStateChanged -= RefreshLeaveGamePrompt;
             UI.ActivityHud.OnStateChanged += RefreshLeaveGamePrompt;
+            // Rebuild the side panel too when the local player's participant
+            // state flips: the LIVE-card LEAVE button is gated on
+            // ActivityHud.ParticipantKind, which the per-client activity
+            // message sets — and that can land AFTER the active-activity mask
+            // (which built the card).  Without this the card stays stale and
+            // the participant never sees their LEAVE button.  OnStateChanged
+            // fires only on activity begin/end (not per score tick), so the
+            // extra rebuild is cheap and won't churn the scroll position.
+            UI.ActivityHud.OnStateChanged -= RefreshLobbyUI;
+            UI.ActivityHud.OnStateChanged += RefreshLobbyUI;
 
             // Admin status can arrive via CMM after the panel is built —
             // rebuild so the running-activity CANCEL button (admin-only)
@@ -220,6 +231,29 @@ namespace MyPuckMod.UI
             _lobbyTabLabel.style.rotate = new UITK.StyleRotate(new UITK.Rotate(-90f));
             _lobbyTabLabel.style.whiteSpace = UITK.WhiteSpace.NoWrap;
             ForceUIFont(_lobbyTabLabel);
+
+            // Activity count (open lobbies + live games), shown as a small
+            // pill at the TOP of the tab — a separate element so the "LOBBIES"
+            // label below never has to change.  Hidden entirely when there's
+            // no activity.
+            _lobbyTabCount = new UITK.Label("");
+            _lobbyTabCount.style.color = new UITK.StyleColor(new Color(0.06f, 0.07f, 0.09f, 1f));
+            _lobbyTabCount.style.fontSize = 11;
+            _lobbyTabCount.style.unityFontStyleAndWeight = FontStyle.Bold;
+            _lobbyTabCount.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            _lobbyTabCount.style.backgroundColor = new UITK.StyleColor(Accent);
+            _lobbyTabCount.style.borderTopLeftRadius = 8; _lobbyTabCount.style.borderTopRightRadius = 8;
+            _lobbyTabCount.style.borderBottomLeftRadius = 8; _lobbyTabCount.style.borderBottomRightRadius = 8;
+            // Pin to the TOP of the tab (absolute) so the rotated LOBBIES
+            // label — whose layout box is short but whose text is visually
+            // ~80px tall — can't overlap it.  left+right both set centre it.
+            _lobbyTabCount.style.position = UITK.Position.Absolute;
+            _lobbyTabCount.style.top = 5; _lobbyTabCount.style.left = 4; _lobbyTabCount.style.right = 4;
+            _lobbyTabCount.style.paddingTop = 1; _lobbyTabCount.style.paddingBottom = 1;
+            _lobbyTabCount.style.display = UITK.DisplayStyle.None;
+            ForceUIFont(_lobbyTabCount);
+            _lobbyTab.Add(_lobbyTabCount);
+
             _lobbyTab.Add(_lobbyTabLabel);
 
             _lobbyTab.RegisterCallback<UITK.PointerUpEvent>(evt =>
@@ -392,13 +426,26 @@ namespace MyPuckMod.UI
             byte runningMask = OpenWorldNetworkSync.ActiveActivityMask;
             bool anyRunning = runningMask != OpenWorldNetworkSync.ActiveActivityNone;
 
-            // Tab label tracks only the OPEN-lobby count — it deliberately
-            // does NOT flip to "LIVE" when a game is running.  A running
-            // activity still gets its own LIVE card inside the panel, but
-            // the pull-out tab stays "LOBBIES" / "LOBBY N" so the strip
-            // reads consistently whether or not a match is in progress.
+            // The tab label is FIXED at "LOBBIES" — the open count lives in
+            // its own badge above it (set below), so the strip reads
+            // consistently whether or not lobbies are open or a match is
+            // running.  The tab deliberately never flips to "LIVE"; a running
+            // activity gets its own LIVE card inside the panel.
             if (_lobbyTabLabel != null)
-                _lobbyTabLabel.text = openCount > 0 ? ("LOBBY " + openCount) : "LOBBIES";
+                _lobbyTabLabel.text = "LOBBIES";
+            if (_lobbyTabCount != null)
+            {
+                // Count everything the panel shows — open lobbies PLUS live
+                // games — so the badge reflects activity even when a match is
+                // running (its lobby is already closed, so openCount is 0).
+                int liveCount = 0;
+                for (int b = 0; b < 8; b++)
+                    if ((runningMask & (1 << b)) != 0) liveCount++;
+                int badge = openCount + liveCount;
+                _lobbyTabCount.text = badge.ToString();
+                _lobbyTabCount.style.display = badge > 0
+                    ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            }
 
             // One LIVE row per running activity — bits of the mask map
             // 1:1 to LobbyKind enum values (DartsDuel=0, SkeeballDuel=1,
@@ -533,18 +580,30 @@ namespace MyPuckMod.UI
             card.Add(score);
             _runningScoreLabels[kind] = score;
 
-            // CANCEL only renders for admins.  Non-admins (including the
-            // participants themselves) just see the LIVE status — they
-            // stop the match from the in-world queue prompt instead.
-            if (OpenWorldNetworkSync.IsLocalAdmin)
+            // Action row:
+            //   • A PARTICIPANT in this running game gets LEAVE — forfeits
+            //     their spot (op 8) straight from the panel, so they no
+            //     longer have to walk out of the play area to get the prompt.
+            //   • An ADMIN gets CANCEL — stops the whole match.  Reserved
+            //     for admins so a bystander can't kill a game they aren't in.
+            var hud = UI.ActivityHud.Instance;
+            bool selfParticipating = hud != null && hud.IsActive && hud.ParticipantKind == kind;
+            bool isAdmin = OpenWorldNetworkSync.IsLocalAdmin;
+            if (selfParticipating || isAdmin)
             {
                 var actionRow = new UITK.VisualElement();
                 actionRow.style.flexDirection = UITK.FlexDirection.Row;
                 actionRow.style.marginTop = 6;
 
-                AddLobbyAction(actionRow, "CANCEL",
-                    Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
-                    () => CancelRunningActivity(kind));
+                if (selfParticipating)
+                    AddLobbyAction(actionRow, "LEAVE",
+                        Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
+                        () => SendLobbyAction(8, kind, 0));
+
+                if (isAdmin)
+                    AddLobbyAction(actionRow, "CANCEL",
+                        Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
+                        () => CancelRunningActivity(kind));
 
                 card.Add(actionRow);
             }

@@ -1601,7 +1601,11 @@ namespace MyPuckMod.UI
             // Snowfall weather: a particle system that follows you around the
             // open world.  The toggle turns it on/off and the SNOW AMOUNT slider
             // below scales how heavily it falls; both apply live to the spawned
-            // SnowEffect if one is active.
+            // SnowEffect if one is active.  The SNOW AMOUNT row only makes sense
+            // while snow is on, so it's tied to the toggle below and hidden
+            // when SNOWFALL is off.  Declared before the toggle so the toggle's
+            // setter can show / hide it (closure captures the variable).
+            UITK.VisualElement snowAmountRow = null;
             _settingsSectionVE.Add(BuildToggleRow(
                 "SNOWFALL",
                 "Make snow fall around you in the open world — it follows you "
@@ -1613,9 +1617,12 @@ namespace MyPuckMod.UI
                     OWPKeybindManager.Config.SnowEnabled = v;
                     OWPKeybindManager.SaveConfig();
                     SnowEffect.RefreshFromConfig();
+                    if (snowAmountRow != null)
+                        snowAmountRow.style.display = v
+                            ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
                 }));
 
-            _settingsSectionVE.Add(BuildSliderRow(
+            snowAmountRow = BuildSliderRow(
                 "SNOW AMOUNT",
                 "How heavy the snowfall is, from a few stray flakes to a thick "
               + "blizzard. Takes effect while SNOWFALL is on.",
@@ -1633,7 +1640,11 @@ namespace MyPuckMod.UI
                     OWPKeybindManager.Config.SnowIntensity = v;
                     SnowEffect.RefreshFromConfig();
                     OWPKeybindManager.SaveConfig();
-                }));
+                });
+            // Initial visibility mirrors the current toggle state.
+            snowAmountRow.style.display = OWPKeybindManager.Config.SnowEnabled
+                ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            _settingsSectionVE.Add(snowAmountRow);
 
             _settingsSectionVE.Add(BuildSliderRow(
                 "SHOWCASE VOLUME",

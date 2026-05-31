@@ -580,6 +580,14 @@ CTRL+CapsLock - Teleport to Spawn Point
                 // list in TimeTrial.Start.
                 case "/owp_timetrial":
                 {
+                    // Block starting a trial while already mid-match in any
+                    // activity — otherwise a player in (say) a curling duel
+                    // could start a second game and end up in two at once.
+                    if (MyPuckMod.Lobby.ActivityLobby.IsClientInAnyActiveActivity(clientId))
+                    {
+                        feedback = "Finish your current activity before starting a time trial.";
+                        break;
+                    }
                     var list = new System.Collections.Generic.List<ulong> { clientId };
                     TimeTrial.Start(list);
                     break;
