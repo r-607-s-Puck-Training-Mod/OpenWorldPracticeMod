@@ -376,6 +376,42 @@ namespace MyPuckMod.Lobby
         }
 
         /// <summary>
+        /// Host removes another member from the pre-launch lobby.  Host-only;
+        /// the target is always a non-host member (the host can't kick
+        /// themselves — they use Cancel or Leave).  Announces a kick to the
+        /// remaining members and tells the kicked player directly.
+        /// </summary>
+        public static void Kick(LobbyKind kind, ulong hostId, ulong targetId)
+        {
+            if (!NetworkRoles.IsServer) return;
+            var s = Get(kind);
+            if (s == null || !s.IsOpen) return;
+            if (s.HostId != hostId)
+            {
+                Feedback(hostId, "Only the host can kick.");
+                return;
+            }
+            if (targetId == hostId)
+            {
+                Feedback(hostId, "Can't kick yourself — use CANCEL or LEAVE.");
+                return;
+            }
+            int idx = s.Members.IndexOf(targetId);
+            if (idx < 0)
+            {
+                Feedback(hostId, "That player isn't in the lobby.");
+                return;
+            }
+
+            string name = s.MemberNames[idx];
+            s.Members.RemoveAt(idx);
+            s.MemberNames.RemoveAt(idx);
+            Announce(s, name + " was kicked from the " + kind.DisplayName() + " lobby.");
+            Feedback(targetId, "You were kicked from the " + kind.DisplayName() + " lobby.");
+            Broadcast();
+        }
+
+        /// <summary>
         /// Forfeit / leave a RUNNING minigame (op 8).  Distinct from
         /// <see cref="Leave"/>, which only removes a player from the
         /// pre-launch lobby queue — by the time a match is running the

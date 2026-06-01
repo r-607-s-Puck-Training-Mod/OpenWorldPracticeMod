@@ -132,7 +132,9 @@ namespace MyPuckMod.UI
         // accelerated full day/night every 24 real minutes).  Server/Local
         // track the real clock 1:1.  JsonUtility serialises enums/floats fine,
         // so pre-existing configs load and default in.  Read by DayNightCycle.
-        public DayNightSource LightingSource = DayNightSource.Server;
+        // Defaults to Local (this machine's clock) so the sky matches the
+        // player's own time of day out of the box.
+        public DayNightSource LightingSource = DayNightSource.Local;
         // Manual time of day in hours [0,24): 0 = midnight, 12 = noon.  Only
         // used when LightingSource == Manual.
         public float ManualHour = 12f;

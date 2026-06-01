@@ -810,6 +810,29 @@ namespace MyPuckMod.UI
                 ForceUIFont(name);
                 row.Add(name);
 
+                // Host gets a compact KICK button on every OTHER member's row.
+                if (selfIsHost && !isHost)
+                {
+                    ulong targetId = m.ClientId;   // capture for the closure
+                    var kick = new UITK.Button { text = "KICK" };
+                    kick.style.fontSize = 9;
+                    kick.style.unityFontStyleAndWeight = FontStyle.Bold;
+                    kick.style.letterSpacing = 1;
+                    kick.style.color = Danger;
+                    kick.style.backgroundColor = new UITK.StyleColor(
+                        new Color(Danger.r * 0.3f, Danger.g * 0.18f, Danger.b * 0.18f, 1f));
+                    kick.style.marginLeft = 6;
+                    kick.style.marginTop = 0; kick.style.marginBottom = 0;
+                    kick.style.paddingLeft = 6; kick.style.paddingRight = 6;
+                    kick.style.paddingTop = 1; kick.style.paddingBottom = 1;
+                    SetBorderColor(kick, Danger); SetBorderWidth(kick, 1f);
+                    kick.style.borderTopLeftRadius = 6; kick.style.borderTopRightRadius = 6;
+                    kick.style.borderBottomLeftRadius = 6; kick.style.borderBottomRightRadius = 6;
+                    ForceUIFont(kick);
+                    kick.clicked += () => SendLobbyAction(9, kind, targetId);
+                    row.Add(kick);
+                }
+
                 card.Add(row);
             }
 

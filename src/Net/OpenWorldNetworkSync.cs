@@ -3303,6 +3303,9 @@ namespace MyPuckMod.Net
                 case 5: MyPuckMod.Lobby.ActivityLobby.Invite(k, senderId, targetId); break;
                 case 6: MyPuckMod.Lobby.ActivityLobby.AcceptInvite(k, senderId);   break;
                 case 7: MyPuckMod.Lobby.ActivityLobby.DeclineInvite(k, senderId);  break;
+                // Host kicks a member from the pre-launch lobby (targetId =
+                // the member's clientId).  Host-only, enforced server-side.
+                case 9: MyPuckMod.Lobby.ActivityLobby.Kick(k, senderId, targetId); break;
                 // Leave a RUNNING minigame (forfeit your spot).  Kind is
                 // ignored — the server resolves which game the sender is
                 // a participant of.  Distinct from op 2 (Leave) which
