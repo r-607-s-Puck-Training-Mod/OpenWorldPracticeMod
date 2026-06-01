@@ -678,13 +678,13 @@ namespace MyPuckMod
         // ── Internals ───────────────────────────────────────────────
 
         // Roll the PvP rotation forward to the next player who still has
-        // shots left.  Resets the shot clock and forces an immediate HUD
-        // push so the new turn indicator lands the same tick.  If nobody
-        // has shots remaining the index is left as-is — the
-        // AllPlayersOutOfShots drain in Update_Server takes over and ends
-        // the round.  No-op for empty / single-entry orders (defended
-        // against because OnClientDisconnect can drain the list).
-        private static void AdvanceTurn(float now)
+        // shots left and forces an immediate HUD push so the new turn
+        // indicator lands the same tick.  If nobody has shots remaining the
+        // index is left as-is — the AllPlayersOutOfShots drain in
+        // Update_Server takes over and ends the round.  No-op for empty /
+        // single-entry orders (defended against because OnClientDisconnect
+        // can drain the list).
+        private static void AdvanceTurn()
         {
             if (_turnOrder.Count <= 0) return;
             for (int i = 0; i < _turnOrder.Count; i++)
@@ -1052,7 +1052,7 @@ namespace MyPuckMod
                 // processed against the now-stale activeId snapshot.
                 if (turnBased)
                 {
-                    AdvanceTurn(now);
+                    AdvanceTurn();
                     return;
                 }
             }

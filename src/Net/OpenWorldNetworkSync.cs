@@ -316,83 +316,97 @@ namespace MyPuckMod.Net
             return sec / 3600f;
         }
 
-        // UTC offset (hours) applied to the server's wall clock when deriving
-        // the in-world time-of-day.  Dedicated servers usually run their OS in
-        // UTC, so the day/night "Server" mode would otherwise show UTC rather
-        // than the operator's intended local time.  Set the
-        // OWP_SERVER_UTC_OFFSET_HOURS environment variable (e.g. "-5", "1",
-        // "5.5") to shift it; defaults to 0 (UTC).  Resolved once on first read.
-        private static float? _serverUtcOffsetHours;
-        private static float ServerUtcOffsetHours
-        {
-            get
-            {
-                if (_serverUtcOffsetHours.HasValue) return _serverUtcOffsetHours.Value;
+        // In-world time-of-day source for the day/night "Server" mode.
+        //
+        // Default: the host's OS local clock (DateTime.Now) — correct for a
+        // player-hosted listen server.  A DEDICATED server usually runs its OS
+        // in UTC, so the operator can name the intended timezone two ways and
+        // we shift to it:
+        //   1. OWP_SERVER_UTC_OFFSET_HOURS env var ("-5", "1", "5.5") — a fixed
+        //      UTC offset, or
+        //   2. a region code as a whole token in the server name ("...CHI...",
+        //      "...LDN...") → an IANA timezone whose CURRENT (DST-aware) offset
+        //      is recomputed on every read.
+        // With neither set we use DateTime.Now, so this never changes behaviour
+        // for a normally-configured host.
+        //
+        // _offsetResolved latches once the source is known (the env var + server
+        // name are fixed for the session) so we stop probing each tick;
+        // _fixedOffsetHours holds a resolved env offset, _tz a resolved region
+        // timezone (mutually exclusive; both null ⇒ "use the local clock").
+        private static bool _offsetResolved;
+        private static float? _fixedOffsetHours;
+        private static TimeZoneInfo _tz;
 
-                // 1) Explicit operator override via env var (decimal hours).
-                try
-                {
-                    var raw = Environment.GetEnvironmentVariable("OWP_SERVER_UTC_OFFSET_HOURS");
-                    if (!string.IsNullOrEmpty(raw)
-                        && float.TryParse(raw, System.Globalization.NumberStyles.Float,
-                                          System.Globalization.CultureInfo.InvariantCulture, out var parsed))
-                    {
-                        _serverUtcOffsetHours = parsed;
-                        Debug.Log("[OWP] Server time UTC offset = " + parsed + "h (OWP_SERVER_UTC_OFFSET_HOURS).");
-                        return parsed;
-                    }
-                }
-                catch { }
-
-                // 2) Auto-detect from a region code in the server name (e.g.
-                //    "...CHI...", "...LDN..."), resolved to a DST-aware offset.
-                var region = ResolveOffsetFromServerName();
-                if (region.HasValue)
-                {
-                    _serverUtcOffsetHours = region.Value;   // found → cache it
-                    return region.Value;
-                }
-
-                // 3) Not resolvable yet (name not up, or no known code).  Default
-                //    to UTC but DON'T cache, so we keep retrying until the server
-                //    name lands (it's null very early in boot).
-                return 0f;
-            }
-        }
-
-        // Region codes that may appear as a whole token in the server name →
-        // IANA timezone id.  Resolved through TimeZoneInfo so the offset
-        // follows DST.  Linux (where dedicated servers run) ships the IANA tz
-        // database; on a platform without it the lookup throws and we fall
-        // back to UTC.
+        // Distinctive region codes that may appear as a whole token in the
+        // server name → IANA timezone id.  Deliberately excludes short /
+        // dictionary-word codes (ny, la, eu, de, uk, au, jp, sg, east, …) that
+        // would false-match ordinary server names ("LA Kings", "The EU Lobby").
+        // Operators with an unlisted region use OWP_SERVER_UTC_OFFSET_HOURS.
+        // Resolved via TimeZoneInfo so the offset follows DST; Linux (where
+        // dedicated servers run) ships the IANA tz database.
         private static readonly System.Collections.Generic.Dictionary<string, string> _regionTz =
             new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.OrdinalIgnoreCase)
         {
-            { "chi", "America/Chicago" },    { "dal", "America/Chicago" },     { "central", "America/Chicago" },
-            { "nyc", "America/New_York" },   { "ny",  "America/New_York" },    { "eus", "America/New_York" },     { "east", "America/New_York" },
-            { "la",  "America/Los_Angeles" },{ "lax", "America/Los_Angeles" }, { "wus", "America/Los_Angeles" },  { "west", "America/Los_Angeles" },
+            { "chi", "America/Chicago" },     { "dal", "America/Chicago" },
+            { "nyc", "America/New_York" },    { "eus", "America/New_York" },
+            { "lax", "America/Los_Angeles" }, { "wus", "America/Los_Angeles" },
             { "den", "America/Denver" },
-            { "ldn", "Europe/London" },      { "lon", "Europe/London" },       { "uk",  "Europe/London" },
-            { "fra", "Europe/Berlin" },      { "ger", "Europe/Berlin" },       { "de",  "Europe/Berlin" },        { "eu", "Europe/Berlin" },
-            { "ams", "Europe/Amsterdam" },   { "nl",  "Europe/Amsterdam" },
+            { "ldn", "Europe/London" },       { "lon", "Europe/London" },
+            { "fra", "Europe/Berlin" },       { "ger", "Europe/Berlin" },
+            { "ams", "Europe/Amsterdam" },
             { "par", "Europe/Paris" },
-            { "syd", "Australia/Sydney" },   { "au",  "Australia/Sydney" },
-            { "tok", "Asia/Tokyo" },         { "jp",  "Asia/Tokyo" },
-            { "sgp", "Asia/Singapore" },     { "sg",  "Asia/Singapore" },
+            { "syd", "Australia/Sydney" },
+            { "tok", "Asia/Tokyo" },
+            { "sgp", "Asia/Singapore" },
         };
 
-        // Best-effort: find a region code as a whole token in the server's
-        // configured name and return its current DST-aware UTC offset (hours).
-        // Null when the name isn't available yet or has no recognised code.
-        private static float? ResolveOffsetFromServerName()
+        // True (with the current offset hours) when an explicit offset source is
+        // configured; false → the caller uses the OS local clock.
+        private static bool TryGetServerUtcOffsetHours(out float hours)
         {
+            if (!_offsetResolved) ResolveOffsetSource();
+            if (_fixedOffsetHours.HasValue) { hours = _fixedOffsetHours.Value; return true; }
+            if (_tz != null)
+            {
+                // Recompute each call so the offset follows DST across a
+                // long-running session.
+                hours = (float)_tz.GetUtcOffset(DateTime.UtcNow).TotalHours;
+                return true;
+            }
+            hours = 0f;
+            return false;
+        }
+
+        private static void ResolveOffsetSource()
+        {
+            // 1) Explicit operator override via env var (decimal hours).
+            try
+            {
+                var raw = Environment.GetEnvironmentVariable("OWP_SERVER_UTC_OFFSET_HOURS");
+                if (!string.IsNullOrEmpty(raw)
+                    && float.TryParse(raw, System.Globalization.NumberStyles.Float,
+                                      System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+                {
+                    _fixedOffsetHours = parsed;
+                    _offsetResolved   = true;
+                    Debug.Log("[OWP] Server time UTC offset = " + parsed + "h (OWP_SERVER_UTC_OFFSET_HOURS).");
+                    return;
+                }
+            }
+            catch { }
+
+            // 2) Region code in the server name.  The name is null very early in
+            //    boot — leave _offsetResolved false and retry until it lands.
             string name = null;
             try { name = NetworkBehaviourSingleton<ServerManager>.Instance?.ServerConfig?.name; }
             catch { }
-            if (string.IsNullOrEmpty(name)) return null;
+            if (string.IsNullOrEmpty(name)) return;
 
-            // Tokenise on non-alphanumerics so "chi" matches "Ponce CHI" /
-            // "ponce-chi-1" but never the middle of a word like "machine".
+            // Name is available (and fixed for the session) — final resolution,
+            // whether or not a code matched (so we stop probing afterwards).
+            _offsetResolved = true;
+
             var tokens = name.Split(new[] { ' ', '-', '_', '|', '.', ',', '[', ']', '(', ')', '/', ':', '#' },
                                     System.StringSplitOptions.RemoveEmptyEntries);
             foreach (var tok in tokens)
@@ -400,31 +414,29 @@ namespace MyPuckMod.Net
                 if (!_regionTz.TryGetValue(tok, out var tzId)) continue;
                 try
                 {
-                    var tz = TimeZoneInfo.FindSystemTimeZoneById(tzId);
-                    float off = (float)tz.GetUtcOffset(DateTime.UtcNow).TotalHours;
-                    Debug.Log("[OWP] Server time UTC offset = " + off + "h (region '" + tok
-                              + "' → " + tzId + ") from server name \"" + name + "\".");
-                    return off;
+                    _tz = TimeZoneInfo.FindSystemTimeZoneById(tzId);
+                    Debug.Log("[OWP] Server time timezone = " + tzId + " (region '" + tok
+                              + "' in server name \"" + name + "\").");
                 }
                 catch (Exception ex)
                 {
                     Debug.LogWarning("[OWP] Region tz lookup failed for '" + tzId + "': " + ex.Message);
-                    return null;
                 }
+                return;
             }
-            return null;
         }
 
         /// <summary>
-        /// Server's current in-world seconds-of-day (since midnight).  Built
-        /// from <see cref="DateTime.UtcNow"/> plus <see cref="ServerUtcOffsetHours"/>
-        /// rather than <c>DateTime.Now</c>, so the clock is independent of the
-        /// host OS timezone (dedicated servers commonly run in UTC) and the
-        /// operator can shift it to their local time via the env var.
+        /// Server's current in-world seconds-of-day (since midnight).  Uses the
+        /// host OS local clock by default; a dedicated server can shift to its
+        /// intended timezone via OWP_SERVER_UTC_OFFSET_HOURS or a region code in
+        /// the server name (see <see cref="TryGetServerUtcOffsetHours"/>).
         /// </summary>
         private static float ServerSecondsOfDay()
         {
-            double sec = DateTime.UtcNow.TimeOfDay.TotalSeconds + ServerUtcOffsetHours * 3600.0;
+            double sec = TryGetServerUtcOffsetHours(out float offset)
+                ? DateTime.UtcNow.TimeOfDay.TotalSeconds + offset * 3600.0
+                : DateTime.Now.TimeOfDay.TotalSeconds;   // OS-local (host's clock)
             sec %= SECONDS_PER_DAY;
             if (sec < 0.0) sec += SECONDS_PER_DAY;
             return (float)sec;

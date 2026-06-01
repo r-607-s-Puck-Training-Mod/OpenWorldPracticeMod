@@ -677,11 +677,17 @@ namespace MyPuckMod
                     if (_throwOrderIdx >= _throwOrder.Count) _throwOrderIdx = 0;
                     // If the leaver was mid-throw, drop their un-released
                     // stone so they can't keep shooting it after leaving,
-                    // then advance to the next player (who gets a fresh
-                    // stone on the next tick).
+                    // then hand the turn to the next player.
                     if (wasCurrent && _state == GlobalState.Running)
                     {
                         DespawnActiveStoneIfUnreleased();
+                        // The index fixup above already points at the NEXT
+                        // thrower (the slot the leaver vacated, wrapped).
+                        // AdvanceThrower advances +1 first, so step back one so
+                        // it lands ON that thrower rather than skipping them,
+                        // while still applying its skip-empties / settle logic.
+                        int n = _throwOrder.Count;
+                        _throwOrderIdx = (_throwOrderIdx - 1 + n) % n;
                         AdvanceThrower();
                     }
                 }
