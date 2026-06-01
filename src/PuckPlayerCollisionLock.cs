@@ -136,16 +136,38 @@ namespace MyPuckMod
                 var extras = puck.GetComponent<PuckExtras>();
                 if (extras == null) continue;
                 if (extras.ActivityKindByte != target) continue;
+                ClearPuck(puck, extras);
+            }
+        }
 
-                extras.ActivityKindByte = 0;
-                if (extras.LockedFromPlayers)
-                {
-                    RestoreCollisionsForAllPlayers(puck);
-                    extras.LockedFromPlayers = false;
-                    _locked.Remove(puck);
-                    try { OpenWorldNetworkSync.BroadcastPuckLock((ushort)puck.NetworkObjectId, false); }
-                    catch { }
-                }
+        // True while `kind`'s activity is running AND `clientId` is one of its
+        // current participants.  Drives the Tick self-heal: a marked per-player
+        // puck whose owner fails this is no longer in the game, so its lock is
+        // dropped and the player regains contact with their own puck.
+        private static bool IsParticipantOf(LobbyKind kind, ulong clientId)
+        {
+            switch (kind)
+            {
+                case LobbyKind.DartsDuel:    return DartsDuel.IsActive    && DartsDuel.IsParticipant(clientId);
+                case LobbyKind.SkeeballDuel: return SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(clientId);
+                case LobbyKind.CurlingDuel:  return CurlingDuel.IsActive  && CurlingDuel.IsParticipant(clientId);
+                case LobbyKind.TimeTrial:    return TimeTrial.IsActive    && TimeTrial.IsParticipant(clientId);
+            }
+            return false;
+        }
+
+        // Shared puck-clear: drop the activity mark and, if the puck was
+        // locked, re-enable its body/stick collisions and tell clients.
+        private static void ClearPuck(Puck puck, PuckExtras extras)
+        {
+            extras.ActivityKindByte = 0;
+            if (extras.LockedFromPlayers)
+            {
+                RestoreCollisionsForAllPlayers(puck);
+                extras.LockedFromPlayers = false;
+                _locked.Remove(puck);
+                try { OpenWorldNetworkSync.BroadcastPuckLock((ushort)puck.NetworkObjectId, false); }
+                catch { }
             }
         }
 
@@ -198,6 +220,24 @@ namespace MyPuckMod
                 if (extras.ActivityKindByte == 0) continue;
 
                 LobbyKind kind = (LobbyKind)(extras.ActivityKindByte - 1);
+
+                // Self-heal: a per-player puck whose owner is no longer a
+                // participant of `kind` — they left, went spectator, the game
+                // ended, however it happened — must not stay (or become)
+                // locked, or the player loses collision with their OWN puck
+                // once they're out of the game.  Drop the mark + restore
+                // collisions regardless of HOW they stopped being in the game,
+                // so no single leave path has to remember to clean up.  Curling
+                // stones aren't in the per-player registry (TryGetPuckOwner
+                // fails) and are cleared by ClearForKind at round end, so this
+                // skips them and leaves their "locked until round end" intact.
+                if (PerPlayerConfigManager.TryGetPuckOwner(puck, out ulong ownerId)
+                    && !IsParticipantOf(kind, ownerId))
+                {
+                    ClearPuck(puck, extras);
+                    continue;
+                }
+
                 bool insideQueue = QueueAreaRegistry.IsInsideArea(
                     puck.transform.position, kind);
 

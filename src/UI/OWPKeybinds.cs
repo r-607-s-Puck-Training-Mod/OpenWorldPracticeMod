@@ -145,14 +145,15 @@ namespace MyPuckMod.UI
 
         // ── Open-world snow weather (client-side / visual) ───────────────
         // When true, a snowfall particle system follows the local player around
-        // the open world (see SnowEffect).  Off (default) is clear weather.
+        // the open world (see SnowEffect).  On by default (light 25% fall); a
+        // player can turn it off in settings and that choice persists.
         // Client-side only; applied/reverted live by SnowEffect.  JsonUtility
-        // persists the bool, so pre-existing configs load and default to off.
-        public bool SnowEnabled = false;
+        // persists the bool, so a config that already saved a choice keeps it.
+        public bool SnowEnabled = true;
         // Snow density [0,1]: scales the emission rate from a few stray flakes
         // (0) to a thick blizzard (1).  Only meaningful while SnowEnabled.
-        // JsonUtility persists a plain float.
-        public float SnowIntensity = 0.5f;
+        // Defaults to a light 25%.  JsonUtility persists a plain float.
+        public float SnowIntensity = 0.25f;
     }
 
     /// <summary>

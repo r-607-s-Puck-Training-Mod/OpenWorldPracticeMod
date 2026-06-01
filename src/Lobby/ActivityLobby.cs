@@ -389,6 +389,14 @@ namespace MyPuckMod.Lobby
         public static void LeaveRunningGame(ulong clientId)
         {
             if (!NetworkRoles.IsServer) return;
+            // Release the leaver's per-participant spawn block — the game plays
+            // on for the others, so the per-kind ClearSpawnBlockFor won't run
+            // for THIS leaver and they'd stay unable to /owp_spawn.  (Their
+            // per-player puck's collision lock clears itself once they're off
+            // the roster — see PuckPlayerCollisionLock.Tick's self-heal — so no
+            // explicit unlock is needed here.)
+            try { PerPlayerConfigManager.UnblockSpawnFor(clientId); } catch { }
+
             try { if (DartsDuel.IsActive    && DartsDuel.IsParticipant(clientId))    { DartsDuel.OnClientDisconnect(clientId, voluntary: true);    return; } } catch { }
             try { if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(clientId)) { SkeeballDuel.OnClientDisconnect(clientId, voluntary: true); return; } } catch { }
             try { if (CurlingDuel.IsActive  && CurlingDuel.IsParticipant(clientId))  { CurlingDuel.OnClientDisconnect(clientId, voluntary: true);  return; } } catch { }

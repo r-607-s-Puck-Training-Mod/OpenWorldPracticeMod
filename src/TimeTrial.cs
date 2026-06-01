@@ -1165,8 +1165,10 @@ namespace MyPuckMod
                 ? p.PlayerBody.transform.position : Vector3.zero;
             try
             {
+                // Sit the leader bug at double the standard head-label height
+                // (1.45 → 2.9 m) — it read too low over the racer otherwise.
                 OpenWorldNetworkSync.SetHeadLabel("tt_leader", leader.ClientId, headPos,
-                    "Leader", new Color(1f, 0.84f, 0.25f));
+                    "Leader", new Color(1f, 0.84f, 0.25f), 2.9f);
                 _leaderLabelClientId = leader.ClientId;
                 _leaderLabelActive   = true;
             }
@@ -1179,8 +1181,10 @@ namespace MyPuckMod
         {
             try
             {
+                // Double the standard head-pop height (1.25 → 2.5 m) so the
+                // "+Ns" points bug clears the racer instead of reading too low.
                 OpenWorldNetworkSync.PopOverHead(clientId, bodyPos,
-                    "+" + Mathf.RoundToInt(seconds) + "s", new Color(1f, 0.45f, 0.30f));
+                    "+" + Mathf.RoundToInt(seconds) + "s", new Color(1f, 0.45f, 0.30f), 2.5f);
             }
             catch (System.Exception ex)
             { Debug.LogWarning("[OWP] TimeTrial penalty-pop failed: " + ex.Message); }

@@ -291,5 +291,50 @@ namespace MyPuckMod.Net
             }
             return null;
         }
+
+        // ── ToasterPerformance presence notice ──────────────────────────
+        // Toaster full-replaces the object-sync methods.  On a client running
+        // it, chunked positions can mis-decode (puck teleport / invisible in
+        // the open world) if its decode wins over this shim.  Surface a
+        // one-time warning so it's obvious in the logs when diagnosing.
+        // Detected via Harmony patch ownership (loader-agnostic) rather than a
+        // mod-loader plugin lookup.
+        private static bool _toasterChecked;
+        public static void WarnIfToasterPresent()
+        {
+            if (_toasterChecked) return;
+            _toasterChecked = true;
+            try
+            {
+                var method = AccessTools.Method(typeof(SynchronizedObjectManager), "Server_GatherSynchronizedObjectData");
+                if (method == null) return;
+                var info = Harmony.GetPatchInfo(method);
+                if (info == null) return;
+                if (OwnerLooksLikeToaster(info.Prefixes)
+                    || OwnerLooksLikeToaster(info.Postfixes)
+                    || OwnerLooksLikeToaster(info.Transpilers))
+                {
+                    Debug.LogWarning("[OWP] ToasterPerformance detected alongside OpenWorldPracticeMod. "
+                        + "Toaster replaces Puck's object-sync methods; in open-world mode that can make "
+                        + "pucks teleport or go invisible on a client running it. If you hit that, remove "
+                        + "ToasterPerformance (OWP already does the same sync optimisation, chunk-aware).");
+                }
+            }
+            catch { /* detection is best-effort */ }
+        }
+
+        private static bool OwnerLooksLikeToaster(System.Collections.Generic.IEnumerable<Patch> patches)
+        {
+            if (patches == null) return false;
+            foreach (var p in patches)
+            {
+                var o = p.owner;
+                if (string.IsNullOrEmpty(o)) continue;
+                o = o.ToLowerInvariant();
+                if (o.Contains("toaster") || o.Contains("stellaric") || o.Contains("performance"))
+                    return true;
+            }
+            return false;
+        }
     }
 }

@@ -796,6 +796,28 @@ namespace MyPuckMod
         }
 
         /// <summary>
+        /// Remove a single client from EVERY kind's spawn-block set — used when
+        /// one participant leaves a running activity early while it plays on
+        /// (the per-kind <see cref="ClearSpawnBlockFor"/> only fires when the
+        /// whole activity ends).  Without this the leaver stays spawn-blocked
+        /// until the others finish.
+        /// </summary>
+        public static void UnblockSpawnFor(ulong clientId)
+        {
+            if (_spawnBlockedParticipants.Count == 0) return;
+            System.Collections.Generic.List<MyPuckMod.Lobby.LobbyKind> emptied = null;
+            foreach (var kv in _spawnBlockedParticipants)
+            {
+                if (kv.Value == null) continue;
+                if (kv.Value.Remove(clientId) && kv.Value.Count == 0)
+                    (emptied ?? (emptied = new System.Collections.Generic.List<MyPuckMod.Lobby.LobbyKind>())).Add(kv.Key);
+            }
+            // Prune now-empty kind entries (can't mutate the dict mid-iterate).
+            if (emptied != null)
+                foreach (var k in emptied) _spawnBlockedParticipants.Remove(k);
+        }
+
+        /// <summary>
         /// True if <paramref name="clientId"/> is currently a
         /// participant in any spawn-blocking activity.
         /// </summary>

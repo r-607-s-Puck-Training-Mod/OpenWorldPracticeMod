@@ -102,15 +102,6 @@ namespace MyPuckMod
         public const float OutOfAreaDistance     = 20f;
         public const float OutOfAreaGracePeriod  = 15f;
         private const float HudBroadcastInterval = 0.25f;
-        // PvP shot clock: seconds each player has on their turn before
-        // the rotation advances.  10s is the user-chosen value — short
-        // enough that a single 3-minute round produces many turns
-        // (4 players × 10s = ~4 turns each in 3 min) without feeling
-        // glacial.  Turn also auto-advances the moment the active
-        // player scores, so accurate throws are rewarded with more
-        // chances to score in the round.
-        public const float TurnSeconds           = 10f;
-
         // Lobby-launched spread: one slot per join index (idx 0 → [0],
         // idx 1 → [1], …).  Four "body" coords first (ice-level
         // stands) then four "blade" coords (slightly elevated
@@ -212,12 +203,11 @@ namespace MyPuckMod
         // ── PvP turn state ───────────────────────────────────────────
         // Round-robin rotation populated in Start when mode==PvP && count>1.
         // _turnOrder mirrors the participant insertion order; _currentTurnIdx
-        // walks through it modulo Count.  _turnEndAbs is the wall-clock at
-        // which the active turn rolls over even if the player hasn't scored
-        // yet.  All three are cleared in FinalizeDuel.
+        // walks through it modulo Count.  The turn advances when the active
+        // player throws (see TickShotDetection) — there's no per-turn clock,
+        // so players take as long as they like.  Both cleared in FinalizeDuel.
         private static readonly List<ulong> _turnOrder = new List<ulong>();
         private static int   _currentTurnIdx;
-        private static float _turnEndAbs;
         // True iff the current round is multi-player (turn-based) —
         // shorthand the HUD + OnPuckHit + Update_Server all gate on.
         // Solo (1 player) evaluates this false so it keeps free-form
@@ -351,11 +341,9 @@ namespace MyPuckMod
             // insertion order (deterministic across hosts).
             _turnOrder.Clear();
             _currentTurnIdx = 0;
-            _turnEndAbs     = 0f;
             if (_players.Count > 1)
             {
                 foreach (var id in _players.Keys) _turnOrder.Add(id);
-                _turnEndAbs = Time.time + TurnSeconds;
             }
 
             // Tell every client a skeeball duel is now live — drives
@@ -371,8 +359,7 @@ namespace MyPuckMod
             else
             {
                 string firstName = _players[_turnOrder[0]].Name;
-                opener = "Skeeball PvP. " + ShotsPerPlayer + " shots each, "
-                       + Mathf.RoundToInt(TurnSeconds) + "s per turn. "
+                opener = "Skeeball PvP. " + ShotsPerPlayer + " shots each. "
                        + firstName + " throws first.";
             }
             Announce(opener);
@@ -456,24 +443,17 @@ namespace MyPuckMod
             int leavingIdx = _turnOrder.IndexOf(clientId);
             if (leavingIdx >= 0)
             {
-                bool wasCurrent = (leavingIdx == _currentTurnIdx);
                 _turnOrder.RemoveAt(leavingIdx);
                 if (_turnOrder.Count == 0)
                 {
                     _currentTurnIdx = 0;
-                    _turnEndAbs     = 0f;
                 }
                 else
                 {
                     if (leavingIdx < _currentTurnIdx) _currentTurnIdx--;
                     if (_currentTurnIdx >= _turnOrder.Count) _currentTurnIdx = 0;
-                    if (wasCurrent)
-                    {
-                        // Fresh clock for the new active player so they
-                        // get a full 10s, not whatever was left on the
-                        // departed player's countdown.
-                        _turnEndAbs = Time.time + TurnSeconds;
-                    }
+                    // The reindexed slot now points at the next thrower; with
+                    // no per-turn clock there's nothing else to reset here.
                 }
             }
 
@@ -667,15 +647,6 @@ namespace MyPuckMod
                 // without scoring.
                 TickMissPops(now);
 
-                // PvP shot-clock expiry — the active player didn't throw
-                // in time, so that shot is FORFEITED (counts toward their
-                // total) and the turn rolls over.  Forfeiting on timeout
-                // is what guarantees the round always reaches the
-                // all-players-done end state instead of stalling on an
-                // afk thrower.
-                if (IsTurnBasedRound && now >= _turnEndAbs)
-                    ForfeitActiveTurnShot(now);
-
                 // End condition: every player has used all their shots.
                 // Arm a short drain window first so a still-rolling final
                 // puck can reach a zone and score before we tally.
@@ -722,35 +693,12 @@ namespace MyPuckMod
                 if (_players.TryGetValue(_turnOrder[_currentTurnIdx], out var e)
                     && e.Shots < ShotsPerPlayer)
                 {
-                    _turnEndAbs          = now + TurnSeconds;
                     _nextHudBroadcastAbs = 0f;
                     return;
                 }
             }
             // Everyone's out of shots — let the round-end drain handle it.
             _nextHudBroadcastAbs = 0f;
-        }
-
-        // PvP shot-clock timeout: the active player didn't throw, so burn
-        // one of their shots (forfeit) and advance.  Keeps the round
-        // progressing toward the all-done end state even if a player
-        // stands idle on their turn.
-        private static void ForfeitActiveTurnShot(float now)
-        {
-            if (_turnOrder.Count > 0
-                && _players.TryGetValue(_turnOrder[_currentTurnIdx], out var e)
-                && e.Shots < ShotsPerPlayer)
-            {
-                e.Shots++;
-                Debug.Log("[OWP] SkeeballDuel — " + e.Name + " ran out the shot clock; shot "
-                          + e.Shots + "/" + ShotsPerPlayer + " forfeited.");
-                AdvanceTurn(now);
-                return;
-            }
-            // Active slot has no shots left to burn — everyone's done and
-            // the end-of-round drain is running.  Push the clock out so
-            // this timeout doesn't re-fire every frame during the drain.
-            _turnEndAbs = now + TurnSeconds;
         }
 
         // True once every participant has used all ShotsPerPlayer shots.
@@ -989,7 +937,6 @@ namespace MyPuckMod
             _shotMiss.Clear();
             _turnOrder.Clear();
             _currentTurnIdx       = 0;
-            _turnEndAbs           = 0f;
             _mode                 = SkeeballGameMode.Balls9; // default for the next round's chat-cmd path
             _state                = GlobalState.Idle;
             _drainUntilAbs        = 0f;
@@ -1128,8 +1075,6 @@ namespace MyPuckMod
             // Match the darts + curling ending label so all three games'
             // results banner reads identically: "FINAL · Xs".
             int endingSecs = ending ? Mathf.CeilToInt(Mathf.Max(0f, _resultsEndAbs - now)) : 0;
-            int turnSecs   = (!ending && IsTurnBasedRound)
-                ? Mathf.CeilToInt(Mathf.Max(0f, _turnEndAbs - now)) : 0;
 
             foreach (var entry in _players.Values)
             {
@@ -1145,9 +1090,7 @@ namespace MyPuckMod
                 else
                 {
                     int shotsLeft = Mathf.Max(0, ShotsPerPlayer - entry.Shots);
-                    timeText = IsTurnBasedRound
-                        ? shotsLeft + " left · " + turnSecs + "s"
-                        : shotsLeft + " shots left";
+                    timeText = shotsLeft + " shots left";
                 }
                 // 0xFF "none" during the results linger so the leave-game
                 // prompt doesn't pop over the FINAL banner — the round

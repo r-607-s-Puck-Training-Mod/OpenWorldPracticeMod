@@ -59,10 +59,13 @@ namespace MyPuckMod
         // hand-tuned to 3.75m to match the on-screen target.
         public const float HouseRadius          = 3.75f;
         public const float ScoringEpsilon       = 0.05f;
-        // Settle thresholds — stone is "at rest" once linear < 0.05 m/s
-        // and angular < 0.1 rad/s for SettleHoldSec continuous.
-        public const float SettleLinearSpeed    = 0.05f;
-        public const float SettleAngularSpeed   = 0.1f;
+        // Settle thresholds — stone is "at rest" once linear < 0.1 m/s
+        // and angular < 0.2 rad/s for SettleHoldSec continuous.  Raised from
+        // 0.05 / 0.1 so a stone that's crept to a near-stop counts as stopped
+        // promptly instead of stalling the turn while it micro-drifts toward
+        // the old, tighter threshold.
+        public const float SettleLinearSpeed    = 0.1f;
+        public const float SettleAngularSpeed   = 0.2f;
         public const float SettleHoldSec        = 0.5f;
         // Force-settle backstop: if pucks haven't all reached rest
         // within this many seconds of the last release, score anyway.
@@ -672,10 +675,13 @@ namespace MyPuckMod
                 {
                     if (idx < _throwOrderIdx) _throwOrderIdx--;
                     if (_throwOrderIdx >= _throwOrder.Count) _throwOrderIdx = 0;
-                    // If the leaver was mid-throw, advance to the next
-                    // player and spawn them a fresh stone.
+                    // If the leaver was mid-throw, drop their un-released
+                    // stone so they can't keep shooting it after leaving,
+                    // then advance to the next player (who gets a fresh
+                    // stone on the next tick).
                     if (wasCurrent && _state == GlobalState.Running)
                     {
+                        DespawnActiveStoneIfUnreleased();
                         AdvanceThrower();
                     }
                 }
@@ -1059,6 +1065,28 @@ namespace MyPuckMod
                 }
                 EmitStoneLabel(stone);
             }
+        }
+
+        // Drop the active thrower's stone if it hasn't been released yet —
+        // used when the current thrower leaves so their un-thrown stone
+        // doesn't linger at the stand still shootable by them.  An already-
+        // released stone is away on the sheet and is left as a completed
+        // throw.  Clears it from every per-stone map (mirrors the other
+        // despawn sites) so cleanup / scoring / labels don't trip on it.
+        private static void DespawnActiveStoneIfUnreleased()
+        {
+            if (_activeStone == null) return;
+            var extras = _activeStone.GetComponent<PuckExtras>();
+            if (extras != null && extras.Released) return;  // already thrown — leave it
+            Puck stone = _activeStone;
+            _activeStone = null;
+            _roundPucks.Remove(stone);
+            _stoneThrower.Remove(stone);
+            _stoneRestStartAbs.Remove(stone);
+            _stoneLabelText.Remove(stone);
+            try { TryDespawnPuck(stone); }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] CurlingDuel leaver-stone despawn failed: " + ex.Message); }
         }
 
         private static void AdvanceThrower()
