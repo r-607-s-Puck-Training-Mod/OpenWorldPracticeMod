@@ -434,6 +434,9 @@ CTRL+CapsLock - Teleport to Spawn Point
                     if (spawned)
                     {
                         feedback = "Puck spawned";   // same text whether or not over-stick is set
+                        // Spawning a puck counts as interacting — re-arm the
+                        // idle-puck nudge so it doesn't fire right after.
+                        Net.IdleSpawnPrompt.NoteTouch(clientId);
                         // If this player has an active target session, count
                         // the manual spawn toward their session puck-spawn tally
                         // so the end-of-session report reflects total activity.

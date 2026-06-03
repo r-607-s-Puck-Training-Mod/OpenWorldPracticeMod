@@ -53,9 +53,12 @@ namespace MyPuckMod
 
             // Bundle loads in Awake but the AssetBundle.LoadAsset calls can
             // race scene load on slower machines.  Retry briefly.
+            // platformnc is OPTIONAL (non-collision gate-top dressing, client
+            // only) — deliberately left out of this wait so a bundle that
+            // ships without it doesn't stall the spawn for the full 30 s.
             float deadline = Time.unscaledTime + 30f;
             while (Time.unscaledTime < deadline
-                   && (platformPrefab == null || platformNCPrefab == null
+                   && (platformPrefab == null
                        || platformsPrefab == null || platformTPrefab == null))
             {
                 yield return new WaitForSeconds(0.25f);
@@ -76,12 +79,22 @@ namespace MyPuckMod
 
         void SpawnOpenWorld()
         {
-            if (platformPrefab == null || platformNCPrefab == null
-                || platformsPrefab == null || platformTPrefab == null)
+            // Only the three load-bearing prefabs are required (platform =
+            // playable geometry + colliders, platforms = snow, platformt =
+            // trees).  platformnc is non-collision dressing — if a bundle
+            // ships without it the world still spawns, just minus the gate
+            // tops, instead of dumping everyone back in the vanilla rink.
+            if (platformPrefab == null || platformsPrefab == null || platformTPrefab == null)
             {
-                Debug.LogError("One or more platform prefabs are null!");
+                Debug.LogError("One or more REQUIRED platform prefabs are null "
+                               + "(platform / platforms / platformt)!");
                 return;
             }
+            if (platformNCPrefab == null)
+                Debug.LogWarning("[OWP] platformnc absent from bundle — spawning open world "
+                                 + "without it.  Gate-top dressing will be missing AND skeeball "
+                                 + "scoring zones won't spawn (skeeball can't score). Re-export "
+                                 + "the bundle WITH platformnc to restore them.");
 
             // Network precision expansion has to be live BEFORE any networked
             // object teleports past the ~50 m wrap-around point.
@@ -1320,10 +1333,11 @@ namespace MyPuckMod
                 return;
             }
 
-            if (platformPrefab == null || platformNCPrefab == null
-                || platformsPrefab == null || platformTPrefab == null)
+            // platformnc optional here too — SpawnClientSideObject(null) is a
+            // no-op, and the theatre/speaker attach helpers skip a null root.
+            if (platformPrefab == null || platformsPrefab == null || platformTPrefab == null)
             {
-                Debug.LogWarning("[OWP] Client cannot apply open world — prefabs not loaded yet.");
+                Debug.LogWarning("[OWP] Client cannot apply open world — required prefabs not loaded yet.");
                 return;
             }
 

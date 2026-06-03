@@ -956,6 +956,8 @@ namespace MyPuckMod.Net
                 catch (Exception ex) { Debug.LogWarning("[OWP] SkeeballDuel.OnClientDisconnect threw: " + ex.Message); }
                 try { MyPuckMod.Lobby.ActivityLobby.OnClientDisconnect(clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] ActivityLobby.OnClientDisconnect threw: " + ex.Message); }
+                try { IdleSpawnPrompt.OnClientDisconnect(clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] IdleSpawnPrompt.OnClientDisconnect threw: " + ex.Message); }
             }
 
             // Only deactivate when the LOCAL client is the one disconnecting.
@@ -1681,7 +1683,7 @@ namespace MyPuckMod.Net
         // ActivityHud writes happen on the main thread (CMM callbacks
         // arrive on a network thread).  Kind distinguishes the three
         // wire formats: end, begin (countdown), score-display.
-        public enum ActivityKind : byte { End = 0, Begin = 1, ScoreDisplay = 2, Warning = 3, WarningClear = 4, RespawnTip = 5 }
+        public enum ActivityKind : byte { End = 0, Begin = 1, ScoreDisplay = 2, Warning = 3, WarningClear = 4, RespawnTip = 5, IdleSpawnPrompt = 6 }
         public struct PendingActivity
         {
             public ActivityKind Kind;
@@ -1745,6 +1747,19 @@ namespace MyPuckMod.Net
                         Kind            = ActivityKind.RespawnTip,
                         DurationSeconds = tipSeconds,
                         ParticipantKind = tipKind,
+                    });
+                    return;
+                }
+                if (kindByte == 6)
+                {
+                    // Idle spawn-puck nudge: float seconds (display window).
+                    // No other payload — the client resolves the spawn-key
+                    // text + the local opt-out itself.
+                    reader.ReadValueSafe(out float idleSeconds);
+                    PendingActivities.Enqueue(new PendingActivity
+                    {
+                        Kind            = ActivityKind.IdleSpawnPrompt,
+                        DurationSeconds = idleSeconds,
                     });
                     return;
                 }
@@ -1826,6 +1841,11 @@ namespace MyPuckMod.Net
             UI.OWPUI.Instance?.ShowRespawnTip(participantKind, seconds);
         }
 
+        internal static void ApplyIdleSpawnPromptLocally(float seconds)
+        {
+            UI.OWPUI.Instance?.ShowIdleSpawnPrompt(seconds);
+        }
+
         // Per-client throttle for the respawn-puck start tip.  Solo target
         // practice re-issues a Begin (and would re-announce the tip) for
         // every fresh target, so dedupe rapid solo repeats; lobby minigames
@@ -1884,6 +1904,47 @@ namespace MyPuckMod.Net
             catch (Exception ex)
             {
                 Debug.LogWarning("[OWP] SendRespawnTipToClient failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Server → owning client: show the idle "press X to spawn a puck"
+        /// nudge (with a client-side "don't show again" opt-out checkbox).
+        /// Pushed by <see cref="IdleSpawnPrompt"/> after a player goes idle.
+        /// Host short-circuits to the local popup.
+        /// </summary>
+        public static void Server_AnnounceIdleSpawnPrompt(ulong clientId, float seconds = 10f)
+        {
+            if (!NetworkRoles.IsServer) return;
+            SendIdleSpawnPromptToClient(clientId, seconds);
+        }
+
+        private static void SendIdleSpawnPromptToClient(ulong clientId, float seconds)
+        {
+            var nmSelf = NetworkManager.Singleton;
+            if (nmSelf != null && nmSelf.IsHost && clientId == nmSelf.LocalClientId)
+            {
+                ApplyIdleSpawnPromptLocally(seconds);
+                return;
+            }
+
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+
+            try
+            {
+                // 1 (kind=6) + 4 (seconds) bytes.
+                var writer = new FastBufferWriter(1 + 4, Allocator.Temp, 64);
+                try
+                {
+                    writer.WriteValueSafe((byte)6);
+                    writer.WriteValueSafe(seconds);
+                    cmm.SendNamedMessage(CMM_ACTIVITY, clientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] SendIdleSpawnPromptToClient failed: " + ex.Message);
             }
         }
 

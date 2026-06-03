@@ -7,7 +7,10 @@ namespace MyPuckMod
 {
     /// <summary>
     /// Server-authoritative curling duel — 1 to 4 players, 4 throws per
-    /// player, scoring based on stones inside the house at end-of-round.
+    /// player total, split into scored ROUNDS (see "Format selection"
+    /// below).  Each round every participant throws their per-round rock
+    /// allotment, the house is scored (closest-rock rule), points are
+    /// banked, and the sheet is swept clear for the next round.
     ///
     /// Lifecycle mirrors <see cref="SkeeballDuel"/>:
     ///   Start → Running (interleaved throws) → Settling (waiting for
@@ -37,11 +40,18 @@ namespace MyPuckMod
     /// owner registry, so scoring + invalid-touch resolve ownership
     /// through that local map instead.
     ///
-    /// Format selection:
-    ///   1 player → solo practice, no win/loss.
-    ///   2 players → 1v1, A B A B A B A B.
-    ///   3 players → FFA, A B C A B C A B C A B C.
-    ///   4 players → 2v2, team-alternating A1 B1 A2 B2 …
+    /// Format selection (rocks/round × rounds always = 4 throws each):
+    ///   1 player → solo practice, no win/loss.  4 rocks, 1 round.
+    ///   2 players → 1v1, single 4-rock end (A B A B A B A B), scored once.
+    ///   3 players → FFA, 2 rocks/round × 2 rounds (A B C A B C per round).
+    ///   4 players → 2v2, 1 rock/round × 4 rounds (A1 B1 A2 B2 per round).
+    ///
+    /// In 4p Teams each participant's vanilla hockey team is permanently
+    /// reassigned (first two → Blue, last two → Red) so jerseys colour-match
+    /// their rocks (not reverted at teardown), and the HUD shows the two
+    /// SIDE totals (BLUE / RED) rather than individual names.  Duel rocks
+    /// are made distinct blue/red via the curling-internal team without
+    /// touching real teams.
     /// </summary>
     public static class CurlingDuel
     {
@@ -59,13 +69,17 @@ namespace MyPuckMod
         // hand-tuned to 3.75m to match the on-screen target.
         public const float HouseRadius          = 3.75f;
         public const float ScoringEpsilon       = 0.05f;
-        // Settle thresholds — stone is "at rest" once linear < 0.1 m/s
-        // and angular < 0.2 rad/s for SettleHoldSec continuous.  Raised from
-        // 0.05 / 0.1 so a stone that's crept to a near-stop counts as stopped
-        // promptly instead of stalling the turn while it micro-drifts toward
-        // the old, tighter threshold.
-        public const float SettleLinearSpeed    = 0.1f;
-        public const float SettleAngularSpeed   = 0.2f;
+        // Settle thresholds — stone is "treated as at rest" once linear
+        // < 0.25 m/s and angular < 0.5 rad/s for SettleHoldSec continuous.
+        // IMPORTANT: this is a DETECTION threshold only — we never touch the
+        // stone's velocity, so it keeps gliding on natural friction and comes
+        // to a real stop on its own.  We just stop WAITING on it sooner so the
+        // turn (and end-of-round scoring) advances instead of stalling while a
+        // stone micro-creeps to a dead halt.  Raised from 0.1 / 0.2 (per
+        // request: "treat them as stopped sooner at 0.25 speed — don't ever
+        // freeze or stop them").
+        public const float SettleLinearSpeed    = 0.25f;
+        public const float SettleAngularSpeed   = 0.5f;
         public const float SettleHoldSec        = 0.5f;
         // Force-settle backstop: if pucks haven't all reached rest
         // within this many seconds of the last release, score anyway.
@@ -199,9 +213,31 @@ namespace MyPuckMod
             return sum / 4f;
         }
 
+        // Between-round pause: stones from the just-finished round linger
+        // on the sheet (so players see the result + where rocks landed)
+        // before the sheet is swept clear and the next round's first
+        // thrower is spawned.  Only used by multi-round formats
+        // (FFA = 2 rounds, Teams = 4 rounds); Duel/Solo are single-end.
+        public const float RoundBreakSec = 4f;
+
         // ── State ───────────────────────────────────────────────────────
-        private enum GlobalState { Idle, Running, Settling, Ending }
+        private enum GlobalState { Idle, Running, Settling, RoundBreak, Ending }
         private static GlobalState _state = GlobalState.Idle;
+
+        // Round structure.  A "round" is one pass where every participant
+        // throws <see cref="_rocksPerRound"/> rocks; the house is then
+        // scored, points banked, and (for multi-round formats) the sheet
+        // swept clear for the next round.  Derived per-format in Start so
+        // total throws always equals <see cref="ThrowsPerPlayer"/>:
+        //   Solo / Duel → 4 rocks/round × 1 round  (single traditional end)
+        //   FFA         → 2 rocks/round × 2 rounds
+        //   Teams       → 1 rock/round  × 4 rounds
+        private static int _rocksPerRound = ThrowsPerPlayer;
+        private static int _totalRounds   = 1;
+        private static int _roundNumber   = 1;   // 1-based; the round in progress
+        // HUD-ready one-liner for the round that just finished ("BLUE +2",
+        // "Alice +1", "BLANK END") — shown during the RoundBreak linger.
+        private static string _lastRoundResultText;
 
         /// Format of the CURRENT round.  Solo (1) skips win/loss
         /// framing; FFA/Duel/Teams drive different turn rotation +
@@ -224,7 +260,12 @@ namespace MyPuckMod
             // all participants at the same stand before this cache
             // existed).
             public Vector3 StandPos;
-            public int    ThrowsRemaining;
+            public int    ThrowsRemaining;   // total rocks left across the whole game
+            // Rocks left in the CURRENT round.  Reset to _rocksPerRound at
+            // the start of every round; the round ends once every
+            // participant's RoundThrowsRemaining hits 0.  Gates the throw
+            // rotation (ThrowsRemaining is now just a redundant total).
+            public int    RoundThrowsRemaining;
             public int    LastEndScore;      // points scored in the most recent end
             public int    CumulativeScore;   // sum across ends (currently single-end)
             // 2-second HUD flash window for invalid-touch events on this
@@ -338,7 +379,12 @@ namespace MyPuckMod
             {
                 if (!_players.TryGetValue(_memberOrder[i], out var e)) continue;
                 names.Add(e.Name);
-                parts.Add(e.Name + " " + (e.CumulativeScore + e.LastEndScore));
+                // CumulativeScore already includes every banked round (EndRound
+                // adds LastEndScore into it); LastEndScore lingers as the last
+                // round's delta until the next round zeroes it, so adding it
+                // here would double-count the most recent round during the
+                // RoundBreak / final Ending windows.
+                parts.Add(e.Name + " " + e.CumulativeScore);
             }
             scoreText = string.Join(" · ", parts);
             return true;
@@ -436,6 +482,19 @@ namespace MyPuckMod
                 default: _format = Format.Teams; break;
             }
 
+            // Derive the round shape from the format.  Always sums to
+            // ThrowsPerPlayer total rocks; more players ⇒ fewer rocks per
+            // round (so a round isn't a 16-throw slog) ⇒ more scored rounds.
+            switch (_format)
+            {
+                case Format.FFA:   _rocksPerRound = 2; break;   // 3p → 2 rounds
+                case Format.Teams: _rocksPerRound = 1; break;   // 4p → 4 rounds
+                default:           _rocksPerRound = ThrowsPerPlayer; break; // solo/duel → single end
+            }
+            _totalRounds = Mathf.Max(1, ThrowsPerPlayer / _rocksPerRound);
+            _roundNumber = 1;
+            _lastRoundResultText = null;
+
             // Snapshot StandPos on each entry — idx-based assignment
             // across LobbySpots so all four players land at distinct
             // pre-spaced positions, matching darts and skeeball.
@@ -446,6 +505,20 @@ namespace MyPuckMod
             AssignStands();
 
             BuildThrowOrder();
+
+            // Seed each participant's per-round rock count for round 1.
+            foreach (var e in _players.Values) e.RoundThrowsRemaining = _rocksPerRound;
+
+            // Reassign vanilla hockey teams so jerseys colour-match rocks —
+            // only in the 4-player Teams (2v2) format, where the HUD also
+            // collapses to side totals.  Duel rocks are already made
+            // distinct blue/red via the curling-internal team in
+            // ResolveStoneColorForThrower without touching the players'
+            // real teams; FFA/Solo have no two-sided split.  Done BEFORE
+            // the teleport below so any respawn the team flip triggers is
+            // immediately corrected by the stand teleport.
+            if (_format == Format.Teams)
+                AssignVanillaTeamsForCurling();
 
             // (Removed SnapshotAndForceScales.)  The previous design
             // switched every participant to a Custom preset so newly-
@@ -508,9 +581,15 @@ namespace MyPuckMod
 
             try { OpenWorldNetworkSync.SetActivityActive(LobbyKind.CurlingDuel, true); } catch { }
 
-            string opener = _players.Count == 1
-                ? "Curling practice. 4 throws — see how close you can land them."
-                : "Curling started. " + ThrowsPerPlayer + " throws each.";
+            string opener;
+            if (_format == Format.Solo)
+                opener = "Curling practice. 4 throws — see how close you can land them.";
+            else if (_totalRounds > 1)
+                opener = "Curling started. " + _totalRounds + " rounds · "
+                         + _rocksPerRound + (_rocksPerRound == 1 ? " rock" : " rocks")
+                         + " each per round · closest scores.";
+            else
+                opener = "Curling started. " + ThrowsPerPlayer + " rocks each, one end.";
             Announce(opener);
             BroadcastHud(Time.time);
 
@@ -598,6 +677,7 @@ namespace MyPuckMod
             _stoneLabelText.Remove(old);
             _activeStone = null;
             entry.ThrowsRemaining++;
+            entry.RoundThrowsRemaining++;
             try { TryDespawnPuck(old); }
             catch (System.Exception ex)
             { Debug.LogWarning("[OWP] CurlingDuel do-over despawn failed: " + ex.Message); }
@@ -762,6 +842,14 @@ namespace MyPuckMod
                 return;
             }
 
+            if (_state == GlobalState.RoundBreak)
+            {
+                // Linger on the scored sheet, then sweep clear + next round.
+                if (now >= _resultsEndAbs) { StartNextRound(); return; }
+                BroadcastHudThrottled(now);
+                return;
+            }
+
             if (_state == GlobalState.Ending)
             {
                 if (now >= _resultsEndAbs) { FinalizeDuel(); return; }
@@ -789,6 +877,13 @@ namespace MyPuckMod
             // (stick grazing the stone for a few frames as it leaves
             // the queue).
             if (now - extras.ReleasedAtAbs < ReleaseGraceSec) return;
+            // Only a participant's stick invalidates a stone.  Released
+            // stones are locked stick-untouchable for everyone (see
+            // PuckPlayerCollisionLock), so a bystander shouldn't reach
+            // this path at all — but if one ever does, a non-participant
+            // brush must NOT kill the thrower's rock (that would be a
+            // free grief).  Bystanders have zero effect on the round.
+            if (!IsParticipant(stickPlayerId)) return;
 
             extras.Invalid = true;
 
@@ -1025,7 +1120,11 @@ namespace MyPuckMod
             float dist = XZDistanceToHouseCenter(stone.Rigidbody.position);
             bool  inHouse = dist <= HouseRadius;
             Color c = inHouse ? new Color(0.40f, 1f, 0.55f) : new Color(1f, 0.85f, 0.35f);
-            string text = name + " · " + dist.ToString("0.0") + "m";
+            // Teams hides names (rocks are already team-coloured) — the
+            // label is just the distance; other formats keep the thrower.
+            string text = (_format == Format.Teams)
+                ? dist.ToString("0.0") + "m"
+                : name + " · " + dist.ToString("0.0") + "m";
             // Skip the resend when nothing visible changed: the client-side
             // label already follows the rock's transform every frame, so only
             // a change in the distance text / colour needs a network update.
@@ -1100,16 +1199,16 @@ namespace MyPuckMod
             _activeStone = null;
             _activeStoneSettleStartAbs = 0f;
 
-            // Find the next player with throws remaining.  After at most
-            // _throwOrder.Count steps, either we land on someone with
-            // throws left or we conclude everyone's empty.
+            // Find the next player with a rock left THIS ROUND.  After at
+            // most _throwOrder.Count steps, either we land on someone with
+            // a rock left or we conclude the round is done.
             int attempts = 0;
             while (attempts <= _throwOrder.Count)
             {
                 _throwOrderIdx = (_throwOrderIdx + 1) % Mathf.Max(1, _throwOrder.Count);
                 if (_throwOrder.Count == 0) break;
                 ulong nextId = _throwOrder[_throwOrderIdx];
-                if (_players.TryGetValue(nextId, out var e) && e.ThrowsRemaining > 0)
+                if (_players.TryGetValue(nextId, out var e) && e.RoundThrowsRemaining > 0)
                 {
                     // Force HUD push so the new turn indicator lands the
                     // same tick.
@@ -1119,8 +1218,8 @@ namespace MyPuckMod
                 attempts++;
             }
 
-            // Nobody has throws remaining — enter the settle window
-            // before scoring.
+            // Everyone's thrown their rocks for this round — enter the
+            // settle window before scoring it.
             EnterSettleWindow();
         }
 
@@ -1167,11 +1266,11 @@ namespace MyPuckMod
             if (_throwOrder.Count == 0) return;
             ulong activeId = _throwOrder[_throwOrderIdx];
             if (!_players.TryGetValue(activeId, out var entry)) return;
-            if (entry.ThrowsRemaining <= 0)
+            if (entry.RoundThrowsRemaining <= 0)
             {
-                // Out-of-throws on a spawn request — advance to find
-                // someone with throws left (or settle if everyone's
-                // empty).
+                // Out-of-rocks-this-round on a spawn request — advance to
+                // find someone who still has a rock this round (or end the
+                // round if everyone's thrown their allotment).
                 AdvanceThrower();
                 return;
             }
@@ -1255,6 +1354,7 @@ namespace MyPuckMod
             _stoneThrower[stone]       = activeId;
 
             entry.ThrowsRemaining--;
+            entry.RoundThrowsRemaining--;
             _nextHudBroadcastAbs = 0f;
         }
 
@@ -1398,6 +1498,66 @@ namespace MyPuckMod
                 rb.linearVelocity = Vector3.zero;
                 rb.angularVelocity = Vector3.zero;
             }
+        }
+
+        // ── Internals: vanilla team reassignment ────────────────────────
+
+        /// <summary>
+        /// Force each participant's vanilla hockey team to match their
+        /// curling-internal Team (0 → Blue, 1 → Red) so jerseys and rocks
+        /// share a colour.  The flip is permanent — it is NOT reverted at
+        /// teardown.  Uses the reflective
+        /// Player.Server_SetGameState(phase?, team?, role?, delay?) entry
+        /// point, passing ONLY the team so phase + role are left untouched
+        /// (no forced respawn).  Server-only.
+        /// </summary>
+        private static void AssignVanillaTeamsForCurling()
+        {
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) return;
+            for (int i = 0; i < _memberOrder.Count; i++)
+            {
+                ulong id = _memberOrder[i];
+                if (!_players.TryGetValue(id, out var entry)) continue;
+                Player p = pm.GetPlayerByClientId(id);
+                if (p == null) continue;
+                PlayerTeam desired = entry.Team == 0 ? PlayerTeam.Blue : PlayerTeam.Red;
+                if (p.Team == desired) continue;
+                TrySetPlayerTeam(p, desired);
+            }
+        }
+
+        // Reflectively invoke Player.Server_SetGameState with only the team
+        // slot filled (the other three nullable args left null).  Looked up
+        // by name + 4-arg arity rather than exact parameter types so the
+        // call survives a Puck build that re-shapes the PlayerPhase /
+        // PlayerRole enums — same defensive style as the Server_Teleport
+        // calls elsewhere in the file.
+        private static System.Reflection.MethodInfo _setGameStateMi;
+        private static bool _setGameStateResolved;
+        private static void TrySetPlayerTeam(Player p, PlayerTeam team)
+        {
+            if (p == null) return;
+            try
+            {
+                if (!_setGameStateResolved)
+                {
+                    _setGameStateResolved = true;
+                    foreach (var m in p.GetType().GetMethods())
+                    {
+                        if (m.Name == "Server_SetGameState" && m.GetParameters().Length == 4)
+                        { _setGameStateMi = m; break; }
+                    }
+                    if (_setGameStateMi == null)
+                        Debug.LogWarning("[OWP] CurlingDuel: Player.Server_SetGameState(4 args) "
+                                         + "not found — team colour-coordination disabled.");
+                }
+                // Boxed PlayerTeam satisfies the Nullable<PlayerTeam> slot;
+                // null leaves phase/role/delay unset so nothing else changes.
+                _setGameStateMi?.Invoke(p, new object[] { null, team, null, null });
+            }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] CurlingDuel team set failed: " + ex.Message); }
         }
 
         // ── Internals: per-stone tick (release, spin, sweep) ────────────
@@ -1582,6 +1742,15 @@ namespace MyPuckMod
             foreach (var pl in pm.GetPlayers())
             {
                 if (pl == null || pl.Stick == null) continue;
+                // Only the round's participants may sweep.  Sweep is a
+                // direct per-frame velocity nudge — it bypasses the
+                // collision system entirely (unlike a body/stick TOUCH,
+                // which PuckPlayerCollisionLock blocks once a stone leaves
+                // the queue), so without this gate ANY bystander on the
+                // rink could brush a released stone and skew the throw.
+                // The team/past-tee rules below further restrict WHICH
+                // participant may sweep WHEN.
+                if (!IsParticipant(pl.OwnerClientId)) continue;
                 var stickRb = pl.Stick.Rigidbody;
                 if (stickRb == null) continue;
                 // Sample the BLADE point velocity relative to the body —
@@ -1734,12 +1903,100 @@ namespace MyPuckMod
             float now = Time.time;
             ComputeScoresIntoEntries(out int teamAPoints, out int teamBPoints, out string topLabel);
 
-            // Bake into cumulative + last-end on each entry.  ComputeScores
-            // already filled LastEndScore.
+            // Bank this round's points into the running totals.  ComputeScores
+            // already filled LastEndScore for the round just played.
             foreach (var e in _players.Values)
                 e.CumulativeScore += e.LastEndScore;
 
-            // Result announcement
+            // One-liner describing what THIS round scored — drives both the
+            // chat note and the RoundBreak HUD banner.
+            _lastRoundResultText = BuildRoundResultText(teamAPoints, teamBPoints);
+
+            bool finalRound = _roundNumber >= _totalRounds;
+
+            if (!finalRound)
+            {
+                // Multi-round formats (FFA / Teams): announce the round
+                // result, then linger on the scored sheet so players see
+                // where rocks landed before it's swept clear for the next
+                // round (StartNextRound, fired from the RoundBreak tick).
+                Announce("Round " + _roundNumber + "/" + _totalRounds + ": " + _lastRoundResultText);
+                _state               = GlobalState.RoundBreak;
+                _resultsEndAbs       = now + RoundBreakSec;
+                _nextHudBroadcastAbs = 0f;
+                return;
+            }
+
+            // Final round (or single-end Solo/Duel) — full results, then
+            // the standard Ending linger before teardown.
+            AnnounceFinalResults();
+            _state               = GlobalState.Ending;
+            _resultsEndAbs       = now + ResultsLingerSec;
+            _nextHudBroadcastAbs = 0f;
+        }
+
+        /// <summary>
+        /// Sweep the sheet and kick off the next round: despawn every stone
+        /// from the round just scored, reset each participant's per-round
+        /// rock count, restart the throw rotation, and spawn the first
+        /// thrower's stone.  Fired from the RoundBreak tick once the result
+        /// linger elapses.  Only reached by multi-round formats.
+        /// </summary>
+        private static void StartNextRound()
+        {
+            CleanupRoundPucks();          // despawns + clears the per-stone maps
+            _lastSweepLogAbs.Clear();
+            try { PuckPlayerCollisionLock.ClearForKind(LobbyKind.CurlingDuel); } catch { }
+
+            _roundNumber++;
+            foreach (var e in _players.Values)
+            {
+                e.RoundThrowsRemaining = _rocksPerRound;
+                e.LastEndScore         = 0;
+            }
+
+            _throwOrderIdx             = 0;
+            _activeStone               = null;
+            _activeStoneSettleStartAbs = 0f;
+            _activeStoneSpawnedAtAbs   = 0f;
+            _lastShotInfo              = null;
+            _lastShotInfoUntilAbs      = 0f;
+            _advanceQueued             = false;
+            _advanceFellOff            = false;
+            _outOfAreaCancelAtAbs      = 0f;
+            _settleTimeoutAbs          = 0f;
+            _state                     = GlobalState.Running;
+
+            Announce("── Round " + _roundNumber + "/" + _totalRounds + " ──");
+            SpawnStoneForActiveThrower();
+            _nextHudBroadcastAbs = 0f;
+        }
+
+        // Plain-text summary of the round just scored (the HUD wraps it in
+        // colour).  Teams → "BLUE +2" / "RED +1" / "BLANK END"; FFA / Duel →
+        // the top scorer's "Name +X" (or "BLANK END" if nobody scored).
+        private static string BuildRoundResultText(int teamAPoints, int teamBPoints)
+        {
+            if (_format == Format.Teams)
+            {
+                if (teamAPoints == teamBPoints) return "BLANK END";
+                return teamAPoints > teamBPoints
+                    ? "BLUE +" + teamAPoints
+                    : "RED +"  + teamBPoints;
+            }
+            Entry top = null;
+            foreach (var e in _players.Values)
+                if (e.LastEndScore > 0 && (top == null || e.LastEndScore > top.LastEndScore)) top = e;
+            return top == null ? "BLANK END" : top.Name + " +" + top.LastEndScore;
+        }
+
+        /// <summary>
+        /// Game-over announcement (called once, after the final round).
+        /// Solo → in-house tally; Teams → cumulative blue-vs-red totals;
+        /// FFA / Duel → a ranked standings list.
+        /// </summary>
+        private static void AnnounceFinalResults()
+        {
             if (_format == Format.Solo)
             {
                 int inHouse = 0;
@@ -1762,24 +2019,34 @@ namespace MyPuckMod
             }
             else if (_format == Format.Teams)
             {
-                if (teamAPoints == teamBPoints)
-                    Announce("Curling end: BLANK END · 0pt each.");
+                GetTeamTotals(out int blue, out int red);
+                if (blue == red)
+                    Announce("Curling FINAL: TIE " + blue + "–" + red + ".");
                 else
-                    Announce("Curling end: " + topLabel + " scored " + Mathf.Max(teamAPoints, teamBPoints) + ".");
+                    Announce("Curling FINAL: " + (blue > red ? "BLUE" : "RED") + " wins "
+                             + Mathf.Max(blue, red) + "–" + Mathf.Min(blue, red) + ".");
             }
             else
             {
-                // FFA / Duel — each player their own team.
+                // FFA / Duel — ranked by cumulative score.
                 Announce("─── Curling Results ───");
                 var sorted = new List<Entry>(_players.Values);
                 sorted.Sort((a, b) => b.CumulativeScore.CompareTo(a.CumulativeScore));
                 for (int i = 0; i < sorted.Count; i++)
                     Announce((i + 1) + ". " + sorted[i].Name + ": " + sorted[i].CumulativeScore);
             }
+        }
 
-            _state               = GlobalState.Ending;
-            _resultsEndAbs       = now + ResultsLingerSec;
-            _nextHudBroadcastAbs = 0f;
+        // Sum cumulative points per side for the Teams format (Team 0 = Blue,
+        // Team 1 = Red).
+        private static void GetTeamTotals(out int blue, out int red)
+        {
+            blue = 0; red = 0;
+            foreach (var e in _players.Values)
+            {
+                if (e.Team == 0) blue += e.CumulativeScore;
+                else             red  += e.CumulativeScore;
+            }
         }
 
         // Apply real-curling scoring against _roundPucks.  Closest team
@@ -1956,6 +2223,9 @@ namespace MyPuckMod
             // races a re-Open).
             PuckPlayerCollisionLock.ClearForKind(LobbyKind.CurlingDuel);
 
+            // Vanilla team reassignment (4p Teams) is intentionally NOT
+            // reverted — the team flip persists past the round.
+
             // Snapshot the participant list BEFORE clearing _players —
             // we still need their client ids for the puck re-spawn
             // below, but we must clear _players FIRST so the
@@ -2008,6 +2278,10 @@ namespace MyPuckMod
             _lastShotInfoUntilAbs      = 0f;
             _advanceQueued             = false;
             _advanceFellOff            = false;
+            _rocksPerRound             = ThrowsPerPlayer;
+            _totalRounds               = 1;
+            _roundNumber               = 1;
+            _lastRoundResultText       = null;
         }
 
         private static void CleanupRoundPucks()
@@ -2164,9 +2438,13 @@ namespace MyPuckMod
                 // curling pairing).  Other formats fall back to the
                 // vanilla PlayerTeam so a Blue-team Duel player still
                 // throws blue stones.
-                if (_format == Format.Teams
+                if ((_format == Format.Teams || _format == Format.Duel)
                     && _players.TryGetValue(clientId, out var entry))
                 {
+                    // Head-to-head formats use the curling-internal team
+                    // (which the vanilla jersey was reassigned to match) so
+                    // the rock colour is deterministic and independent of
+                    // NetworkVariable replication timing on the team flip.
                     return entry.Team == 0 ? StoneColorBlue : StoneColorRed;
                 }
                 var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
@@ -2228,6 +2506,10 @@ namespace MyPuckMod
                     if (_throwOrder.Count > 0
                         && _players.TryGetValue(_throwOrder[_throwOrderIdx], out var active))
                     {
+                        // Multi-round formats count rounds; single-end
+                        // formats (Solo / Duel) count throws as before.
+                        if (_totalRounds > 1)
+                            return "Round " + _roundNumber + "/" + _totalRounds;
                         int n = ThrowsPerPlayer - active.ThrowsRemaining;
                         if (n <= 0) n = 1;
                         return "Throw " + n + "/" + ThrowsPerPlayer;
@@ -2235,6 +2517,8 @@ namespace MyPuckMod
                     return "—";
                 case GlobalState.Settling:
                     return "SETTLING";
+                case GlobalState.RoundBreak:
+                    return "ROUND " + _roundNumber + "/" + _totalRounds;
                 case GlobalState.Ending:
                     // "FINAL · Xs" matches the darts + skeeball ending
                     // label so the post-round HUD looks the same shape
@@ -2270,31 +2554,49 @@ namespace MyPuckMod
                 return "<color=#FF5252>INVALID — touched after release</color>";
 
             string others = JoinOtherScores(self);
+            string scoreTrail = string.IsNullOrEmpty(others) ? "" : " · " + others;
+
+            if (_state == GlobalState.RoundBreak)
+            {
+                // Between-round banner: what this round scored + running
+                // totals, while the scored sheet lingers on screen.
+                string res = string.IsNullOrEmpty(_lastRoundResultText) ? "" : " · " + _lastRoundResultText;
+                return "<color=#33FF66>ROUND " + _roundNumber + "/" + _totalRounds + res + "</color>" + scoreTrail;
+            }
 
             if (_state == GlobalState.Ending)
             {
-                // End-of-round verdict line.
+                // Game-over verdict line — based on CUMULATIVE totals across
+                // all rounds (not the final round alone).
                 if (_format == Format.Solo)
                     return "<color=#33FF66>PRACTICE COMPLETE</color>";
-                if (self.LastEndScore > 0 && IsLeader(self))
-                    return "<color=#33FF66>WIN! +" + self.LastEndScore + "</color>"
-                           + (string.IsNullOrEmpty(others) ? "" : " · " + others);
-                if (IsBlankEnd())
-                    return "<color=#FFD43B>BLANK END · 0pt each</color>"
-                           + (string.IsNullOrEmpty(others) ? "" : " · " + others);
-                // Red (not grey) for the loss line so the losing side
-                // is unmistakable — matches the darts ending palette.
-                return "<color=#FF5252>LOST</color>"
-                       + (string.IsNullOrEmpty(others) ? "" : " · " + others);
+
+                if (_format == Format.Teams)
+                {
+                    GetTeamTotals(out int blue, out int red);
+                    int mine   = self.Team == 0 ? blue : red;
+                    int theirs = self.Team == 0 ? red  : blue;
+                    if (mine >  theirs) return "<color=#33FF66>WIN!</color>"  + scoreTrail;
+                    if (mine == theirs) return "<color=#FFD43B>TIE</color>"   + scoreTrail;
+                    return "<color=#FF5252>LOST</color>" + scoreTrail;
+                }
+
+                // FFA / Duel — highest cumulative wins.
+                int top = 0;
+                foreach (var e in _players.Values) if (e.CumulativeScore > top) top = e.CumulativeScore;
+                if (top == 0)
+                    return "<color=#FFD43B>NO POINTS</color>" + scoreTrail;
+                if (self.CumulativeScore == top)
+                    return "<color=#33FF66>WIN! " + self.CumulativeScore + "pt</color>" + scoreTrail;
+                return "<color=#FF5252>LOST</color>" + scoreTrail;
             }
 
             if (_state == GlobalState.Settling)
-                return "<color=#FFD43B>SETTLING…</color>"
-                       + (string.IsNullOrEmpty(others) ? "" : " · " + others);
+                return "<color=#FFD43B>SETTLING…</color>" + scoreTrail;
 
             // Running — show the active thrower with their throw number.
             if (_throwOrder.Count == 0 || !_players.TryGetValue(_throwOrder[_throwOrderIdx], out var active))
-                return "Curling" + (string.IsNullOrEmpty(others) ? "" : " · " + others);
+                return "Curling" + scoreTrail;
 
             int n = ThrowsPerPlayer - active.ThrowsRemaining;
             if (n <= 0) n = 1;
@@ -2316,9 +2618,18 @@ namespace MyPuckMod
                 return between + label + " · " + stats;
             }
 
+            // Multi-round formats label the turn by round; single-end
+            // formats keep the throw counter.  Teams hides player names
+            // entirely — the active side reads as BLUE / RED.
+            string turnSuffix = _totalRounds > 1
+                ? "Round " + _roundNumber + "/" + _totalRounds
+                : (n + "/" + ThrowsPerPlayer);
+            string activeWho = (_format == Format.Teams)
+                ? (active.Team == 0 ? "BLUE" : "RED")
+                : active.Name;
             string multiLabel = yourTurn
-                ? "<color=#33FF66>YOUR THROW · " + n + "/" + ThrowsPerPlayer + "</color>"
-                : "<color=#FFD43B>" + active.Name + " throwing · " + n + "/" + ThrowsPerPlayer + "</color>";
+                ? "<color=#33FF66>YOUR THROW · " + turnSuffix + "</color>"
+                : "<color=#FFD43B>" + activeWho + " throwing · " + turnSuffix + "</color>";
             // Between-attempt info on top of the standard turn label
             // so the previous shot's result is still visible while the
             // next throw is being set up.
@@ -2358,6 +2669,13 @@ namespace MyPuckMod
         private static string JoinOtherScores(Entry viewer)
         {
             if (_players.Count <= 1) return "";
+            // Teams (4p) hides individual names per request — the score
+            // readout is the two side totals, summed across all rounds.
+            if (_format == Format.Teams)
+            {
+                GetTeamTotals(out int blue, out int red);
+                return "BLUE " + blue + "pt · RED " + red + "pt";
+            }
             var parts = new List<string>(_players.Count);
             foreach (var e in _players.Values)
             {
@@ -2367,20 +2685,6 @@ namespace MyPuckMod
                     parts.Add(e.Name + " " + e.CumulativeScore + "pt");
             }
             return string.Join(" · ", parts);
-        }
-
-        private static bool IsLeader(Entry self)
-        {
-            int top = int.MinValue;
-            foreach (var e in _players.Values)
-                if (e.CumulativeScore > top) top = e.CumulativeScore;
-            return self.CumulativeScore == top && top > 0;
-        }
-
-        private static bool IsBlankEnd()
-        {
-            foreach (var e in _players.Values) if (e.LastEndScore > 0) return false;
-            return true;
         }
 
         // ── Chat helpers ────────────────────────────────────────────────

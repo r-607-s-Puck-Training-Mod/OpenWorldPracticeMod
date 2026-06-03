@@ -31,6 +31,11 @@ namespace MyPuckMod.UI
         private UITK.VisualElement _lobbyPanel;     // expanded content panel
         private UITK.VisualElement _lobbyList;      // scrollview content host
         private bool               _lobbyPanelExpanded;
+        // Tracks whether the local player hosted any lobby on the LAST
+        // snapshot, so RefreshLobbyUI can fire a one-shot "you just became
+        // a host" action (auto-open F1 + expand the lobby panel) on the
+        // false→true edge rather than every snapshot while hosting.
+        private bool               _wasHostingAnyLobby;
 
         // Live-card dynamic labels, keyed by activity kind.  Populated by
         // BuildRunningActivityRow and updated IN PLACE by
@@ -117,6 +122,22 @@ namespace MyPuckMod.UI
         // Unscaled-time wallclock at which the tip auto-hides; 0 when hidden.
         private float              _respawnTipHideAtAbs;
 
+        // ── Idle-puck nudge (server-driven; "press [key] to spawn a puck"
+        //    shown after >10s with no puck touch, plus a "don't show again"
+        //    opt-out checkbox).  Distinct from the respawn-tip above: it's
+        //    INTERACTIVE (the checkbox is clickable when the cursor is free
+        //    — i.e. when F1 is open) and stays visible whether or not F1 is
+        //    open so the checkbox is reachable.  Opt-out persists locally in
+        //    PlayerPrefs, so the server's cheap, infrequent push is simply
+        //    ignored once the player ticks the box.
+        private UITK.VisualElement _idleSpawnPromptPanel;
+        private UITK.Label         _idleSpawnPromptStatus;
+        private UITK.Label         _idleSpawnPromptCheckMark;   // "✓" shown when opted out
+        private float              _idleSpawnPromptHideAtAbs;
+        private const string       IdleSpawnPromptOptOutKey = "OWP_HideIdleSpawnPrompt";
+        private static bool IdleSpawnPromptOptedOut
+            => PlayerPrefs.GetInt(IdleSpawnPromptOptOutKey, 0) == 1;
+
         // ── Invite-picker modal (host clicks INVITE → picks a player) ─
         // Reuses the existing duel-picker overlay (BuildDuelPickerRow
         // etc.) by routing through OpenLobbyInvitePicker.
@@ -127,6 +148,7 @@ namespace MyPuckMod.UI
             BuildQueuePromptPanel(root);
             BuildLeaveGamePanel(root);
             BuildRespawnTipPanel(root);
+            BuildIdleSpawnPromptPanel(root);
             BuildLobbySidePanel(root);
 
             // Subscribe to server snapshots — fires every time someone
@@ -410,6 +432,15 @@ namespace MyPuckMod.UI
             // Keep the ACTIVITIES tab pills in sync first — that runs
             // even when the side panel hasn't been built yet.
             SyncActivityRowsFromLobby();
+
+            // Auto-open when you START hosting.  Detect the false→true edge
+            // of "do I host any open lobby" off the fresh snapshot, then
+            // open F1 + expand the lobby panel so the host immediately sees
+            // their lobby (and the INVITE / INVITE ALL / LAUNCH controls) —
+            // even if they hosted with the menu closed (e.g. from the queue
+            // prompt or a chat command).  Runs on the main thread (snapshot
+            // drain) so the UI calls are safe.
+            MaybeAutoOpenOnBecomingHost();
 
             if (_lobbyList == null) return;
             _lobbyList.Clear();
@@ -1346,6 +1377,11 @@ namespace MyPuckMod.UI
 
             // Respawn-puck start tip — transient; auto-hide on its timer.
             TickRespawnTip();
+
+            // Idle-puck nudge — transient; auto-hide on its timer.  Stays up
+            // through an F1 open (unlike the respawn tip) so its checkbox is
+            // clickable while the cursor is free.
+            TickIdleSpawnPrompt();
         }
 
         /// <summary>
@@ -2068,6 +2104,155 @@ namespace MyPuckMod.UI
             return null;
         }
 
+        // ── Idle-puck nudge UI ───────────────────────────────────────────
+
+        private void BuildIdleSpawnPromptPanel(UITK.VisualElement root)
+        {
+            _idleSpawnPromptPanel = new UITK.VisualElement { name = "OWP_IdleSpawnPromptPanel" };
+            _idleSpawnPromptPanel.style.position = UITK.Position.Absolute;
+            _idleSpawnPromptPanel.style.left   = new UITK.Length(50, UITK.LengthUnit.Percent);
+            // Above the respawn tip (bottom: 290) so the two never overlap if
+            // both happen to be live (e.g. during solo target practice, which
+            // isn't a gated "activity").
+            _idleSpawnPromptPanel.style.bottom = 380;
+            _idleSpawnPromptPanel.style.translate = new UITK.StyleTranslate(
+                new UITK.Translate(new UITK.Length(-50, UITK.LengthUnit.Percent), 0));
+            _idleSpawnPromptPanel.style.width  = 360;
+            _idleSpawnPromptPanel.style.paddingLeft  = 14; _idleSpawnPromptPanel.style.paddingRight  = 14;
+            _idleSpawnPromptPanel.style.paddingTop   = 12; _idleSpawnPromptPanel.style.paddingBottom = 12;
+            _idleSpawnPromptPanel.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            _idleSpawnPromptPanel.style.borderTopLeftRadius = 10; _idleSpawnPromptPanel.style.borderTopRightRadius = 10;
+            _idleSpawnPromptPanel.style.borderBottomLeftRadius = 10; _idleSpawnPromptPanel.style.borderBottomRightRadius = 10;
+            SetBorderColor(_idleSpawnPromptPanel, Accent);
+            SetBorderWidth(_idleSpawnPromptPanel, 1f);
+            _idleSpawnPromptPanel.style.display = UITK.DisplayStyle.None;
+            // Interactive — the checkbox needs clicks (works whenever the
+            // cursor is free, i.e. while F1 is open).
+            _idleSpawnPromptPanel.pickingMode = UITK.PickingMode.Position;
+
+            var title = new UITK.Label("TIP");
+            title.style.fontSize = 11;
+            title.style.color = TextDim;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 3;
+            title.style.marginBottom = 4;
+            title.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(title);
+            _idleSpawnPromptPanel.Add(title);
+
+            _idleSpawnPromptStatus = new UITK.Label("Press [MMB] to spawn a puck");
+            _idleSpawnPromptStatus.style.fontSize = 13;
+            _idleSpawnPromptStatus.style.color = TextPrimary;
+            _idleSpawnPromptStatus.style.whiteSpace = UITK.WhiteSpace.Normal;
+            _idleSpawnPromptStatus.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            ForceUIFont(_idleSpawnPromptStatus);
+            _idleSpawnPromptPanel.Add(_idleSpawnPromptStatus);
+
+            // "Don't show this again" checkbox row.  Manual box + label
+            // (rather than a UITK Toggle) for styling consistency.  Clicking
+            // anywhere on the row toggles the opt-out and persists it.
+            var checkRow = new UITK.VisualElement();
+            checkRow.style.flexDirection = UITK.FlexDirection.Row;
+            checkRow.style.alignItems = UITK.Align.Center;
+            checkRow.style.justifyContent = UITK.Justify.Center;
+            checkRow.style.marginTop = 8;
+
+            var box = new UITK.VisualElement();
+            box.style.width = 16; box.style.height = 16;
+            box.style.marginRight = 8;
+            box.style.backgroundColor = new UITK.StyleColor(ButtonBg);
+            box.style.borderTopLeftRadius = 4; box.style.borderTopRightRadius = 4;
+            box.style.borderBottomLeftRadius = 4; box.style.borderBottomRightRadius = 4;
+            box.style.alignItems = UITK.Align.Center;
+            box.style.justifyContent = UITK.Justify.Center;
+            SetBorderColor(box, Accent);
+            SetBorderWidth(box, 1f);
+
+            _idleSpawnPromptCheckMark = new UITK.Label("✓");   // ✓
+            _idleSpawnPromptCheckMark.style.fontSize = 12;
+            _idleSpawnPromptCheckMark.style.color = Accent;
+            _idleSpawnPromptCheckMark.style.unityFontStyleAndWeight = FontStyle.Bold;
+            _idleSpawnPromptCheckMark.style.unityTextAlign = new UITK.StyleEnum<TextAnchor>(TextAnchor.MiddleCenter);
+            _idleSpawnPromptCheckMark.style.display = IdleSpawnPromptOptedOut
+                ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            ForceUIFont(_idleSpawnPromptCheckMark);
+            box.Add(_idleSpawnPromptCheckMark);
+            checkRow.Add(box);
+
+            var checkLabel = new UITK.Label("Don't show this again");
+            checkLabel.style.fontSize = 12;
+            checkLabel.style.color = TextMuted;
+            ForceUIFont(checkLabel);
+            checkRow.Add(checkLabel);
+
+            checkRow.RegisterCallback<UITK.PointerUpEvent>(_ => ToggleIdleSpawnPromptOptOut());
+            _idleSpawnPromptPanel.Add(checkRow);
+
+            root.Add(_idleSpawnPromptPanel);
+        }
+
+        /// <summary>
+        /// Show the idle "press [key] to spawn a puck" nudge for
+        /// <paramref name="seconds"/>.  Routed from the CMM drain
+        /// (OpenWorldNetworkSync.ApplyIdleSpawnPromptLocally) when the server
+        /// detects this client has gone idle.  No-op when the player has
+        /// opted out locally, or on a vanilla / title screen.
+        /// </summary>
+        public void ShowIdleSpawnPrompt(float seconds)
+        {
+            if (_idleSpawnPromptPanel == null) return;
+            if (!Net.ModPresence.Active) return;
+            if (IdleSpawnPromptOptedOut) return;
+
+            string keyText = ResolveSpawnKeyText();
+            if (_idleSpawnPromptStatus != null)
+                _idleSpawnPromptStatus.text = keyText != null
+                    ? ("Press [" + keyText + "] to spawn a puck")
+                    : "Bind a Spawn Puck key to spawn a puck";
+
+            _idleSpawnPromptHideAtAbs = Time.unscaledTime + Mathf.Max(0.5f, seconds);
+            _idleSpawnPromptPanel.style.display = UITK.DisplayStyle.Flex;
+            _idleSpawnPromptPanel.BringToFront();
+        }
+
+        private void HideIdleSpawnPrompt()
+        {
+            _idleSpawnPromptHideAtAbs = 0f;
+            if (_idleSpawnPromptPanel != null
+                && _idleSpawnPromptPanel.style.display != UITK.DisplayStyle.None)
+                _idleSpawnPromptPanel.style.display = UITK.DisplayStyle.None;
+        }
+
+        // Per-frame upkeep.  Ends the nudge once its window elapses (or the
+        // mod goes inert).  Unlike the respawn tip it stays visible through
+        // an F1 open so the checkbox is reachable — we just keep it on top.
+        private void TickIdleSpawnPrompt()
+        {
+            if (_idleSpawnPromptHideAtAbs <= 0f) return;
+            if (!Net.ModPresence.Active || Time.unscaledTime >= _idleSpawnPromptHideAtAbs)
+            {
+                HideIdleSpawnPrompt();
+                return;
+            }
+            if (_idleSpawnPromptPanel != null
+                && _idleSpawnPromptPanel.style.display == UITK.DisplayStyle.Flex)
+                _idleSpawnPromptPanel.BringToFront();
+        }
+
+        // Flip the "don't show again" opt-out and persist it.  Ticking it
+        // hides the current nudge immediately; future server pushes are
+        // ignored by ShowIdleSpawnPrompt while the box stays ticked.
+        private void ToggleIdleSpawnPromptOptOut()
+        {
+            bool optedOut = !IdleSpawnPromptOptedOut;
+            PlayerPrefs.SetInt(IdleSpawnPromptOptOutKey, optedOut ? 1 : 0);
+            try { PlayerPrefs.Save(); } catch { }
+            if (_idleSpawnPromptCheckMark != null)
+                _idleSpawnPromptCheckMark.style.display = optedOut
+                    ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            if (optedOut) HideIdleSpawnPrompt();
+        }
+
         // ─────────────────────────────────────────────────────────────
         // Helpers
         // ─────────────────────────────────────────────────────────────
@@ -2098,6 +2283,38 @@ namespace MyPuckMod.UI
             UpdateLobbyTranslate();
             _lobbyTab?.BringToFront();
             _lobbyPanel?.BringToFront();
+        }
+
+        /// <summary>
+        /// One-shot auto-open when the local player transitions INTO hosting
+        /// a lobby.  Reads the current snapshot for "am I the host of any
+        /// open lobby"; on the false→true edge, opens the F1 menu (if it was
+        /// closed) and expands the side lobby panel so the host immediately
+        /// sees their lobby and its INVITE / INVITE ALL / LAUNCH controls.
+        /// No-op while already hosting (so it doesn't re-grab focus on every
+        /// snapshot); going back to not-hosting just re-arms the edge.
+        /// </summary>
+        private void MaybeAutoOpenOnBecomingHost()
+        {
+            ulong selfId = ResolveLocalClientId();
+            bool nowHosting = false;
+            var snaps = OpenWorldNetworkSync.LobbySnapshots;
+            if (snaps != null)
+            {
+                for (int i = 0; i < snaps.Length; i++)
+                {
+                    if (snaps[i].HostId == selfId) { nowHosting = true; break; }
+                }
+            }
+
+            if (nowHosting && !_wasHostingAnyLobby)
+            {
+                // Open the menu first — ExpandLobbyPanel refuses while F1 is
+                // closed (the side panel only makes sense alongside it).
+                if (!_isVisible) ShowUI();
+                ExpandLobbyPanel();
+            }
+            _wasHostingAnyLobby = nowHosting;
         }
 
         // Compact pullout — 1/4 smaller than the original 340 px so it

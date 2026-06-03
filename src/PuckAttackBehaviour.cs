@@ -535,6 +535,10 @@ namespace MyPuckMod
                 // while any countdown is active so clients see the
                 // "STARTS IN Ns" label tick down.
                 MyPuckMod.Lobby.ActivityLobby.TickServer();
+                // Idle-puck nudge: scans the roster (~1s) and pushes the
+                // "press [key] to spawn a puck" prompt to anyone who's gone
+                // >10s without touching a puck while not in an activity.
+                Net.IdleSpawnPrompt.TickServer();
                 // Periodic theatre-screen video sync so every viewer's
                 // VideoPlayer converges on the same timestamp.  Cheap
                 // throttle; no-op while ServerOpenWorldActive is false.
@@ -675,6 +679,9 @@ namespace MyPuckMod
                         break;
                     case OpenWorldNetworkSync.ActivityKind.RespawnTip:
                         OpenWorldNetworkSync.ApplyRespawnTipLocally(a.ParticipantKind, a.DurationSeconds);
+                        break;
+                    case OpenWorldNetworkSync.ActivityKind.IdleSpawnPrompt:
+                        OpenWorldNetworkSync.ApplyIdleSpawnPromptLocally(a.DurationSeconds);
                         break;
                 }
             }

@@ -224,6 +224,147 @@ namespace MyPuckMod
                 if (asset.EndsWith(".exr") && lower.Contains("/hdri/"))
                     nightSkyTexture = bundle.LoadAsset<Texture>(asset);
             }
+
+            // Belt-and-braces: recover any platform prefab the enumeration
+            // above missed.  See EnsurePlatformPrefabsLoaded for the why.
+            EnsurePlatformPrefabsLoaded();
+        }
+
+        // Guards the single bundle-reload recovery below so a genuinely bad
+        // bundle can't loop reloading forever (EnsurePlatformPrefabsLoaded
+        // re-runs LoadAssetsFromBundle after a reload).
+        private static bool _bundleReloadedOnce;
+
+        /// <summary>
+        /// Recover any of the four platform prefabs that didn't bind during
+        /// the <see cref="LoadAssetsFromBundle"/> enumeration loop.
+        ///
+        /// Why this exists: <c>AssetBundle.GetAllAssetNames()</c> has been
+        /// observed to INTERMITTENTLY omit an asset on load — most often
+        /// <c>platformnc</c> — even though the bundle file is byte-for-byte
+        /// intact (verified by hash).  <c>SpawnOpenWorld</c>,
+        /// <c>ApplyOpenWorldClientSide</c>, and <c>AutoSpawnOpenWorld</c>
+        /// require the three load-bearing prefabs (platform / platforms /
+        /// platformt); a missed one there aborts the ENTIRE open world and
+        /// leaves players stuck in the vanilla rink, so they get recovered
+        /// here.  <c>platformnc</c> is OPTIONAL (non-collision gate-top
+        /// dressing on the client, plus the source of skeeball's scoring-zone
+        /// children server-side) — a bundle exported without it still yields a
+        /// playable world (minus the dressing, and with skeeball unable to
+        /// score), so its absence neither triggers the reopen below nor aborts
+        /// anything.
+        ///
+        /// Recovery is two-stage and only does work when something's actually
+        /// null, so the healthy path is untouched:
+        ///   1. Re-resolve each null prefab by its explicit bundle path — a
+        ///      direct name lookup that doesn't go through the flaky
+        ///      GetAllAssetNames() enumeration.
+        ///   2. If any are STILL null, the bundle's table came up short on
+        ///      this read; unload + reload it once from disk and rebind.
+        /// Safe to run here: it executes at load time (Awake / re-enable),
+        /// before any world objects are instantiated.
+        /// </summary>
+        private void EnsurePlatformPrefabsLoaded()
+        {
+            if (bundle == null) return;
+
+            TryLoadPrefabByPath(ref platformPrefab,   "assets/openworld/platform/platform.prefab",   "platform");
+            TryLoadPrefabByPath(ref platformNCPrefab, "assets/openworld/platform/platformnc.prefab", "platformnc");
+            TryLoadPrefabByPath(ref platformsPrefab,  "assets/openworld/platform/platforms.prefab",  "platforms");
+            TryLoadPrefabByPath(ref platformTPrefab,  "assets/openworld/platform/platformt.prefab",  "platformt");
+
+            // platformnc is OPTIONAL (non-collision gate-top dressing, spawned
+            // client-side only) — its absence must NOT trigger the expensive
+            // unload+reopen below, which can't recover an asset the bundle
+            // genuinely doesn't contain.  Only the three load-bearing prefabs
+            // gate recovery; a bundle exported without platformnc is valid and
+            // the world spawns without that dressing.
+            if (platformPrefab != null && platformsPrefab != null && platformTPrefab != null)
+            {
+                if (platformNCPrefab == null)
+                    Debug.LogWarning("[OWP] platformnc not present in bundle — open world will "
+                                     + "spawn, but the gate-top dressing will be missing AND "
+                                     + "skeeball scoring zones won't spawn (skeeball can't score).");
+                return;
+            }
+
+            if (_bundleReloadedOnce)
+            {
+                Debug.LogError("[OWP] Platform prefab(s) STILL null after a bundle reload — "
+                               + "open world geometry will be incomplete this session.");
+                return;
+            }
+            _bundleReloadedOnce = true;
+
+            Debug.LogWarning("[OWP] A platform prefab didn't load from the bundle "
+                             + "(flaky AssetBundle enumeration) — reopening the bundle once to recover.");
+            try
+            {
+                string modPath = Path.GetDirectoryName(
+                    System.Reflection.Assembly.GetExecutingAssembly().Location);
+                string winPath  = Path.Combine(modPath, "Windows", "puckobjects");
+                string linPath  = Path.Combine(modPath, "Linux", "puckobjects");
+                string rootPath = Path.Combine(modPath, "puckobjects");
+                string path = File.Exists(winPath) ? winPath
+                            : File.Exists(linPath) ? linPath
+                            : rootPath;
+
+                // Unload(FALSE), deliberately: release the flaky bundle object +
+                // its file handle so the file can be reopened, but KEEP every
+                // asset that already bound correctly (zigzag / target / queue
+                // areas / dartboard / the platform prefabs that DID load) alive.
+                // Unload(true) here would be a footgun — if the reopen then
+                // failed (a transient file lock), we'd have destroyed all the
+                // good assets too, which is strictly worse than the one missing
+                // prefab we're trying to fix.
+                if (_sharedBundle != null) _sharedBundle.Unload(false);
+                _sharedBundle = null;
+
+                AssetBundle fresh = File.Exists(path) ? AssetBundle.LoadFromFile(path) : null;
+                if (fresh == null)
+                {
+                    // Reopen failed — the already-loaded assets are still alive
+                    // (Unload(false)), so we're no worse off than before.  The
+                    // missing platform prefab stays null; SpawnOpenWorld will
+                    // report it, but nothing else breaks.
+                    Debug.LogError("[OWP] Bundle reopen failed (" + path + ") — keeping already-loaded assets.");
+                    return;
+                }
+
+                bundle        = fresh;
+                _sharedBundle = fresh;
+
+                // Re-resolve ONLY the still-null platform prefabs from the fresh
+                // bundle by explicit path.  Anything that already bound is left
+                // untouched (its asset is still alive from before the reopen).
+                TryLoadPrefabByPath(ref platformPrefab,   "assets/openworld/platform/platform.prefab",   "platform");
+                TryLoadPrefabByPath(ref platformNCPrefab, "assets/openworld/platform/platformnc.prefab", "platformnc");
+                TryLoadPrefabByPath(ref platformsPrefab,  "assets/openworld/platform/platforms.prefab",  "platforms");
+                TryLoadPrefabByPath(ref platformTPrefab,  "assets/openworld/platform/platformt.prefab",  "platformt");
+
+                if (platformPrefab == null || platformsPrefab == null || platformTPrefab == null)
+                    Debug.LogError("[OWP] Required platform prefab(s) still null after bundle reopen — "
+                                   + "open world geometry will be incomplete this session.");
+                else
+                    Debug.Log("[OWP] Recovered all required platform prefabs after a bundle reopen.");
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] Bundle reopen recovery threw: " + ex.Message);
+            }
+        }
+
+        // Bind <paramref name="field"/> from the bundle by exact asset path
+        // if (and only if) it didn't already bind during enumeration.  The
+        // direct LoadAsset lookup sidesteps a GetAllAssetNames() that came
+        // back short.
+        private void TryLoadPrefabByPath(ref GameObject field, string assetPath, string label)
+        {
+            if (field != null || bundle == null) return;
+            field = bundle.LoadAsset<GameObject>(assetPath);
+            if (field != null)
+                Debug.Log("[OWP] Recovered '" + label + "' prefab via explicit path "
+                          + "(enumeration had missed it).");
         }
 
         // One-time diagnostic: log the skybox material's shader and EVERY

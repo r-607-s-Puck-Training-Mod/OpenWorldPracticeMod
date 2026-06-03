@@ -753,6 +753,7 @@ namespace MyPuckMod.UI
                 // respawn tip directly so a mid-tip disconnect can't strand
                 // it on the menu / locker-room screen.
                 HideRespawnTip();
+                HideIdleSpawnPrompt();
                 return;
             }
 
@@ -1347,6 +1348,7 @@ namespace MyPuckMod.UI
                 });
                 frame.Add(image);
                 _welcomeSectionVE.Add(frame);
+                AppendWelcomeLeaderboard();
                 MaybeAppendExternalDisclaimer();
                 return;
             }
@@ -1401,7 +1403,124 @@ namespace MyPuckMod.UI
             Line("Please consider Giving the mod a Thumbs Up on the workshop page.", orange, 0);
 
             _welcomeSectionVE.Add(card);
+            AppendWelcomeLeaderboard();
             MaybeAppendExternalDisclaimer();
+        }
+
+        /// <summary>
+        /// Render the server-wide leaderboard (best player per metric) under
+        /// the welcome content.  Reads the client-cached snapshot the server
+        /// pushes (<see cref="Net.ClientLeaderboard"/>) — the same data the
+        /// ACTIVITIES-tab records tooltip uses — so no extra plumbing is
+        /// needed; it refreshes whenever the Welcome tab is (re)built (every
+        /// F1 open).  The whole Welcome section sits inside the panel's
+        /// ScrollView, so a tall board simply scrolls.
+        /// </summary>
+        private void AppendWelcomeLeaderboard()
+        {
+            var lb = Net.ClientLeaderboard.Snapshot ?? new Net.LeaderboardSnapshot();
+
+            var section = new UITK.VisualElement();
+            section.style.flexDirection = UITK.FlexDirection.Column;
+            section.style.marginTop = 16;
+
+            var header = new UITK.Label("LEADERBOARD");
+            header.style.color = Accent;
+            header.style.fontSize = 16;
+            header.style.unityFontStyleAndWeight = FontStyle.Bold;
+            header.style.letterSpacing = 3;
+            ForceUIFont(header);
+            section.Add(header);
+
+            var sub = new UITK.Label("Server bests — top player per event");
+            sub.style.color = TextMuted;
+            sub.style.fontSize = 11;
+            sub.style.marginBottom = 8;
+            ForceUIFont(sub);
+            section.Add(sub);
+
+            UITK.VisualElement Card(string title)
+            {
+                var card = new UITK.VisualElement();
+                card.style.flexDirection = UITK.FlexDirection.Column;
+                card.style.backgroundColor = new UITK.StyleColor(RowBg);
+                card.style.paddingLeft = 14; card.style.paddingRight = 14;
+                card.style.paddingTop = 10;  card.style.paddingBottom = 10;
+                card.style.marginBottom = 8;
+                card.style.borderTopLeftRadius = 10; card.style.borderTopRightRadius = 10;
+                card.style.borderBottomLeftRadius = 10; card.style.borderBottomRightRadius = 10;
+                var t = new UITK.Label(title);
+                t.style.color = Accent;
+                t.style.fontSize = 12;
+                t.style.unityFontStyleAndWeight = FontStyle.Bold;
+                t.style.letterSpacing = 2;
+                t.style.marginBottom = 6;
+                ForceUIFont(t);
+                card.Add(t);
+                section.Add(card);
+                return card;
+            }
+
+            void Metric(UITK.VisualElement card, string label, bool has, string value, string who)
+            {
+                var row = new UITK.VisualElement();
+                row.style.flexDirection = UITK.FlexDirection.Row;
+                row.style.alignItems = UITK.Align.Center;
+                row.style.marginTop = 2;
+
+                var l = new UITK.Label(label);
+                l.style.color = TextMuted;
+                l.style.fontSize = 12;
+                l.style.width = 92;
+                l.style.flexShrink = 0;
+                ForceUIFont(l);
+                row.Add(l);
+
+                var v = new UITK.Label(has ? value : "—");
+                v.style.color = has ? TextPrimary : TextDim;
+                v.style.fontSize = 12;
+                v.style.unityFontStyleAndWeight = FontStyle.Bold;
+                v.style.flexShrink = 0;
+                v.style.minWidth = 64;
+                ForceUIFont(v);
+                row.Add(v);
+
+                if (has && !string.IsNullOrEmpty(who))
+                {
+                    var n = new UITK.Label(who);
+                    n.style.color = TextMuted;
+                    n.style.fontSize = 12;
+                    n.style.marginLeft = 8;
+                    n.style.flexGrow = 1; n.style.flexShrink = 1; n.style.minWidth = 0;
+                    n.style.whiteSpace = UITK.WhiteSpace.NoWrap;
+                    n.style.textOverflow = UITK.TextOverflow.Ellipsis;
+                    n.style.overflow = UITK.Overflow.Hidden;
+                    ForceUIFont(n);
+                    row.Add(n);
+                }
+                card.Add(row);
+            }
+
+            var tt = Card("TIME TRIAL");
+            Metric(tt, "Normal", lb.ttNormalSec > 0f, FormatPbTime(lb.ttNormalSec), lb.ttNormalName);
+            Metric(tt, "Hard",   lb.ttHardSec   > 0f, FormatPbTime(lb.ttHardSec),   lb.ttHardName);
+
+            var sk = Card("SKEEBALL");
+            Metric(sk, "6 balls",  lb.sk6Score  > 0, lb.sk6Score.ToString(),  lb.sk6Name);
+            Metric(sk, "9 balls",  lb.sk9Score  > 0, lb.sk9Score.ToString(),  lb.sk9Name);
+            Metric(sk, "16 balls", lb.sk16Score > 0, lb.sk16Score.ToString(), lb.sk16Name);
+
+            var tg = Card("TARGET PRACTICE");
+            Metric(tg, "Easy",   lb.tgEasyHits > 0, lb.tgEasyHits.ToString(), lb.tgEasyName);
+            Metric(tg, "Medium", lb.tgMedHits  > 0, lb.tgMedHits.ToString(),  lb.tgMedName);
+            Metric(tg, "Hard",   lb.tgHardHits > 0, lb.tgHardHits.ToString(), lb.tgHardName);
+
+            var dt = Card("DARTS");
+            Metric(dt, "High Score", lb.dtHiScore     > 0, lb.dtHiScore.ToString(),     lb.dtHiScoreName);
+            Metric(dt, "Bust",       lb.dtBustDarts   > 0, lb.dtBustDarts   + " darts", lb.dtBustName);
+            Metric(dt, "No Bust",    lb.dtNoBustDarts > 0, lb.dtNoBustDarts + " darts", lb.dtNoBustName);
+
+            _welcomeSectionVE.Add(section);
         }
 
         /// <summary>

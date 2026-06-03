@@ -58,10 +58,11 @@ namespace MyPuckMod
         // Captured in-world 2026-05-26 via /owp_coords.  Center is the
         // dartboard-style button at the heart of the house; Edge is one
         // sampled point on the outer ring used to derive HouseRadius.
-        // The Y delta between the two (0.338 vs 1.502) is the capture
+        // The Y delta between the two (0.29 vs 1.502) is the capture
         // probe's stick-hover height — ignored for scoring (stones rest
         // on the sheet plane and XZ distance is what matters).
-        public static readonly Vector3 CurlingHouseCenter    = new Vector3(-115.159f, 0.338f, -39.179f);
+        // Center re-captured 2026-06-03 (Discord) to re-centre the house.
+        public static readonly Vector3 CurlingHouseCenter    = new Vector3(-115.133f, 0.29f, -39.17321f);
         public static readonly Vector3 CurlingHouseEdge      = new Vector3(-116.876f, 1.502f, -36.646f);
 
         // ── Darts — eight thrower stand positions ──

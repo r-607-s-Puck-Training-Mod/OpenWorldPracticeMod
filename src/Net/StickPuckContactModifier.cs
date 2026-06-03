@@ -246,6 +246,10 @@ namespace MyPuckMod.Net
                 float   now     = Time.time;
                 extras.StampLastTouch(stickPlayer.OwnerClientId, puckPos, now);
 
+                // Re-arm the idle-puck nudge for this player — touching a
+                // puck means they're not idle.
+                IdleSpawnPrompt.NoteTouch(stickPlayer.OwnerClientId);
+
                 // Curling integration — the round controller decides
                 // whether to flip the stone invalid (released + post-grace)
                 // and whether to fire the HUD flash for the toucher.
