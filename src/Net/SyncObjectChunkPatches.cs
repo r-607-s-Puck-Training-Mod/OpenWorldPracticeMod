@@ -31,6 +31,14 @@ namespace MyPuckMod.Net
     /// Toaster's prefix doesn't get to run because Harmony stops the
     /// prefix chain on the first false-return.
     ///
+    /// Belt-and-suspenders: <see cref="NeutralizeToasterSyncPrefixes"/>
+    /// (called from open-world entry) PHYSICALLY unpatches Toaster's two
+    /// sync prefixes, so OWP no longer depends on winning the priority race
+    /// at all — once chunks are live, Toaster simply isn't on these methods.
+    /// (Verified: Toaster's prefixes use default priority, so our
+    /// Priority.First already out-ranks them — but removing them outright is
+    /// deterministic and survives a future Toaster bumping its own priority.)
+    ///
     /// Maintenance: the replacement bodies mirror vanilla
     /// SynchronizedObjectManager logic (decompile in repo at
     /// Puck-Decompiled/SynchronizedObjectManager.cs).  If vanilla's
@@ -292,47 +300,102 @@ namespace MyPuckMod.Net
             return null;
         }
 
-        // ── ToasterPerformance presence notice ──────────────────────────
-        // Toaster full-replaces the object-sync methods.  On a client running
-        // it, chunked positions can mis-decode (puck teleport / invisible in
-        // the open world) if its decode wins over this shim.  Surface a
-        // one-time warning so it's obvious in the logs when diagnosing.
-        // Detected via Harmony patch ownership (loader-agnostic) rather than a
-        // mod-loader plugin lookup.
-        private static bool _toasterChecked;
-        public static void WarnIfToasterPresent()
+        // ── ToasterPerformance neutralisation ───────────────────────────
+        // Toaster full-replaces Server_GatherSynchronizedObjectData and
+        // Client_SynchronizeObjects with default-priority prefixes that
+        // return false and inline vanilla 655 encode/decode (NO chunk
+        // offset).  On a peer running Toaster that decode/encode caps wire
+        // range at ±50 m, so any object past that wraps and teleports by a
+        // whole chunk.  OWP's Priority.First overrides above already out-rank
+        // those, but rather than trust the prefix-chain race we PHYSICALLY
+        // remove Toaster's two prefixes the moment chunks go live.  After
+        // this, OWP's chunk-aware sync is the only thing on these methods on
+        // this peer (server OR client) — deterministic, no race.  Cost:
+        // Toaster's micro-opt on exactly these two methods (its ~40 other
+        // patches are untouched).  Latches after the first successful sweep;
+        // if Toaster isn't present yet it re-checks on the next open-world
+        // entry (see the latch note at the bottom) so a mid-session enable
+        // still gets caught.
+        private static bool _toasterNeutralized;
+        public static void NeutralizeToasterSyncPrefixes()
         {
-            if (_toasterChecked) return;
-            _toasterChecked = true;
+            if (_toasterNeutralized) return;
+
+            Harmony remover = null;
+            int removed = 0;
             try
             {
-                var method = AccessTools.Method(typeof(SynchronizedObjectManager), "Server_GatherSynchronizedObjectData");
-                if (method == null) return;
-                var info = Harmony.GetPatchInfo(method);
-                if (info == null) return;
-                if (OwnerLooksLikeToaster(info.Prefixes)
-                    || OwnerLooksLikeToaster(info.Postfixes)
-                    || OwnerLooksLikeToaster(info.Transpilers))
+                foreach (var name in new[] { "Server_GatherSynchronizedObjectData", "Client_SynchronizeObjects" })
                 {
-                    Debug.LogWarning("[OWP] ToasterPerformance detected alongside OpenWorldPracticeMod. "
-                        + "Toaster replaces Puck's object-sync methods; in open-world mode that can make "
-                        + "pucks teleport or go invisible on a client running it. If you hit that, remove "
-                        + "ToasterPerformance (OWP already does the same sync optimisation, chunk-aware).");
+                    var method = AccessTools.Method(typeof(SynchronizedObjectManager), name);
+                    if (method == null) continue;
+                    var info = Harmony.GetPatchInfo(method);
+                    if (info?.Prefixes == null) continue;
+
+                    foreach (var p in info.Prefixes)
+                    {
+                        var pm = p.PatchMethod;
+                        if (pm == null) continue;
+                        if (!PatchBelongsToToaster(p)) continue;
+                        if (remover == null) remover = new Harmony("openworldpractice.toastercompat");
+                        // Unpatch the EXACT prefix method (not "every patch from
+                        // an owner") so we only ever touch Toaster's prefix on
+                        // this method, never our own override or anyone else's.
+                        remover.Unpatch(method, pm);
+                        removed++;
+                        Debug.Log("[OWP] Neutralised ToasterPerformance prefix on " + name
+                                  + " (" + (pm.DeclaringType?.FullName ?? "?") + ").");
+                    }
                 }
             }
-            catch { /* detection is best-effort */ }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] NeutralizeToasterSyncPrefixes failed: " + ex.Message);
+            }
+
+            // Latch only once we've actually removed something.  If Toaster
+            // isn't installed (or a user enables it mid-session and hasn't
+            // re-entered the open world yet) we leave the flag unset so the
+            // next open-world (re)entry re-checks — cheap (two GetPatchInfo
+            // lookups, on entry only) and self-healing.
+            if (removed > 0)
+            {
+                _toasterNeutralized = true;
+                Debug.Log("[OWP] ToasterPerformance object-sync prefixes neutralised (" + removed
+                          + "). OWP chunk-aware sync is now authoritative on this peer; "
+                          + "Toaster keeps its other optimisations.");
+            }
         }
 
-        private static bool OwnerLooksLikeToaster(System.Collections.Generic.IEnumerable<Patch> patches)
+        // True when a prefix's method lives in Toaster's assembly / patch
+        // types, or it was applied under a Toaster-looking Harmony id.
+        // Matching the patch method's declaring assembly is more precise than
+        // a bare Harmony-id substring (kept only as a fallback) and avoids the
+        // over-broad "performance" match the old detector used.
+        private static bool PatchBelongsToToaster(Patch p)
         {
-            if (patches == null) return false;
-            foreach (var p in patches)
+            var pm = p.PatchMethod;
+            if (pm != null)
             {
-                var o = p.owner;
-                if (string.IsNullOrEmpty(o)) continue;
-                o = o.ToLowerInvariant();
-                if (o.Contains("toaster") || o.Contains("stellaric") || o.Contains("performance"))
-                    return true;
+                var asm = pm.DeclaringType?.Assembly?.GetName()?.Name;
+                if (!string.IsNullOrEmpty(asm))
+                {
+                    var a = asm.ToLowerInvariant();
+                    if (a.Contains("toaster") || a.Contains("stellaric")) return true;
+                }
+                var typeName = pm.DeclaringType?.FullName;
+                if (!string.IsNullOrEmpty(typeName))
+                {
+                    var t = typeName.ToLowerInvariant();
+                    // Toaster's patch classes (see its src/PatchSyncObjects.cs).
+                    if (t.Contains("patchservergather") || t.Contains("patchclientsync")) return true;
+                }
+            }
+            var owner = p.owner;
+            if (!string.IsNullOrEmpty(owner))
+            {
+                owner = owner.ToLowerInvariant();
+                if (owner.Contains("toaster") || owner.Contains("stellaric")) return true;
             }
             return false;
         }

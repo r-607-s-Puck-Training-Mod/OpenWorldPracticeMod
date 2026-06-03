@@ -111,12 +111,14 @@ namespace MyPuckMod.Net
             ChunkRegistry.ChunksActive = true;
             MirrorIntoCompAdjust(VANILLA_PRECISION);
 
-            // One-time notice if ToasterPerformance is also installed — its
-            // object-sync replacement can break chunked open-world positions
-            // (puck teleport / invisible) on that client.  Checked here (on
-            // open-world entry) rather than at startup so every mod has
-            // finished applying its Harmony patches by now.
-            SyncObjectChunkPatches.WarnIfToasterPresent();
+            // ToasterPerformance compat: it full-replaces the object-sync
+            // methods with non-chunk-aware prefixes that teleport open-world
+            // positions across chunk seams.  Physically remove its two sync
+            // prefixes so OWP's chunk-aware sync is the only one on these
+            // methods on this peer.  Done here (open-world entry) rather than
+            // at startup so every mod has finished applying its Harmony
+            // patches by now.
+            SyncObjectChunkPatches.NeutralizeToasterSyncPrefixes();
 
             ChunkSyncServer.Enable();
             ChunkSyncClient.Enable();

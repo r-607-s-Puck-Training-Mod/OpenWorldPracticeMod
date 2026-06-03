@@ -105,7 +105,7 @@ Networking helpers live in `src/Net/`:
 
 - `OpenWorldNetworkSync` — CMM channels: Hello, AdminStatus, Enter / Leave, per-player command relay, PropSpawn / PropMove / PropDespawn / PropClear, Activity (HUD overlay drive), ConfigPreset / CustomConfig (per-player physics), and the per-object chunk announce (`OWPMOD/Chunks`)
 - `NetworkBoundsPatch` — Harmony prefix replacing `EncodeSynchronizedObject` / `DecodeSynchronizedObjectData` with chunk-aware quantisation
-- `SyncObjectChunkPatches` — `Priority.First` Harmony prefixes on `Server_GatherSynchronizedObjectData` / `Client_SynchronizeObjects` so ToasterPerformance's full-replacement prefixes don't bypass the chunk system in open-world mode
+- `SyncObjectChunkPatches` — `Priority.First` Harmony prefixes on `Server_GatherSynchronizedObjectData` / `Client_SynchronizeObjects` so ToasterPerformance's full-replacement prefixes don't bypass the chunk system in open-world mode. On open-world entry it also **physically unpatches Toaster's two sync prefixes** (`NeutralizeToasterSyncPrefixes`) so OWP's chunk-aware sync is the only thing on those methods on this peer — deterministic, no priority-chain race. Toaster keeps its other ~40 patches; it only loses the micro-opt on those two methods.
 - `ChunkRegistry` — per-id chunk-slot table + the axis encode/decode helpers called from the prefix
 - `ChunkSyncServer` — per-tick hysteresis sweep, reliable announces, late-join bulk snapshot, **teleport detector** (instant-apply when a hard position write would otherwise overflow the wire range)
 - `ChunkSyncClient` — receive handler for chunk announces, reject filter for cross-channel races (20-tick drop budget)
