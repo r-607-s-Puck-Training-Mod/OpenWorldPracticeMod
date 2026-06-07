@@ -1269,6 +1269,19 @@ namespace MyPuckMod
         }
 
         /// <summary>
+        /// Teleport <paramref name="player"/> to an explicit world position +
+        /// rotation, zeroing velocity.  Server-side.  Unlike
+        /// <see cref="TeleportToPlayerPosition"/> this takes a raw destination
+        /// rather than the vanilla spawn slot — used by the fall-catcher's
+        /// origin fallback when a player has no PlayerPosition.
+        /// </summary>
+        public static void TeleportPlayerTo(Player player, Vector3 pos, Quaternion rot)
+        {
+            if (!NetworkRoles.IsServer || player == null || player.PlayerBody == null) return;
+            TeleportPlayerBody(player, pos, rot);
+        }
+
+        /// <summary>
         /// Shared teleport helper — prefers PlayerBody.Server_Teleport via
         /// reflection (resilient to signature churn) and falls back to a
         /// direct rigidbody write.  Mirrors TryTeleportToSpawnPoint's path.

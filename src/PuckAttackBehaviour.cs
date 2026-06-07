@@ -539,6 +539,11 @@ namespace MyPuckMod
                 // "press [key] to spawn a puck" prompt to anyone who's gone
                 // >10s without touching a puck while not in an activity.
                 Net.IdleSpawnPrompt.TickServer();
+                // Catch plane: scans the roster (~4 Hz) and snaps anyone who
+                // has fallen off the open world (body below y=-25) back to
+                // spawn with momentum zeroed, before they drift out of the
+                // networked position range.
+                Net.FallCatcher.TickServer();
                 // Periodic theatre-screen video sync so every viewer's
                 // VideoPlayer converges on the same timestamp.  Cheap
                 // throttle; no-op while ServerOpenWorldActive is false.

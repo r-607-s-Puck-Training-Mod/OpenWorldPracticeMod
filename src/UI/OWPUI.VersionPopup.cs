@@ -77,6 +77,16 @@ namespace MyPuckMod.UI
 
             if (!_verShowRequested || _verDismissed) return false;
 
+            // Only surface the modal in a cursor-unlocked context (menu / locker
+            // room / pause) so its buttons are actually clickable and it doesn't
+            // dim the screen mid-skate.  Stays pending while the cursor is locked
+            // for gameplay and re-appears the next time a menu is up.
+            if (Cursor.lockState == CursorLockMode.Locked)
+            {
+                if (_verBackdrop != null) { _verBackdrop.RemoveFromHierarchy(); _verBackdrop = null; }
+                return false;
+            }
+
             var root = ResolveUIRoot();
             if (root == null) return false;
 
