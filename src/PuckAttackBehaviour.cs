@@ -751,6 +751,7 @@ namespace MyPuckMod
                 {
                     Tint    = new Color(cs.R, cs.G, cs.B, 1f),
                     Scale   = cs.Scale,
+                    Skin    = cs.Skin,
                     GiveUpAt = Time.unscaledTime + 5f,
                 };
             }
@@ -887,6 +888,7 @@ namespace MyPuckMod
         {
             public Color Tint;
             public float Scale;
+            public byte  Skin;         // 0 = none (use tint), 1 = blue, 2 = red
             public float GiveUpAt;     // Time.unscaledTime
         }
         private readonly System.Collections.Generic.Dictionary<ushort, PendingCurlingVisual>
@@ -919,10 +921,20 @@ namespace MyPuckMod
                 if (target != null)
                 {
                     target.transform.localScale = Vector3.one * kv.Value.Scale;
-                    foreach (var r in target.GetComponentsInChildren<Renderer>(true))
+                    // Blue / red stones get the custom curling skin (overrides
+                    // the player's puck reskin via a self-asserting component);
+                    // neutral stones just take the team tint.
+                    if (kv.Value.Skin != 0 && CurlingStoneSkin.HasTextureFor(kv.Value.Skin))
                     {
-                        if (r == null || r.material == null) continue;
-                        try { r.material.color = kv.Value.Tint; } catch { }
+                        CurlingStoneSkin.Apply(target, kv.Value.Skin);
+                    }
+                    else
+                    {
+                        foreach (var r in target.GetComponentsInChildren<Renderer>(true))
+                        {
+                            if (r == null || r.material == null) continue;
+                            try { r.material.color = kv.Value.Tint; } catch { }
+                        }
                     }
                     (done ?? (done = new System.Collections.Generic.List<ushort>())).Add(kv.Key);
                 }

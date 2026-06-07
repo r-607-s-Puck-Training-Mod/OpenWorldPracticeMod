@@ -20,11 +20,18 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Everything the mod loads at runtime (AssetBundle + images + video)
+         ships in an assets/ subfolder next to the DLL.  Both the bundle loader
+         (PuckAttackBehaviour.Bundle) and ModAssets.ResolvePath check assets/
+         first, then flat / Windows / Linux for backward compat with older
+         deployments. -->
     <ModAssets Include="OpenworldAssets\puckobjects" />
     <ModAssets Include="OpenworldAssets\welcome.png" />
     <ModAssets Include="OpenworldAssets\MiniMap.png" />
     <ModAssets Include="OpenworldAssets\outline.png" />
     <ModAssets Include="OpenworldAssets\poi_overlay.png" />
+    <ModAssets Include="OpenworldAssets\1curlstoneblue.png" />
+    <ModAssets Include="OpenworldAssets\2curlstonered.png" />
     <ModAssets Include="OpenworldAssets\open world showcase v1.mp4" />
   </ItemGroup>
 
@@ -37,18 +44,23 @@
          manual mkdir before the first build. -->
     <MakeDir Directories="$(buildDir)" />
     <MakeDir Directories="$(buildDir2)" />
+    <MakeDir Directories="$(buildDir)assets\" />
+    <MakeDir Directories="$(buildDir2)assets\" />
+    <MakeDir Directories="$(OutputPath)assets\" />
 
-    <!-- Steam Plugins folder: full mod payload (dll + assets) -->
+    <!-- Steam Plugins folder: DLL flat next to the loader, all runtime assets
+         (bundle + media) under assets/. -->
     <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir)" />
-    <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(buildDir)" />
+    <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(buildDir)assets" />
 
     <!-- Repo-local mirror: same payload as Steam Plugins, useful for
          packaging / committing a shipping copy alongside the source. -->
     <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir2)" />
-    <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(buildDir2)" />
+    <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(buildDir2)assets" />
 
-    <!-- Project bin output: mirror the assets alongside the dll that dotnet already drops there -->
-    <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(OutputPath)" />
+    <!-- Project bin output: mirror under assets/ so a loader running from bin
+         also resolves. -->
+    <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(OutputPath)assets" />
   </Target>
 
 </Project>

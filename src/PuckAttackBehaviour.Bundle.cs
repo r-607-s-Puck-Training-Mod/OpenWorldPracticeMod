@@ -31,16 +31,23 @@ namespace MyPuckMod
                 System.Reflection.Assembly.GetExecutingAssembly().Location
             );
 
+            string assetsPath = Path.Combine(modPath, "assets", "puckobjects");
             string windowsPath = Path.Combine(modPath, "Windows", "puckobjects");
             string linuxPath = Path.Combine(modPath, "Linux", "puckobjects");
             string rootPath = Path.Combine(modPath, "puckobjects");
 
             Debug.Log("modPath: " + modPath);
+            Debug.Log("assets path: " + assetsPath + " | Exists: " + File.Exists(assetsPath));
             Debug.Log("Windows path: " + windowsPath + " | Exists: " + File.Exists(windowsPath));
             Debug.Log("Linux path: " + linuxPath + " | Exists: " + File.Exists(linuxPath));
             Debug.Log("Root path: " + rootPath + " | Exists: " + File.Exists(rootPath));
 
-            if (File.Exists(windowsPath))
+            if (File.Exists(assetsPath))
+            {
+                bundle = AssetBundle.LoadFromFile(assetsPath);
+                Debug.Log("Loaded ASSETS bundle");
+            }
+            else if (File.Exists(windowsPath))
             {
                 bundle = AssetBundle.LoadFromFile(windowsPath);
                 Debug.Log("Loaded Windows bundle");
@@ -302,10 +309,12 @@ namespace MyPuckMod
             {
                 string modPath = Path.GetDirectoryName(
                     System.Reflection.Assembly.GetExecutingAssembly().Location);
+                string assetsPath = Path.Combine(modPath, "assets", "puckobjects");
                 string winPath  = Path.Combine(modPath, "Windows", "puckobjects");
                 string linPath  = Path.Combine(modPath, "Linux", "puckobjects");
                 string rootPath = Path.Combine(modPath, "puckobjects");
-                string path = File.Exists(winPath) ? winPath
+                string path = File.Exists(assetsPath) ? assetsPath
+                            : File.Exists(winPath) ? winPath
                             : File.Exists(linPath) ? linPath
                             : rootPath;
 

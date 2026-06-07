@@ -1329,17 +1329,32 @@ namespace MyPuckMod
             // user expects "all my team's stones look the same".
             // Falls back to a neutral grey for spectator / team-None
             // throwers so the stone is still visible.
+            // Side drives BOTH the fallback tint and the custom stone skin so
+            // they can never disagree (1 = blue, 2 = red, 0 = neutral).
+            int stoneSide = ResolveStoneSideForThrower(activeId);
             Color teamColor = ResolveStoneColorForThrower(activeId);
-            TintColor(stone, teamColor);
 
-            // Replicate the visual to clients — material.color and
+            // Blue / red throwers get the custom curling-stone skin texture,
+            // which OVERRIDES any puck reskin the player runs (ToasterReskin
+            // etc.) — a self-asserting component keeps it on for the stone's
+            // life and auto-restores when the stone despawns at round end.
+            // Neutral throwers (spectator / team-None) fall back to the team
+            // tint.  The skin byte is sent to clients regardless of whether
+            // OUR local texture loaded — each peer applies its own asset.
+            byte skin = (byte)stoneSide;
+            if (stoneSide != 0 && CurlingStoneSkin.HasTextureFor(stoneSide))
+                CurlingStoneSkin.Apply(stone, stoneSide);
+            else
+                TintColor(stone, teamColor);
+
+            // Replicate the visual to clients — material.color / texture and
             // transform.localScale never propagate through Puck's
             // NetworkObject sync, so dedicated-server clients would
             // otherwise see a default white default-size puck.
             try
             {
                 OpenWorldNetworkSync.BroadcastCurlingStoneVisual(
-                    (ushort)stone.NetworkObjectId, teamColor, ForcedPuckScale);
+                    (ushort)stone.NetworkObjectId, teamColor, ForcedPuckScale, skin);
             }
             catch { /* visual replication is cosmetic */ }
 
@@ -2422,42 +2437,52 @@ namespace MyPuckMod
         private static readonly Color StoneColorRed     = new Color(1.00f, 0.30f, 0.30f, 1f);
         private static readonly Color StoneColorNeutral = new Color(0.80f, 0.80f, 0.85f, 1f);
 
-        private static Color ResolveStoneColorForThrower(ulong clientId)
+        // 1 = blue side, 2 = red side, 0 = neutral (spectator / team-None /
+        // unresolved).  Single source of truth for BOTH the stone tint and
+        // the custom stone skin so the two can never disagree.
+        //
+        // In Teams/Duel formats the round runs as a deterministic split (first
+        // two joiners → curling Team 0 / blue, next two → Team 1 / red — see
+        // the Entry-build loop in Start).  Use that curling-internal
+        // assignment so the on-sheet visual always splits blue / red
+        // regardless of which vanilla hockey teams the players happen to be on
+        // (reading p.Team could yield lopsided splits if hockey teams didn't
+        // line up with the curling pairing).  Other formats fall back to the
+        // vanilla PlayerTeam so a Blue-team player still throws blue stones.
+        private static int ResolveStoneSideForThrower(ulong clientId)
         {
             try
             {
-                // In Teams format the round runs as a deterministic 2v2
-                // (first two joiners → curling Team 0 / blue, next two
-                // → Team 1 / red — see the Entry-build loop in Start).
-                // Use that curling-internal assignment for the stone
-                // colour so the on-sheet visual always splits 2 blue /
-                // 2 red regardless of which vanilla hockey teams the
-                // players happen to be on (was previously reading
-                // p.Team, which could yield 4 blue stones / 4 red /
-                // 3-1 splits if hockey teams didn't line up with the
-                // curling pairing).  Other formats fall back to the
-                // vanilla PlayerTeam so a Blue-team Duel player still
-                // throws blue stones.
                 if ((_format == Format.Teams || _format == Format.Duel)
                     && _players.TryGetValue(clientId, out var entry))
                 {
-                    // Head-to-head formats use the curling-internal team
-                    // (which the vanilla jersey was reassigned to match) so
-                    // the rock colour is deterministic and independent of
-                    // NetworkVariable replication timing on the team flip.
-                    return entry.Team == 0 ? StoneColorBlue : StoneColorRed;
+                    // Head-to-head formats use the curling-internal team (which
+                    // the vanilla jersey was reassigned to match) so the side
+                    // is deterministic and independent of NetworkVariable
+                    // replication timing on the team flip.
+                    return entry.Team == 0 ? 1 : 2;
                 }
                 var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
                 var p  = pm != null ? pm.GetPlayerByClientId(clientId) : null;
-                if (p == null) return StoneColorNeutral;
+                if (p == null) return 0;
                 switch (p.Team)
                 {
-                    case PlayerTeam.Blue: return StoneColorBlue;
-                    case PlayerTeam.Red:  return StoneColorRed;
-                    default:              return StoneColorNeutral;
+                    case PlayerTeam.Blue: return 1;
+                    case PlayerTeam.Red:  return 2;
+                    default:              return 0;
                 }
             }
-            catch { return StoneColorNeutral; }
+            catch { return 0; }
+        }
+
+        private static Color ResolveStoneColorForThrower(ulong clientId)
+        {
+            switch (ResolveStoneSideForThrower(clientId))
+            {
+                case 1:  return StoneColorBlue;
+                case 2:  return StoneColorRed;
+                default: return StoneColorNeutral;
+            }
         }
 
         private static void TintColor(Puck puck, Color color)

@@ -319,6 +319,67 @@ namespace MyPuckMod.Lobby
             Feedback(targetId, s.HostName + " invited you to " + kind.DisplayName() + ".  Open F1 or accept/decline.");
         }
 
+        /// <summary>
+        /// Host-only "invite to fill": blast an invite to EVERY eligible
+        /// player at once (per the chosen design — whoever accepts first
+        /// claims the open slots; late accepts hit the "lobby full" gate in
+        /// <see cref="AcceptInvite"/>).  Eligible = a connected player who
+        /// isn't the host, isn't already in this lobby, and isn't mid-match
+        /// in some other running game.  No capacity gate here: nobody has
+        /// joined yet, so the race-to-accept is the intended behaviour.
+        /// </summary>
+        public static void InviteToFill(LobbyKind kind, ulong hostId)
+        {
+            if (!NetworkRoles.IsServer) return;
+            var s = Get(kind);
+            if (s == null || !s.IsOpen || s.HostId != hostId)
+            {
+                Feedback(hostId, "You don't host this lobby.");
+                return;
+            }
+            if (s.Members.Count >= kind.MaxMembers())
+            {
+                Feedback(hostId, kind.DisplayName() + " lobby is already full.");
+                return;
+            }
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            if (pm == null) return;
+
+            int invited = 0;
+            foreach (var p in pm.GetPlayers())
+            {
+                if (p == null) continue;
+                ulong id = p.OwnerClientId;
+                if (id == hostId) continue;
+                if (s.Members.Contains(id)) continue;
+                if (IsInAnyRunningGame(id)) continue;   // don't pester mid-match players
+                try
+                {
+                    OpenWorldNetworkSync.SendLobbyInviteToClient(id, true, kind, hostId, s.HostName);
+                    Feedback(id, s.HostName + " invited you to " + kind.DisplayName() + ".  Open F1 or accept/decline.");
+                    invited++;
+                }
+                catch (System.Exception ex)
+                { Debug.LogWarning("[OWP] InviteToFill send failed: " + ex.Message); }
+            }
+
+            Feedback(hostId, invited > 0
+                ? ("Invited " + invited + " player" + (invited == 1 ? "" : "s") + " to fill the lobby.")
+                : "No eligible players to invite.");
+        }
+
+        // True if <paramref name="id"/> is a participant in any running
+        // minigame (so InviteToFill skips them).  Mirrors the resolve order
+        // in LeaveRunningGame.
+        private static bool IsInAnyRunningGame(ulong id)
+        {
+            try { if (DartsDuel.IsActive    && DartsDuel.IsParticipant(id))    return true; } catch { }
+            try { if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(id)) return true; } catch { }
+            try { if (CurlingDuel.IsActive  && CurlingDuel.IsParticipant(id))  return true; } catch { }
+            try { if (TimeTrial.IsActive    && TimeTrial.IsParticipant(id))    return true; } catch { }
+            return false;
+        }
+
         public static void AcceptInvite(LobbyKind kind, ulong clientId)
         {
             if (!NetworkRoles.IsServer) return;
@@ -439,6 +500,62 @@ namespace MyPuckMod.Lobby
             try { if (TimeTrial.IsActive    && TimeTrial.IsParticipant(clientId))    { TimeTrial.OnClientDisconnect(clientId, voluntary: true);    return; } } catch { }
         }
 
+        /// <summary>
+        /// Host (preserved from launch) or an admin removes another player
+        /// from a RUNNING game.  Resolves which game the target is in, checks
+        /// the caller's authority, then reuses that game's voluntary-disconnect
+        /// removal (turn fix-up, HUD teardown, spawn-block release).  Distinct
+        /// from <see cref="Kick"/>, which only touches the pre-launch lobby.
+        /// </summary>
+        public static void KickFromRunningGame(ulong callerId, ulong targetId)
+        {
+            if (!NetworkRoles.IsServer) return;
+            if (callerId == targetId)
+            {
+                Feedback(callerId, "Use LEAVE to exit a game yourself.");
+                return;
+            }
+
+            // Which running game is the target in?
+            LobbyKind kind;
+            if      (DartsDuel.IsActive    && DartsDuel.IsParticipant(targetId))    kind = LobbyKind.DartsDuel;
+            else if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(targetId)) kind = LobbyKind.SkeeballDuel;
+            else if (CurlingDuel.IsActive  && CurlingDuel.IsParticipant(targetId))  kind = LobbyKind.CurlingDuel;
+            else if (TimeTrial.IsActive    && TimeTrial.IsParticipant(targetId))    kind = LobbyKind.TimeTrial;
+            else { Feedback(callerId, "That player isn't in a running game."); return; }
+
+            // Authority: the game's preserved host, or any admin.
+            bool isHost  = GetRunningHost(kind) == callerId;
+            bool isAdmin = false;
+            try { isAdmin = PuckAttackBehaviour.IsHostOrAdminPublic(callerId); } catch { }
+            if (!isHost && !isAdmin)
+            {
+                Feedback(callerId, "Only the game's host or an admin can kick.");
+                return;
+            }
+
+            string name = ResolveName(targetId);
+            // Release the kicked player's per-participant spawn block first
+            // (mirrors LeaveRunningGame — the per-kind clear won't fire for a
+            // single kicked player).
+            try { PerPlayerConfigManager.UnblockSpawnFor(targetId); } catch { }
+            try
+            {
+                switch (kind)
+                {
+                    case LobbyKind.DartsDuel:    DartsDuel.OnClientDisconnect(targetId, voluntary: true);    break;
+                    case LobbyKind.SkeeballDuel: SkeeballDuel.OnClientDisconnect(targetId, voluntary: true); break;
+                    case LobbyKind.CurlingDuel:  CurlingDuel.OnClientDisconnect(targetId, voluntary: true);  break;
+                    case LobbyKind.TimeTrial:    TimeTrial.OnClientDisconnect(targetId, voluntary: true);    break;
+                }
+            }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] KickFromRunningGame removal failed: " + ex.Message); }
+
+            Feedback(callerId, "Kicked " + name + " from the " + kind.DisplayName() + " game.");
+            Feedback(targetId, "You were kicked from the " + kind.DisplayName() + " game.");
+        }
+
         public static void Cancel(LobbyKind kind, ulong callerId)
         {
             if (!NetworkRoles.IsServer) return;
@@ -517,12 +634,30 @@ namespace MyPuckMod.Lobby
         // Actually fire the activity — closes the lobby and dispatches
         // into the kind-specific Start.  Both the immediate Launch path
         // and the queue-drain auto-launch flow through here.
+        // Host of each currently-running game, snapshotted at launch.  The
+        // lobby's HostId is wiped by CloseInternal the instant the match
+        // starts, so we stash it here — that's what lets the host keep kick
+        // power for the whole match (see KickFromRunningGame).  Cleared when
+        // the game ends (OnActivityEnded).
+        private static readonly Dictionary<LobbyKind, ulong> _runningHost
+            = new Dictionary<LobbyKind, ulong>();
+
+        /// <summary>The clientId that hosted the launch of the running game
+        /// of <paramref name="kind"/>, or <see cref="State.NoHost"/> if none
+        /// is tracked.  Surfaced over the LIVE-card detail so the host's
+        /// client can show the KICK affordance.</summary>
+        public static ulong GetRunningHost(LobbyKind kind)
+            => _runningHost.TryGetValue(kind, out var h) ? h : State.NoHost;
+
         private static void LaunchInternal(State s)
         {
             LobbyKind kind = s.Kind;
             var snapshot = new List<ulong>(s.Members);
             byte modeByte  = s.Mode;
             byte modeParam = s.ModeParam;
+            // Stash the host BEFORE CloseInternal clears HostId, so the host
+            // keeps mid-match kick authority for this running game.
+            _runningHost[kind] = s.HostId;
             CloseInternal(s, null);
             Broadcast();
 
@@ -552,6 +687,10 @@ namespace MyPuckMod.Lobby
         public static void OnActivityEnded(LobbyKind kind)
         {
             if (!NetworkRoles.IsServer) return;
+            // The running game of this kind is over — drop its preserved host
+            // so a stale id can't authorise a kick into the NEXT match.  Done
+            // before the queue early-returns below so it always runs.
+            _runningHost.Remove(kind);
             var s = Get(kind);
             if (s == null || !s.IsOpen || !s.IsQueued) return;
             if (s.MatchReadyAtAbs > 0f) return; // already counting down

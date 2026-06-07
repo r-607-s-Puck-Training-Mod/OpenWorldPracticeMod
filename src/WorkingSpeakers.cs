@@ -417,10 +417,8 @@ namespace MyPuckMod
         {
             try
             {
-                string modPath = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-                if (string.IsNullOrEmpty(modPath)) return null;
-                string path = Path.Combine(modPath, DEFAULT_VIDEO_FILENAME);
-                if (!File.Exists(path)) return null;
+                string path = ModAssets.ResolvePath(DEFAULT_VIDEO_FILENAME);
+                if (path == null) return null;
                 return new Uri(path).AbsoluteUri;
             }
             catch (Exception ex)

@@ -651,11 +651,8 @@ namespace MyPuckMod
         {
             try
             {
-                string modPath = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-                if (string.IsNullOrEmpty(modPath)) return null;
-
-                string videoPath = Path.Combine(modPath, DEFAULT_VIDEO_FILENAME);
-                if (!File.Exists(videoPath)) return null;
+                string videoPath = ModAssets.ResolvePath(DEFAULT_VIDEO_FILENAME);
+                if (videoPath == null) return null;
 
                 // Uri does the file:// + URL-encoding for spaces.
                 return new Uri(videoPath).AbsoluteUri;

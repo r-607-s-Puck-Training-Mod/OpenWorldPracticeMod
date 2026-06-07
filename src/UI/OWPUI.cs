@@ -741,6 +741,11 @@ namespace MyPuckMod.UI
 
         private void Update()
         {
+            // Out-of-date Workshop popup: runs regardless of ModPresence (shows
+            // on the menu / locker room too) and is modal — while it's up, block
+            // F1 / keybinds / everything else this frame.
+            if (TickVersionPopup()) return;
+
             // Mod is inert on vanilla servers / when offline.  Force-hide the
             // panel if it happened to be open when ModPresence flipped off, and
             // ignore F1 / keybind dispatch entirely until we're back on a
@@ -1559,40 +1564,30 @@ namespace MyPuckMod.UI
 
             try
             {
-                string modPath = Path.GetDirectoryName(
-                    System.Reflection.Assembly.GetExecutingAssembly().Location);
-                if (string.IsNullOrEmpty(modPath)) return null;
-
-                string[] candidates =
+                string p = ModAssets.ResolvePath("welcome.png");
+                if (p == null)
                 {
-                    Path.Combine(modPath, "welcome.png"),
-                    Path.Combine(modPath, "Windows", "welcome.png"),
-                    Path.Combine(modPath, "Linux",   "welcome.png"),
-                };
-
-                foreach (var p in candidates)
-                {
-                    if (!File.Exists(p)) continue;
-                    byte[] bytes = File.ReadAllBytes(p);
-                    // mipChain=false / linear=false — these are UI assets, not
-                    // PBR textures; the default sRGB sampling renders them
-                    // exactly like the source file.
-                    var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
-                    tex.name = "OWP_WelcomeImage";
-                    tex.hideFlags = HideFlags.HideAndDontSave;
-                    if (tex.LoadImage(bytes))
-                    {
-                        _welcomeTexture = tex;
-                        Debug.Log("[OWP] Welcome image loaded from " + p
-                                  + " (" + tex.width + "x" + tex.height + ").");
-                        return _welcomeTexture;
-                    }
-                    Debug.LogWarning("[OWP] welcome.png found at " + p
-                                     + " but Texture2D.LoadImage failed.");
-                    UnityEngine.Object.Destroy(tex);
+                    Debug.LogWarning("[OWP] welcome.png not found in assets/ next to mod DLL — Welcome tab will use text fallback.");
+                    return null;
                 }
 
-                Debug.LogWarning("[OWP] welcome.png not found next to mod DLL — Welcome tab will use text fallback.");
+                byte[] bytes = File.ReadAllBytes(p);
+                // mipChain=false / linear=false — these are UI assets, not
+                // PBR textures; the default sRGB sampling renders them
+                // exactly like the source file.
+                var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                tex.name = "OWP_WelcomeImage";
+                tex.hideFlags = HideFlags.HideAndDontSave;
+                if (tex.LoadImage(bytes))
+                {
+                    _welcomeTexture = tex;
+                    Debug.Log("[OWP] Welcome image loaded from " + p
+                              + " (" + tex.width + "x" + tex.height + ").");
+                    return _welcomeTexture;
+                }
+                Debug.LogWarning("[OWP] welcome.png found at " + p
+                                 + " but Texture2D.LoadImage failed.");
+                UnityEngine.Object.Destroy(tex);
             }
             catch (Exception ex)
             {
@@ -3420,12 +3415,29 @@ namespace MyPuckMod.UI
         private UITK.VisualElement _duelPickerPanel;
         private UITK.VisualElement _duelPickerListVE;
         private UITK.Label         _duelPickerTitleLabel;
+        // Lobby kind the picker is inviting into (only meaningful while
+        // _pickerIsLobbyMode).  Drives the "INVITE TO FILL" button.
+        private MyPuckMod.Lobby.LobbyKind _pickerLobbyKind;
+        // "INVITE TO FILL" button — shown only in lobby-invite mode; blasts
+        // an invite to every eligible player at once (op 10).
+        private UITK.Button _pickerFillBtn;
+        // Kick mode: the picker is being used to KICK a player from a running
+        // game (op 11) rather than to invite.  Recolours the per-row button to
+        // "KICK" and hides the fill button.
+        private bool _pickerKickMode;
+        // Per-row action button label ("INVITE" / "KICK").
+        private string _pickerActionLabel = "INVITE";
 
         private void ShowDuelPickerModal()
         {
             if (_duelPickerBackdrop == null) BuildDuelPickerModal();
             if (_duelPickerBackdrop == null) return;
             if (_duelPickerTitleLabel != null) _duelPickerTitleLabel.text = _pickerTitle;
+            // The fill button only makes sense for a lobby INVITE (a darts/
+            // duel challenge is 1v1; kick mode invites nobody).
+            if (_pickerFillBtn != null)
+                _pickerFillBtn.style.display = (_pickerIsLobbyMode && !_pickerKickMode)
+                    ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             RefreshDuelPickerList();
             _duelPickerBackdrop.style.display = UITK.DisplayStyle.Flex;
         }
@@ -3437,6 +3449,8 @@ namespace MyPuckMod.UI
             _pickerTitle = title;
             _pickerInviteCommandPrefix = commandPrefix;
             _pickerIsLobbyMode = false;
+            _pickerKickMode = false;
+            _pickerActionLabel = "INVITE";
             _pickerOnInviteClick = (clientId, username) =>
             {
                 try { Net.OpenWorldNetworkSync.SendCommandToServer(commandPrefix + " " + username); }
@@ -3451,10 +3465,33 @@ namespace MyPuckMod.UI
         {
             _pickerTitle = "INVITE TO " + kind.DisplayName().ToUpper();
             _pickerIsLobbyMode = true;
+            _pickerKickMode = false;
+            _pickerActionLabel = "INVITE";
+            _pickerLobbyKind = kind;
             _pickerOnInviteClick = (clientId, username) =>
             {
                 try { Net.OpenWorldNetworkSync.SendLobbyActionToServer(5, (byte)kind, clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] Lobby invite send failed: " + ex.Message); }
+            };
+            ShowDuelPickerModal();
+        }
+
+        // Kick-mode opener: the picker lists connected players; clicking a row
+        // sends a kick-from-running-game action (op 11) for that clientId.  The
+        // server resolves which game they're in and enforces host/admin rights,
+        // so listing everyone (not just participants) is harmless — a stray
+        // pick just gets a "not in a running game" feedback.
+        internal void ShowLobbyKickPickerModal(MyPuckMod.Lobby.LobbyKind kind)
+        {
+            _pickerTitle = "KICK FROM " + kind.DisplayName().ToUpper();
+            _pickerIsLobbyMode = true;   // keep F1 open after the pick
+            _pickerKickMode = true;
+            _pickerActionLabel = "KICK";
+            _pickerLobbyKind = kind;
+            _pickerOnInviteClick = (clientId, username) =>
+            {
+                try { Net.OpenWorldNetworkSync.SendLobbyActionToServer(11, (byte)kind, clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Lobby kick send failed: " + ex.Message); }
             };
             ShowDuelPickerModal();
         }
@@ -3523,6 +3560,21 @@ namespace MyPuckMod.UI
             btnRow.style.flexDirection = UITK.FlexDirection.Row;
             btnRow.style.marginTop = 10;
             btnRow.style.justifyContent = UITK.Justify.Center;
+
+            // INVITE TO FILL — lobby-mode only (toggled in ShowDuelPickerModal).
+            // Blasts an invite to every eligible player so the host doesn't
+            // have to click each one; whoever accepts first claims the slots.
+            _pickerFillBtn = MakePopupButton("INVITE TO FILL", Accent, AccentDim);
+            _pickerFillBtn.style.minWidth = 150; _pickerFillBtn.style.maxWidth = 170;
+            _pickerFillBtn.style.marginRight = 8;
+            _pickerFillBtn.style.display = UITK.DisplayStyle.None;
+            _pickerFillBtn.clicked += () =>
+            {
+                try { Net.OpenWorldNetworkSync.SendLobbyActionToServer(10, (byte)_pickerLobbyKind, 0); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Invite-to-fill send failed: " + ex.Message); }
+                HideDuelPickerModal();
+            };
+            btnRow.Add(_pickerFillBtn);
 
             var cancelBtn = MakePopupButton("CLOSE", new Color(0.7f, 0.7f, 0.75f, 1f), ButtonBg);
             cancelBtn.style.minWidth = 120; cancelBtn.style.maxWidth = 120;
@@ -4278,7 +4330,7 @@ namespace MyPuckMod.UI
             row.Add(nameLabel);
 
             var invite = new UITK.Button();
-            invite.text = "INVITE";
+            invite.text = _pickerActionLabel;
             invite.style.height = 26;
             invite.style.minWidth = 90; invite.style.maxWidth = 90;
             invite.style.paddingLeft = 0; invite.style.paddingRight = 0;
@@ -4286,8 +4338,12 @@ namespace MyPuckMod.UI
             invite.style.borderTopLeftRadius = 13; invite.style.borderTopRightRadius = 13;
             invite.style.borderBottomLeftRadius = 13; invite.style.borderBottomRightRadius = 13;
             SetBorderWidth(invite, 1f);
-            SetBorderColor(invite, Accent);
-            invite.style.backgroundColor = new UITK.StyleColor(AccentDim);
+            // Kick mode tints the action button red so it reads as destructive.
+            Color rowAccent = _pickerKickMode ? Danger : Accent;
+            SetBorderColor(invite, rowAccent);
+            invite.style.backgroundColor = new UITK.StyleColor(_pickerKickMode
+                ? new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f)
+                : AccentDim);
             invite.style.color = TextPrimary;
             invite.style.unityFontStyleAndWeight = FontStyle.Bold;
             invite.style.fontSize = 11;

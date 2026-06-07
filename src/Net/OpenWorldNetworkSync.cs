@@ -954,6 +954,14 @@ namespace MyPuckMod.Net
                 catch (Exception ex) { Debug.LogWarning("[OWP] TimeTrial.OnClientDisconnect threw: " + ex.Message); }
                 try { SkeeballDuel.OnClientDisconnect(clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] SkeeballDuel.OnClientDisconnect threw: " + ex.Message); }
+                // CurlingDuel was missing here: a curling participant who HARD-
+                // disconnects (quit / crash / dropped connection) is gone from
+                // ConnectedClientsIds, so TickSpectatorChecks' poll never sees
+                // them either — leaving the round stuck waiting on the vanished
+                // thrower (SpawnStoneForActiveThrower keeps returning on the null
+                // Player) and unplayable for everyone else.
+                try { CurlingDuel.OnClientDisconnect(clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] CurlingDuel.OnClientDisconnect threw: " + ex.Message); }
                 try { MyPuckMod.Lobby.ActivityLobby.OnClientDisconnect(clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] ActivityLobby.OnClientDisconnect threw: " + ex.Message); }
                 try { IdleSpawnPrompt.OnClientDisconnect(clientId); }
@@ -2224,6 +2232,7 @@ namespace MyPuckMod.Net
             public ushort PuckId;
             public float R, G, B;
             public float Scale;
+            public byte Skin;   // 0 = none (use tint), 1 = blue skin, 2 = red skin
         }
         public static readonly System.Collections.Generic.Queue<PendingCurlingStone> PendingCurlingStones
             = new System.Collections.Generic.Queue<PendingCurlingStone>();
@@ -2235,7 +2244,7 @@ namespace MyPuckMod.Net
         /// dedicated-server clients too.  Host short-circuits by direct
         /// local apply since CMM doesn't loop back to self.
         /// </summary>
-        public static void BroadcastCurlingStoneVisual(ushort puckId, Color tint, float scale)
+        public static void BroadcastCurlingStoneVisual(ushort puckId, Color tint, float scale, byte skin)
         {
             // Host: apply locally so the host's own client sees the
             // same render as remote clients (the server side already
@@ -2253,7 +2262,7 @@ namespace MyPuckMod.Net
             if (!TryGetServerCmm(out var cmm, out _)) return;
             try
             {
-                int cap = 2 + 4 + 4 + 4 + 4 + 8;
+                int cap = 2 + 4 + 4 + 4 + 4 + 1 + 8;
                 var writer = new FastBufferWriter(cap, Allocator.Temp, cap);
                 try
                 {
@@ -2262,6 +2271,7 @@ namespace MyPuckMod.Net
                     writer.WriteValueSafe(tint.g);
                     writer.WriteValueSafe(tint.b);
                     writer.WriteValueSafe(scale);
+                    writer.WriteValueSafe(skin);
                     cmm.SendNamedMessageToAll(CMM_CURLING_STONE, writer);
                 }
                 finally { writer.Dispose(); }
@@ -2282,9 +2292,10 @@ namespace MyPuckMod.Net
                 reader.ReadValueSafe(out float g);
                 reader.ReadValueSafe(out float b);
                 reader.ReadValueSafe(out float scale);
+                reader.ReadValueSafe(out byte skin);
                 PendingCurlingStones.Enqueue(new PendingCurlingStone
                 {
-                    PuckId = puckId, R = r, G = g, B = b, Scale = scale,
+                    PuckId = puckId, R = r, G = g, B = b, Scale = scale, Skin = skin,
                 });
             }
             catch (Exception ex)
@@ -3060,6 +3071,7 @@ namespace MyPuckMod.Net
             public int      ElapsedSec;    // seconds since the match went live
             public string   ScoreText;     // short standings line (may be empty)
             public string[] PlayerNames;   // participants
+            public ulong    HostId;        // launch host (drives the LIVE-card KICK button); NoHost if none
         }
         public static RunningActivitySnapshot[] RunningActivities
             = System.Array.Empty<RunningActivitySnapshot>();
@@ -3372,6 +3384,12 @@ namespace MyPuckMod.Net
                 // a participant of.  Distinct from op 2 (Leave) which
                 // only touches the pre-launch lobby queue.
                 case 8: MyPuckMod.Lobby.ActivityLobby.LeaveRunningGame(senderId);  break;
+                // Host blasts an invite to every eligible player to fill the
+                // open lobby slots (whoever accepts first claims them).
+                case 10: MyPuckMod.Lobby.ActivityLobby.InviteToFill(k, senderId); break;
+                // Host (preserved from launch) or admin kicks targetId out of
+                // the running game they're in.
+                case 11: MyPuckMod.Lobby.ActivityLobby.KickFromRunningGame(senderId, targetId); break;
                 default:
                     Debug.LogWarning("[OWP] Unknown lobby action op: " + op);
                     break;
@@ -3656,6 +3674,7 @@ namespace MyPuckMod.Net
                     int e = r.ElapsedSec < 0 ? 0 : (r.ElapsedSec > ushort.MaxValue ? ushort.MaxValue : r.ElapsedSec);
                     ms.WriteByte((byte)(e & 0xFF));
                     ms.WriteByte((byte)((e >> 8) & 0xFF));
+                    WriteUlong(ms, r.HostId);
                     WriteShortString(ms, r.ScoreText);
                     int nc = r.PlayerNames != null ? Math.Min(r.PlayerNames.Length, 255) : 0;
                     ms.WriteByte((byte)nc);
@@ -3695,6 +3714,7 @@ namespace MyPuckMod.Net
                     ElapsedSec  = elapsed,
                     ScoreText   = score ?? "",
                     PlayerNames = names != null ? names.ToArray() : System.Array.Empty<string>(),
+                    HostId      = MyPuckMod.Lobby.ActivityLobby.GetRunningHost(kind),
                 });
             }
             catch (Exception ex)
@@ -3744,6 +3764,7 @@ namespace MyPuckMod.Net
                         snap.Mode       = (byte)ms.ReadByte();
                         int lo = ms.ReadByte(); int hi = ms.ReadByte();
                         snap.ElapsedSec = lo | (hi << 8);
+                        snap.HostId     = ReadUlong(ms);
                         snap.ScoreText  = ReadShortString(ms);
                         int nc = ms.ReadByte();
                         if (nc < 0) nc = 0;

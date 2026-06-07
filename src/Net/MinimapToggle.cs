@@ -977,36 +977,27 @@ namespace MyPuckMod.Net
 
             try
             {
-                string modPath = Path.GetDirectoryName(
-                    System.Reflection.Assembly.GetExecutingAssembly().Location);
-                if (string.IsNullOrEmpty(modPath)) return null;
-
-                string[] candidates =
+                string p = ModAssets.ResolvePath(fileName);
+                if (p == null)
                 {
-                    Path.Combine(modPath, fileName),
-                    Path.Combine(modPath, "Windows", fileName),
-                    Path.Combine(modPath, "Linux",   fileName),
-                };
-
-                foreach (var p in candidates)
-                {
-                    if (!File.Exists(p)) continue;
-                    byte[] bytes = File.ReadAllBytes(p);
-                    var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
-                    tex.name = texName;
-                    tex.hideFlags = HideFlags.HideAndDontSave;
-                    if (tex.LoadImage(bytes))
-                    {
-                        cache = tex;
-                        Debug.Log("[OWP] " + fileName + " loaded from " + p
-                                  + " (" + tex.width + "x" + tex.height + ").");
-                        return cache;
-                    }
-                    UnityEngine.Object.Destroy(tex);
-                    Debug.LogWarning("[OWP] " + fileName + " found at " + p
-                                     + " but Texture2D.LoadImage failed.");
+                    Debug.LogWarning("[OWP] " + fileName + " not found in assets/ next to mod DLL.");
+                    return null;
                 }
-                Debug.LogWarning("[OWP] " + fileName + " not found next to mod DLL.");
+
+                byte[] bytes = File.ReadAllBytes(p);
+                var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                tex.name = texName;
+                tex.hideFlags = HideFlags.HideAndDontSave;
+                if (tex.LoadImage(bytes))
+                {
+                    cache = tex;
+                    Debug.Log("[OWP] " + fileName + " loaded from " + p
+                              + " (" + tex.width + "x" + tex.height + ").");
+                    return cache;
+                }
+                UnityEngine.Object.Destroy(tex);
+                Debug.LogWarning("[OWP] " + fileName + " found at " + p
+                                 + " but Texture2D.LoadImage failed.");
             }
             catch (Exception ex)
             {

@@ -46,6 +46,12 @@ namespace MyPuckMod.UI
         private readonly Dictionary<LobbyKind, UITK.Label> _runningScoreLabels   = new Dictionary<LobbyKind, UITK.Label>();
         private readonly Dictionary<LobbyKind, UITK.Label> _runningPlayersLabels = new Dictionary<LobbyKind, UITK.Label>();
         private readonly Dictionary<LobbyKind, UITK.Label> _runningModeLabels    = new Dictionary<LobbyKind, UITK.Label>();
+        // Whether each LIVE card was built with a KICK button (host/admin).
+        // The host-id that grants kick rights arrives in the detail packet,
+        // which can land AFTER the card was first built — so a change here
+        // forces a rebuild (see RefreshRunningActivityDetail) instead of the
+        // button silently never appearing for the whole match.
+        private readonly Dictionary<LobbyKind, bool> _runningCardCanKick = new Dictionary<LobbyKind, bool>();
 
         // ── Invite popup (sibling of darts challenge popup) ─────────
         private UITK.VisualElement _lobbyInvitePopup;
@@ -451,6 +457,7 @@ namespace MyPuckMod.UI
             _runningScoreLabels.Clear();
             _runningPlayersLabels.Clear();
             _runningModeLabels.Clear();
+            _runningCardCanKick.Clear();
 
             var snaps = OpenWorldNetworkSync.LobbySnapshots;
             int openCount = snaps != null ? snaps.Length : 0;
@@ -620,16 +627,28 @@ namespace MyPuckMod.UI
             var hud = UI.ActivityHud.Instance;
             bool selfParticipating = hud != null && hud.IsActive && hud.ParticipantKind == kind;
             bool isAdmin = OpenWorldNetworkSync.IsLocalAdmin;
-            if (selfParticipating || isAdmin)
+            // The launch host (preserved server-side, sent in the detail) and
+            // admins can kick a player mid-match.  Tracked so a host-id that
+            // arrives after this card was built triggers a rebuild.
+            bool canKick = LiveCardCanKick(kind);
+            _runningCardCanKick[kind] = canKick;
+            if (selfParticipating || canKick)
             {
                 var actionRow = new UITK.VisualElement();
                 actionRow.style.flexDirection = UITK.FlexDirection.Row;
+                actionRow.style.flexWrap = UITK.Wrap.Wrap;
                 actionRow.style.marginTop = 6;
 
                 if (selfParticipating)
                     AddLobbyAction(actionRow, "LEAVE",
                         Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
                         () => SendLobbyAction(8, kind, 0));
+
+                // Host / admin: pick a player to kick out of the running game.
+                if (canKick)
+                    AddLobbyAction(actionRow, "KICK",
+                        Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
+                        () => ShowLobbyKickPickerModal(kind));
 
                 if (isAdmin)
                     AddLobbyAction(actionRow, "CANCEL",
@@ -671,6 +690,21 @@ namespace MyPuckMod.UI
             }
             if (structuralMismatch) { RefreshLobbyUI(); return; }
 
+            // KICK-eligibility can flip after a card was built — the host-id
+            // that grants it rides the detail packet, which may land a beat
+            // after the card first appeared.  If it changed for any card, do a
+            // full rebuild so the button is added/removed (the in-place pass
+            // below only touches text labels, not the action row).
+            for (int i = 0; i < rows.Length; i++)
+            {
+                var kind = (LobbyKind)rows[i].Kind;
+                if (_runningCardCanKick.TryGetValue(kind, out var was) && was != LiveCardCanKick(kind))
+                {
+                    RefreshLobbyUI();
+                    return;
+                }
+            }
+
             for (int i = 0; i < rows.Length; i++)
             {
                 var r = rows[i];
@@ -699,6 +733,20 @@ namespace MyPuckMod.UI
                 ml.text = "MODE: " + m.ToUpper();
                 ml.style.display = UITK.DisplayStyle.Flex;
             }
+        }
+
+        // Whether the local player may KICK from the running game of this
+        // kind: any admin, or the launch host carried in the detail's HostId.
+        // The TryGetRunningDetail gate (false when no detail has arrived) also
+        // avoids the default-HostId-0 matching a server-host whose localId is
+        // 0 before the real host-id lands.
+        private bool LiveCardCanKick(LobbyKind kind)
+        {
+            if (OpenWorldNetworkSync.IsLocalAdmin) return true;
+            if (!TryGetRunningDetail(kind, out var d)) return false;
+            ulong localId = Unity.Netcode.NetworkManager.Singleton != null
+                ? Unity.Netcode.NetworkManager.Singleton.LocalClientId : ulong.MaxValue;
+            return d.HostId == localId;
         }
 
         // Find the running-activity detail row for a kind.  Returns a
@@ -2179,7 +2227,7 @@ namespace MyPuckMod.UI
             box.Add(_idleSpawnPromptCheckMark);
             checkRow.Add(box);
 
-            var checkLabel = new UITK.Label("Don't show this again");
+            var checkLabel = new UITK.Label("Don't show again  ·  or press [Backspace]");
             checkLabel.style.fontSize = 12;
             checkLabel.style.color = TextMuted;
             ForceUIFont(checkLabel);
@@ -2237,6 +2285,15 @@ namespace MyPuckMod.UI
             if (_idleSpawnPromptPanel != null
                 && _idleSpawnPromptPanel.style.display == UITK.DisplayStyle.Flex)
                 _idleSpawnPromptPanel.BringToFront();
+
+            // Hotkey opt-out.  The "don't show again" checkbox only works with
+            // a free cursor (F1 open), but the nudge fires during normal play
+            // when the cursor is locked to the camera — so the mouse can't
+            // reach it.  Backspace (not a gameplay/movement key) while the
+            // nudge is visible sets the opt-out and hides it.  Skipped while
+            // chat is open so it doesn't swallow a backspace mid-message.
+            if (!IsChatOpen() && WasKeyPressedThisFrame(KeyCode.Backspace))
+                ToggleIdleSpawnPromptOptOut();
         }
 
         // Flip the "don't show again" opt-out and persist it.  Ticking it
