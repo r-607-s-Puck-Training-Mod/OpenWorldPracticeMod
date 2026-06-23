@@ -523,6 +523,117 @@ namespace MyPuckMod.Net
             }
         }
 
+        /// <summary>Which activity's records an admin reset targets.</summary>
+        public enum LbActivity { TimeTrial, Skeeball, Darts, Target, All }
+
+        /// <summary>
+        /// Admin reset: wipe every player's PBs for <paramref name="which"/>
+        /// activity (or all), leaving the others intact.  Saves, re-broadcasts
+        /// the leaderboard, and re-syncs connected clients so their HUD PB
+        /// suffix clears without a reconnect.  Returns how many records had a
+        /// PB cleared for that activity.
+        /// </summary>
+        public static int ResetActivity(LbActivity which)
+        {
+            if (!NetworkRoles.IsServer) return 0;
+            EnsureLoaded();
+            bool tt   = which == LbActivity.TimeTrial || which == LbActivity.All;
+            bool skee = which == LbActivity.Skeeball  || which == LbActivity.All;
+            bool dart = which == LbActivity.Darts     || which == LbActivity.All;
+            bool targ = which == LbActivity.Target    || which == LbActivity.All;
+
+            int cleared = 0;
+            foreach (var kv in _byId)
+            {
+                var rec = kv.Value;
+                bool had = false;
+                if (tt)
+                {
+                    if (rec.timeTrialBestNormal >= 0f || rec.timeTrialBestHard >= 0f) had = true;
+                    rec.timeTrialBestNormal = -1f; rec.timeTrialBestHard = -1f;
+                }
+                if (skee)
+                {
+                    if (rec.skeeballHigh6 >= 0 || rec.skeeballHigh9 >= 0 || rec.skeeballHigh16 >= 0) had = true;
+                    rec.skeeballHigh6 = -1; rec.skeeballHigh9 = -1; rec.skeeballHigh16 = -1;
+                }
+                if (dart)
+                {
+                    if (rec.dartsBestHighScore >= 0 || rec.dartsBestDartsBust >= 0 || rec.dartsBestDartsNoBust >= 0) had = true;
+                    rec.dartsBestHighScore = -1; rec.dartsBestDartsBust = -1; rec.dartsBestDartsNoBust = -1;
+                }
+                if (targ)
+                {
+                    if (rec.targetEasyMaxHits >= 0 || rec.targetMaxHits >= 0 || rec.targetHardMaxHits >= 0) had = true;
+                    rec.targetEasyMaxHits = -1; rec.targetMaxHits = -1; rec.targetHardMaxHits = -1;
+                }
+                if (had) cleared++;
+            }
+            PersistAndBroadcastAll();
+            Debug.Log("[OWP] PlayerRecords: " + which + " PBs reset (" + cleared + " record(s) cleared).");
+            return cleared;
+        }
+
+        /// <summary>Legacy alias for the time-trial reset (drives /ttreset).</summary>
+        public static int ResetTimeTrials() => ResetActivity(LbActivity.TimeTrial);
+
+        /// <summary>
+        /// Admin: remove ONE player's entire record entry — for scrubbing a
+        /// single cheater instead of wiping the whole board.  Matches by exact
+        /// Steam ID, else a case-insensitive name substring.  Returns a feedback
+        /// string (removed / not found / ambiguous).
+        /// </summary>
+        public static string RemovePlayer(string fragment)
+        {
+            if (!NetworkRoles.IsServer) return "Server only.";
+            if (string.IsNullOrWhiteSpace(fragment)) return "Usage: lbremove <player or steamId>";
+            EnsureLoaded();
+            string raw = fragment.Trim();
+            string lower = raw.ToLowerInvariant();
+
+            // Exact Steam ID wins outright.
+            if (_byId.TryGetValue(raw, out var exact))
+            {
+                string n = exact.name;
+                _byId.Remove(raw);
+                PersistAndBroadcastAll();
+                return "Removed records for " + (string.IsNullOrEmpty(n) ? raw : n) + ".";
+            }
+
+            // Otherwise case-insensitive name substring — must be unique.
+            string matchKey = null, matchName = null; int hits = 0;
+            foreach (var kv in _byId)
+            {
+                var name = kv.Value.name;
+                if (string.IsNullOrEmpty(name)) continue;
+                if (name.ToLowerInvariant().IndexOf(lower, StringComparison.Ordinal) < 0) continue;
+                matchKey = kv.Key; matchName = name; hits++;
+            }
+            if (hits == 0) return "No record matches '" + raw + "'.";
+            if (hits > 1)  return "'" + raw + "' matches " + hits + " players — be more specific.";
+            _byId.Remove(matchKey);
+            PersistAndBroadcastAll();
+            return "Removed records for " + matchName + ".";
+        }
+
+        // Save + re-broadcast the leaderboard + re-sync every connected client's
+        // own record so HUD PB suffixes update live.  Shared by the admin
+        // reset / remove paths.
+        private static void PersistAndBroadcastAll()
+        {
+            Save();
+            try { OpenWorldNetworkSync.BroadcastLeaderboard(ComputeLeaderboard()); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: leaderboard broadcast failed: " + ex.Message); }
+            try
+            {
+                var nm = Unity.Netcode.NetworkManager.Singleton;
+                if (nm != null)
+                    foreach (var cid in nm.ConnectedClientsIds)
+                        SyncToClientOnConnect(cid);
+            }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: client re-sync failed: " + ex.Message); }
+        }
+
         private static void PersistAndSync(ulong clientId, PlayerRecord rec)
         {
             Save();

@@ -56,7 +56,7 @@ namespace MyPuckMod
         // We store the scale directly (not the preset enum) because for
         // Custom presets the scale is per-owner and can't be derived
         // remotely from the enum alone — the server sends the scale inline.
-        private static readonly Dictionary<ushort, float> _pendingClientScales = new Dictionary<ushort, float>();
+        private static readonly Dictionary<ushort, Vector3> _pendingClientScales = new Dictionary<ushort, Vector3>();
 
         private static Action<Dictionary<string, object>> _onPuckSpawned;
         private static Action<Dictionary<string, object>> _onPlayerBodySpawned;
@@ -475,7 +475,7 @@ namespace MyPuckMod
 
             if (preset != ConfigPreset.Vanilla)
             {
-                ApplyPuckScale(puck, ResolvedPuckScale(id, preset));
+                ApplyPuckScale(puck, ResolvedPuckScaleVec(id, preset));
                 try { Net.OpenWorldNetworkSync.BroadcastConfigPreset((ushort)puck.NetworkObjectId, preset); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] BroadcastConfigPreset on spawn failed: " + ex.Message); }
             }
@@ -537,7 +537,7 @@ namespace MyPuckMod
             {
                 try { Net.PlayerConfigPatches.ApplyPuckOneShot(puck); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] ApplyPuckOneShot reapply failed: " + ex.Message); }
-                ApplyPuckScale(puck, ResolvedPuckScale(clientId, preset));
+                ApplyPuckScale(puck, ResolvedPuckScaleVec(clientId, preset));
                 try { Net.OpenWorldNetworkSync.BroadcastConfigPreset((ushort)puck.NetworkObjectId, preset); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] BroadcastConfigPreset reapply failed: " + ex.Message); }
             }
@@ -549,14 +549,13 @@ namespace MyPuckMod
         /// stored user values (falling back to 1.0× if the user hasn't
         /// pushed any yet).
         /// </summary>
-        internal static float ResolvedPuckScale(ulong clientId, ConfigPreset preset)
+        internal static Vector3 ResolvedPuckScaleVec(ulong clientId, ConfigPreset preset)
         {
-            if (preset == ConfigPreset.Custom)
-            {
-                var custom = GetCustomValuesFor(clientId);
-                return custom != null ? custom.PuckScale : 1f;
-            }
-            return ConfigPresets.GetPuckScale(preset);
+            PresetValues v = preset == ConfigPreset.Custom
+                ? GetCustomValuesFor(clientId)
+                : ConfigPresets.Get(preset);
+            // null (Vanilla / no custom values yet) → (1,1,1).
+            return ConfigPresets.ComposePuckScale(v);
         }
 
         /// <summary>
@@ -612,10 +611,10 @@ namespace MyPuckMod
             }
         }
 
-        private static void ApplyPuckScale(Puck puck, float scale)
+        private static void ApplyPuckScale(Puck puck, Vector3 scale)
         {
             if (puck == null) return;
-            puck.transform.localScale = Vector3.one * scale;
+            puck.transform.localScale = scale;
         }
 
         /// <summary>
@@ -636,7 +635,7 @@ namespace MyPuckMod
         /// (logged); the authoritative scale comes from the wire — for
         /// Custom presets remote clients can't derive scale from the enum.
         /// </summary>
-        public static void ApplyClientConfigPreset(ushort puckId, ConfigPreset preset, float scale)
+        public static void ApplyClientConfigPreset(ushort puckId, ConfigPreset preset, Vector3 scale)
         {
             var pm = MonoBehaviourSingleton<PuckManager>.Instance;
             if (pm != null)
@@ -645,7 +644,7 @@ namespace MyPuckMod
                 {
                     if (puck == null) continue;
                     if ((ushort)puck.NetworkObjectId != puckId) continue;
-                    puck.transform.localScale = Vector3.one * scale;
+                    puck.transform.localScale = scale;
                     _pendingClientScales.Remove(puckId);
                     return;
                 }
@@ -670,7 +669,7 @@ namespace MyPuckMod
             ushort puckId = (ushort)puck.NetworkObjectId;
             if (_pendingClientScales.TryGetValue(puckId, out var scale))
             {
-                puck.transform.localScale = Vector3.one * scale;
+                puck.transform.localScale = scale;
                 _pendingClientScales.Remove(puckId);
                 Debug.Log("[OWP] Applied pending puck scale " + scale.ToString("0.00")
                           + " to puck " + puckId + " on spawn (race fix).");

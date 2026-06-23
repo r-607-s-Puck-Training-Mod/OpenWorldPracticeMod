@@ -84,6 +84,20 @@ namespace MyPuckMod
         // as a steady warning while the puck stays out of range, then
         // clears back to the normal objective once it's recovered.
         private const float PenaltyFlashSec      = 2.5f;
+        // Anti-shortcut (loop course): a checkpoint crossing's heading is only
+        // trusted above this body speed (m²/s², i.e. 0.5 m/s), and a later
+        // crossing counts as a turn-around when its heading dots the recorded
+        // forward below CheckpointBackwardDot (clearly backward, not a glancing
+        // near-perpendicular pass).
+        private const float CheckpointMinDirSpeedSq = 0.25f;
+        private const float CheckpointBackwardDot   = -0.25f;
+        // Net forward distance (m, along the entry heading) the body must gain
+        // from entering the checkpoint to fully leaving it for the crossing to
+        // count as a real through-pass.  Backing out the same side nets ≤0.
+        private const float CheckpointMinThroughDist = 0.1f;
+        // How long the red "WRONG WAY" HUD banner stays up after a bad
+        // checkpoint crossing (matched to the head-pop lifetime).
+        private const float WrongWayFlashSec = 2.5f;
         // How long the green "FINISHED 00:48" / DNF results screen sticks
         // around on each participant's HUD after a natural completion,
         // before the trial actually tears down.  Cancel / ForceCancel skip
@@ -155,6 +169,28 @@ namespace MyPuckMod
             public bool PuckCrossedCheckpoint;
             public bool BodyCrossedFinish;
             public bool PuckCrossedFinish;
+
+            // Anti-shortcut (the course is a loop).  The direction the body
+            // first crossed the checkpoint, horizontal + normalized.  A legit
+            // run crosses the checkpoint once moving this way; the "go through
+            // then turn around" cheat re-crosses it BACKWARD on the way back to
+            // the finish.  A backward through-crossing revokes the checkpoint
+            // (see OnCheckpointTrigger), so the shortcut finish fails the
+            // CheckpointPassed gate and the racer has to skate the full loop.
+            public Vector3 CheckpointForward;
+            public bool    CheckpointForwardSet;
+            // Through-crossing tracking for the checkpoint gate.  The body is
+            // only credited once it ENTERS one side and LEAVES the far side —
+            // turning around while still inside the trigger and backing out the
+            // same side nets ~zero forward progress and doesn't count.  The gate
+            // can be several colliders, so reference-count the body's presence
+            // and judge the crossing once it has fully left.
+            public int     CpBodyInside;
+            public Vector3 CpEnterPos;
+            public Vector3 CpEnterVel;
+            // While in the future, the HUD objective shows a red "WRONG WAY"
+            // banner (set by EmitWrongWay when a checkpoint crossing is bad).
+            public float   WrongWayFlashUntilAbs;
 
             // Wall-clock the last puck-too-far penalty fired, to space
             // the +5s penalties to one per PenaltyCooldownSec while the
@@ -528,7 +564,22 @@ namespace MyPuckMod
                 EmitPenaltyPop(entry.ClientId, player.PlayerBody.transform.position, SpawnPenaltySeconds);
         }
 
-        public static void OnTrigger_CheckPoint(ulong clientId, TriggerBodyKind kind)
+        /// <summary>
+        /// Checkpoint gate handler — fires on BOTH enter and exit (the body
+        /// path needs the exit to confirm a real through-crossing).
+        ///
+        /// Anti-shortcut (the course is a loop): the body is credited only when
+        /// it enters one side of the gate and fully leaves the FAR side.
+        /// Turning around while still inside and backing out the same side nets
+        /// ~zero forward progress and is ignored — that was the "turn around
+        /// without leaving the trigger" exploit.  A genuine BACKWARD through-
+        /// crossing (a full U-turn re-cross) revokes the checkpoint so the
+        /// shortcut finish fails the CheckpointPassed gate.  Players may run the
+        /// loop either direction; only reversing through the checkpoint is
+        /// caught.  The puck just latches on entry — the body's through-gate is
+        /// what blocks the cheat (both are required to pass).
+        /// </summary>
+        public static void OnCheckpointTrigger(ulong clientId, TriggerBodyKind kind, bool entering)
         {
             if (_state != GlobalState.Running) return;
             if (!_players.TryGetValue(clientId, out var entry)) return;
@@ -536,14 +587,77 @@ namespace MyPuckMod
             // Pre-start crossings are ignored — must skate out of queue first.
             if (entry.State == PlayerState.NotStarted) return;
 
-            bool wasPassed = entry.CheckpointPassed;
-            if (kind == TriggerBodyKind.Player) entry.BodyCrossedCheckpoint = true;
-            else                                 entry.PuckCrossedCheckpoint = true;
-
-            if (!wasPassed && entry.CheckpointPassed)
+            if (kind == TriggerBodyKind.Puck)
             {
-                entry.State = PlayerState.HitCheckpoint;
+                if (!entering) return;
+                bool wasPassedP = entry.CheckpointPassed;
+                entry.PuckCrossedCheckpoint = true;
+                if (!wasPassedP && entry.CheckpointPassed) entry.State = PlayerState.HitCheckpoint;
+                return;
             }
+
+            // Body enter: record where + how fast it entered (first contact of
+            // a possibly multi-collider gate).
+            if (entering)
+            {
+                if (entry.CpBodyInside == 0)
+                {
+                    entry.CpEnterPos = GetBodyPos(clientId);
+                    entry.CpEnterVel = GetBodyHorizVel(clientId);
+                }
+                entry.CpBodyInside++;
+                return;
+            }
+
+            // Body exit — only judge once it has fully left the whole gate.
+            if (entry.CpBodyInside > 0) entry.CpBodyInside--;
+            if (entry.CpBodyInside > 0) return;
+
+            Vector3 enterVel = entry.CpEnterVel; enterVel.y = 0f;
+            if (enterVel.sqrMagnitude < CheckpointMinDirSpeedSq) return; // too slow to judge
+            Vector3 enterDir = enterVel.normalized;
+
+            Vector3 through = GetBodyPos(clientId) - entry.CpEnterPos; through.y = 0f;
+            float net = Vector3.Dot(through, enterDir);
+            if (net < CheckpointMinThroughDist)
+            {
+                // Entered the checkpoint but backed out the same side without
+                // passing through (the "turn around without leaving the
+                // trigger" trick).  Warn them they haven't cleared it — but
+                // only if they hadn't already passed it legitimately.
+                if (!entry.BodyCrossedCheckpoint) EmitWrongWay(entry);
+                return;
+            }
+
+            if (!entry.CheckpointForwardSet)
+            {
+                entry.CheckpointForward = enterDir;
+                entry.CheckpointForwardSet = true;
+                MarkBodyCheckpoint(entry);
+            }
+            else if (Vector3.Dot(enterDir, entry.CheckpointForward) < CheckpointBackwardDot)
+            {
+                // Backward through-crossing = turned around → revoke checkpoint.
+                if (entry.BodyCrossedCheckpoint || entry.PuckCrossedCheckpoint)
+                {
+                    entry.BodyCrossedCheckpoint = false;
+                    entry.PuckCrossedCheckpoint = false;
+                    if (entry.State == PlayerState.HitCheckpoint)
+                        entry.State = PlayerState.InProgress;
+                }
+                EmitWrongWay(entry);
+            }
+            else
+            {
+                MarkBodyCheckpoint(entry);
+            }
+        }
+
+        private static void MarkBodyCheckpoint(Entry entry)
+        {
+            bool wasPassed = entry.CheckpointPassed;
+            entry.BodyCrossedCheckpoint = true;
+            if (!wasPassed && entry.CheckpointPassed) entry.State = PlayerState.HitCheckpoint;
         }
 
         public static void OnTrigger_FinishLine(ulong clientId, TriggerBodyKind kind)
@@ -1177,6 +1291,46 @@ namespace MyPuckMod
         }
 
         // Transient "+Ns" penalty pop over a racer's head (orange-red).
+        // Body horizontal velocity (Y zeroed — the loop is in the XZ plane),
+        // used by the checkpoint anti-shortcut to read crossing direction.
+        private static Vector3 GetBodyHorizVel(ulong clientId)
+        {
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var p = pm != null ? pm.GetPlayerByClientId(clientId) : null;
+            if (p == null || p.PlayerBody == null) return Vector3.zero;
+            var rb = p.PlayerBody.GetComponent<Rigidbody>();
+            if (rb == null) return Vector3.zero;
+            Vector3 v = rb.linearVelocity; v.y = 0f; return v;
+        }
+
+        private static Vector3 GetBodyPos(ulong clientId)
+        {
+            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var p = pm != null ? pm.GetPlayerByClientId(clientId) : null;
+            return p != null && p.PlayerBody != null ? p.PlayerBody.transform.position : Vector3.zero;
+        }
+
+        // Warn a racer they didn't clear the checkpoint the right way: a red
+        // "WRONG WAY" pop over their head AND a HUD objective-text flash (the
+        // pop sits above their own head, which is easy to miss in first person,
+        // so the HUD banner is what they'll actually read).  Fires when they
+        // back out of the checkpoint without passing through, or cross it
+        // backward (turn-around).
+        private static void EmitWrongWay(Entry entry)
+        {
+            entry.WrongWayFlashUntilAbs = Time.time + WrongWayFlashSec;
+            try
+            {
+                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var p = pm != null ? pm.GetPlayerByClientId(entry.ClientId) : null;
+                Vector3 pos = p != null && p.PlayerBody != null
+                    ? p.PlayerBody.transform.position : Vector3.zero;
+                OpenWorldNetworkSync.PopOverHead(entry.ClientId, pos, "WRONG WAY", new Color(1f, 0.30f, 0.30f), 2.5f);
+            }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] TimeTrial wrong-way pop failed: " + ex.Message); }
+        }
+
         private static void EmitPenaltyPop(ulong clientId, Vector3 bodyPos, float seconds)
         {
             try
@@ -1212,6 +1366,12 @@ namespace MyPuckMod
                 if (secs < 0) secs = 0;
                 return "<color=#FF5252>RETURN TO COURSE · " + secs + "s</color>";
             }
+
+            // Wrong-way banner — they backed out of / reversed through the
+            // checkpoint, so it didn't count.  Loud red so they turn back and
+            // actually skate through it.
+            if (!self.IsDone && now < self.WrongWayFlashUntilAbs)
+                return "<color=#FF3030>WRONG WAY - TURN AROUND</color>";
 
             // Penalty flash takes priority — it just happened, and the
             // MM:SS field jumping back by itself isn't obvious.  Skip

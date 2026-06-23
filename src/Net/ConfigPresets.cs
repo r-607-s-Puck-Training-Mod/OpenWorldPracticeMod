@@ -109,7 +109,18 @@ namespace MyPuckMod.Net
 
         // ── Puck ──────────────────────────────────────────────────────
         public float PuckMaxSpeed;
+        // Uniform master puck scale (1.0 = unchanged).  Composed with the
+        // per-axis fields below: final localScale = PuckScale × (X, Y, Z).
+        // The per-axis values default to 0 from a JsonUtility round-trip /
+        // un-set preset; ComposePuckScale treats ≤0 as 1 so a config that only
+        // sets the uniform PuckScale still scales uniformly.
         public float PuckScale;
+        // Default 1.0 (not the C# 0) so an un-set per-axis field means "uniform"
+        // — presets that only set PuckScale (Ponce S1 / PHL) and old saved
+        // configs that predate these fields then compose to a uniform scale.
+        public float PuckScaleX = 1f;
+        public float PuckScaleY = 1f;
+        public float PuckScaleZ = 1f;
         public float PuckDrag;
         public float PuckMass;
         public float PuckStickTensorX;
@@ -163,11 +174,21 @@ namespace MyPuckMod.Net
             }
         }
 
-        /// <summary>Puck visual scale for the given preset; 1.0× for Vanilla / unknown.</summary>
-        public static float GetPuckScale(ConfigPreset preset)
+        /// <summary>
+        /// Final per-axis puck localScale for a bundle: the uniform
+        /// <see cref="PresetValues.PuckScale"/> master times the per-axis
+        /// <c>PuckScaleX/Y/Z</c>.  Any component ≤0 (un-set preset field or a
+        /// JsonUtility default) is treated as 1, so a config that only sets the
+        /// uniform master still scales uniformly.  Null bundle ⇒ (1,1,1).
+        /// </summary>
+        public static UnityEngine.Vector3 ComposePuckScale(PresetValues v)
         {
-            var v = Get(preset);
-            return v != null ? v.PuckScale : 1f;
+            if (v == null) return UnityEngine.Vector3.one;
+            float m = v.PuckScale  > 0.001f ? v.PuckScale  : 1f;
+            float x = v.PuckScaleX > 0.001f ? v.PuckScaleX : 1f;
+            float y = v.PuckScaleY > 0.001f ? v.PuckScaleY : 1f;
+            float z = v.PuckScaleZ > 0.001f ? v.PuckScaleZ : 1f;
+            return new UnityEngine.Vector3(m * x, m * y, m * z);
         }
 
         public static bool TryParse(string raw, out ConfigPreset preset)
@@ -263,6 +284,9 @@ namespace MyPuckMod.Net
                 BladeTargetFocusPointOffsetY      = source.BladeTargetFocusPointOffsetY,
                 PuckMaxSpeed                      = source.PuckMaxSpeed,
                 PuckScale                         = source.PuckScale,
+                PuckScaleX                        = source.PuckScaleX,
+                PuckScaleY                        = source.PuckScaleY,
+                PuckScaleZ                        = source.PuckScaleZ,
                 PuckDrag                          = source.PuckDrag,
                 PuckMass                          = source.PuckMass,
                 PuckStickTensorX                  = source.PuckStickTensorX,
@@ -284,10 +308,12 @@ namespace MyPuckMod.Net
             };
         }
 
-        // ── Ponce / PPHL preset ───────────────────────────────────────
-        // Source: CompetitiveAdjustments.json → "CompTweaks" section.
-        // Dashfall + CompAdjust sections are explicitly out of scope.
-        public static readonly PresetValues Ponce = new PresetValues
+        // ── Ponce S1 snapshot (previous season) ───────────────────────
+        // The Ponce values as they shipped for Season 1, preserved verbatim.
+        // Surfaced as a loadable "Ponce S1" built-in (see BuiltInPresets) so the
+        // old feel stays available after Ponce was re-baked from the new comp
+        // config.  Declared BEFORE Ponce — Ponce clones this.
+        public static readonly PresetValues PonceS1 = new PresetValues
         {
             // Movement
             TurnAccelerationBase              = 1.8250000476837159f,
@@ -379,6 +405,34 @@ namespace MyPuckMod.Net
             GoalieTurnDrag                    = 3.0f,
             GoaliePositionerOutputMax         = 1200.0f,
         };
+
+        // ── Ponce / PPHL preset (current) ─────────────────────────────
+        // Source: CompetitiveAdjustments.json (Desk) → "CompTweaks" section
+        // (Dashfall + CompAdjust sections are out of scope).  Re-baked from the
+        // new comp config: only StickMass, StickOnPuckInverseMass, PuckDrag,
+        // PuckMass and PuckStickTensorY changed vs Ponce S1.  PuckScale stays
+        // 0.85 uniform — the new config's per-axis 0.85/0.92/0.85 keeps the
+        // on-ice footprint at 0.85, which is all a single PuckScale represents.
+        public static readonly PresetValues Ponce = MakePonce();
+
+        private static PresetValues MakePonce()
+        {
+            var v = Clone(PonceS1);
+            v.Initialized            = false; // top-level presets keep the default
+            v.StickMass              = 1.0f;
+            v.StickOnPuckInverseMass = 0.4000000059604645f;
+            v.PuckDrag               = 0.34f;
+            v.PuckMass               = 0.275f;
+            v.PuckStickTensorY       = 0.0007000000284984708f;
+            // Per-axis puck scale from the new comp config: uniform 1.0 master
+            // times (0.85, 0.92, 0.85) → a slightly thicker-in-Y puck.  Ponce S1
+            // keeps its uniform 0.85 (its per-axis fields stay un-set ⇒ 1).
+            v.PuckScale              = 1.0f;
+            v.PuckScaleX             = 0.8500000238418579f;
+            v.PuckScaleY             = 0.9200000166893005f;
+            v.PuckScaleZ             = 0.8500000238418579f;
+            return v;
+        }
 
         // ── PHL preset ────────────────────────────────────────────────
         // Source: CompetitivePuckTweaks.json (flat schema).
@@ -504,6 +558,11 @@ namespace MyPuckMod.Net
             var v = Clone(Ponce);
             v.PuckScale = 1.5f;   // match CurlingDuel.ForcedPuckScale — big stone
             v.PuckMass  = 2.5f;   // match CurlingDuel.ForcedPuckMass — real heft
+            // Ponce now carries a non-uniform per-axis puck scale; the curling
+            // stone is a big ROUND stone, so reset the axes to 1 (uniform) —
+            // otherwise it'd compose to 1.5 × (0.85, 0.92, 0.85), squashed and
+            // smaller than the intended 1.5× sphere.
+            v.PuckScaleX = 1f; v.PuckScaleY = 1f; v.PuckScaleZ = 1f;
             // Everything else (drag, max speed, speed-dependent drag, stick
             // inverse mass) stays at Ponce's values so the stone glides with
             // normal friction and slows to a stop like the minigame stones.
@@ -530,6 +589,7 @@ namespace MyPuckMod.Net
         /// </summary>
         public static readonly NamedPreset[] BuiltInPresets =
         {
+            new NamedPreset("Ponce S1", PonceS1),
             new NamedPreset("Curling Stone", CurlingStone),
         };
     }

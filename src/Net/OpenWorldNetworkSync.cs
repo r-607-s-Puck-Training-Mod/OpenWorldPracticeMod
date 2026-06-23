@@ -1220,7 +1220,7 @@ namespace MyPuckMod.Net
                 return;
             }
             BroadcastConfigPreset(puckId, preset,
-                PerPlayerConfigManager.ResolvedPuckScale(ownerId, preset));
+                PerPlayerConfigManager.ResolvedPuckScaleVec(ownerId, preset));
         }
 
         // Sentinel for OwnerOfPuck "not found".  Distinct from
@@ -1228,7 +1228,7 @@ namespace MyPuckMod.Net
         // "the host owns this" from "no owner could be identified".
         private const ulong NOT_FOUND_OWNER = ulong.MaxValue;
 
-        private static void BroadcastConfigPreset(ushort puckId, ConfigPreset preset, float puckScale)
+        private static void BroadcastConfigPreset(ushort puckId, ConfigPreset preset, Vector3 puckScale)
         {
             if (!TryGetServerCmm(out var cmm, out var nm)) return;
             int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
@@ -1236,13 +1236,15 @@ namespace MyPuckMod.Net
 
             try
             {
-                // 2 (id) + 1 (preset byte) + 4 (puck scale) = 7 bytes.
-                var writer = new FastBufferWriter(16, Allocator.Temp, 32);
+                // 2 (id) + 1 (preset byte) + 12 (per-axis puck scale) = 15 bytes.
+                var writer = new FastBufferWriter(24, Allocator.Temp, 48);
                 try
                 {
                     writer.WriteValueSafe(puckId);
                     writer.WriteValueSafe((byte)preset);
-                    writer.WriteValueSafe(puckScale);
+                    writer.WriteValueSafe(puckScale.x);
+                    writer.WriteValueSafe(puckScale.y);
+                    writer.WriteValueSafe(puckScale.z);
                     cmm.SendNamedMessageToAll(CMM_CONFIG_PRESET, writer);
                 }
                 finally { writer.Dispose(); }
@@ -1267,15 +1269,17 @@ namespace MyPuckMod.Net
                 Debug.LogWarning("[OWP] SendConfigPresetToClient: owner not found for puckId=" + puckId + " — skipping.");
                 return;
             }
-            float puckScale = PerPlayerConfigManager.ResolvedPuckScale(ownerId, preset);
+            Vector3 puckScale = PerPlayerConfigManager.ResolvedPuckScaleVec(ownerId, preset);
             try
             {
-                var writer = new FastBufferWriter(16, Allocator.Temp, 32);
+                var writer = new FastBufferWriter(24, Allocator.Temp, 48);
                 try
                 {
                     writer.WriteValueSafe(puckId);
                     writer.WriteValueSafe((byte)preset);
-                    writer.WriteValueSafe(puckScale);
+                    writer.WriteValueSafe(puckScale.x);
+                    writer.WriteValueSafe(puckScale.y);
+                    writer.WriteValueSafe(puckScale.z);
                     cmm.SendNamedMessage(CMM_CONFIG_PRESET, clientId, writer);
                 }
                 finally { writer.Dispose(); }
@@ -2721,13 +2725,15 @@ namespace MyPuckMod.Net
             {
                 reader.ReadValueSafe(out ushort puckId);
                 reader.ReadValueSafe(out byte presetByte);
-                reader.ReadValueSafe(out float puckScale);
+                reader.ReadValueSafe(out float sx);
+                reader.ReadValueSafe(out float sy);
+                reader.ReadValueSafe(out float sz);
                 // Drain on the main thread — Update calls PerPlayerConfigManager.ApplyClientConfigPreset.
                 PendingConfigPresets.Enqueue(new PendingConfigPreset
                 {
                     PuckId    = puckId,
                     Preset    = (ConfigPreset)presetByte,
-                    PuckScale = puckScale,
+                    PuckScale = new Vector3(sx, sy, sz),
                 });
             }
             catch (Exception ex)
@@ -2740,7 +2746,7 @@ namespace MyPuckMod.Net
         {
             public ushort       PuckId;
             public ConfigPreset Preset;
-            public float        PuckScale;
+            public Vector3      PuckScale;
         }
         public static readonly System.Collections.Generic.Queue<PendingConfigPreset> PendingConfigPresets
             = new System.Collections.Generic.Queue<PendingConfigPreset>();

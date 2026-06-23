@@ -267,6 +267,63 @@ namespace MyPuckMod
                 PerPlayerConfigManager.TeleportAllToPlayerPosition();
             }
 
+            if (command == "/ttreset" || command == "/timetrialreset")
+            {
+                if (!IsHostOrAdmin(clientId))
+                {
+                    SendOwpFeedback("Admin or host only", clientId);
+                    return;
+                }
+                // Wipe every player's time-trial PBs (both modes) on THIS
+                // server — used to scrub times set via the checkpoint
+                // turn-around exploit.  Other activity records are untouched.
+                int cleared = Net.PlayerRecords.ResetTimeTrials();
+                SendOwpFeedback("Time-trial leaderboards reset (" + cleared + " record(s) cleared).", clientId);
+            }
+
+            // /lbreset <tt|skeeball|darts|target|all> — admin leaderboard reset
+            // for any activity.  Drives the F1 admin Leaderboards panel buttons.
+            if (command == "/lbreset" || command.StartsWith("/lbreset ", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsHostOrAdmin(clientId))
+                {
+                    SendOwpFeedback("Admin or host only", clientId);
+                    return;
+                }
+                string arg = "";
+                int lbsp = command.IndexOf(' ');
+                if (lbsp > 0) arg = command.Substring(lbsp + 1).Trim().ToLowerInvariant();
+                Net.PlayerRecords.LbActivity which;
+                string nice;
+                switch (arg)
+                {
+                    case "tt": case "timetrial": which = Net.PlayerRecords.LbActivity.TimeTrial; nice = "Time-trial"; break;
+                    case "skeeball": case "skee":  which = Net.PlayerRecords.LbActivity.Skeeball;  nice = "Skeeball";  break;
+                    case "darts":                  which = Net.PlayerRecords.LbActivity.Darts;     nice = "Darts";     break;
+                    case "target":                 which = Net.PlayerRecords.LbActivity.Target;    nice = "Target";    break;
+                    case "all":                    which = Net.PlayerRecords.LbActivity.All;       nice = "All";       break;
+                    default:
+                        SendOwpFeedback("Usage: /lbreset <tt|skeeball|darts|target|all>", clientId);
+                        return;
+                }
+                int n = Net.PlayerRecords.ResetActivity(which);
+                SendOwpFeedback(nice + " leaderboards reset (" + n + " record(s) cleared).", clientId);
+            }
+
+            // /lbremove <player|steamId> — admin: scrub ONE player's records.
+            if (command == "/lbremove" || command.StartsWith("/lbremove ", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsHostOrAdmin(clientId))
+                {
+                    SendOwpFeedback("Admin or host only", clientId);
+                    return;
+                }
+                string arg = "";
+                int rmsp = command.IndexOf(' ');
+                if (rmsp > 0) arg = command.Substring(rmsp + 1).Trim();
+                SendOwpFeedback(Net.PlayerRecords.RemovePlayer(arg), clientId);
+            }
+
             if (command == "/spawnpoint")
             {
                 // Per-player teleport to the caller's PlayerPosition — leaves
