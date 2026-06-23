@@ -87,6 +87,28 @@ namespace MyPuckMod
         /// <summary>True once the screen GameObject has been found and wired up.</summary>
         public static bool IsAvailable => Screen != null;
 
+        /// <summary>
+        /// World-space centre of the screen surface — the renderer-bounds
+        /// centre when a renderer is wired (the point a viewer's eye lands
+        /// on), else the screen GameObject's position.  Returns false when
+        /// the screen hasn't spawned yet.  Shared by the theatre F2 prompt
+        /// (proximity anchor) and <see cref="TheatreAutoLook"/> (look target).
+        /// </summary>
+        public static bool TryGetScreenCenter(out Vector3 center)
+        {
+            center = Vector3.zero;
+            if (Screen == null) return false;
+            if (ScreenRenderer != null)
+            {
+                // Unity overrides == for destroyed objects; bounds access on a
+                // torn-down renderer throws — fall back to the transform.
+                try { center = ScreenRenderer.bounds.center; return true; }
+                catch { /* renderer destroyed mid-frame */ }
+            }
+            center = Screen.transform.position;
+            return true;
+        }
+
         /// <summary>True while another mod holds an exclusive claim.</summary>
         public static bool IsClaimed => CurrentOwner != null;
 

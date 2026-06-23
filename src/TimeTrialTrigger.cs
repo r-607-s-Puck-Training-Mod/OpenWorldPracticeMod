@@ -45,7 +45,9 @@ namespace MyPuckMod
 
             switch (gate)
             {
-                case GateType.CheckPoint: TimeTrial.OnTrigger_CheckPoint(clientId, bodyKind); break;
+                // CheckPoint credits the body only on a real through-crossing,
+                // so it needs the exit too (see OnTriggerExit + the handler).
+                case GateType.CheckPoint: TimeTrial.OnCheckpointTrigger(clientId, bodyKind, entering: true); break;
                 case GateType.FinishLine: TimeTrial.OnTrigger_FinishLine(clientId, bodyKind); break;
             }
         }
@@ -55,14 +57,21 @@ namespace MyPuckMod
             if (!NetworkRoles.IsServer) return;
             if (other == null) return;
 
-            // Only QueueArea cares about exits — checkpoint / finish
-            // are one-shot enter events.
-            if (gate != GateType.QueueArea) return;
+            // FinishLine is a one-shot enter event; QueueArea + CheckPoint
+            // both care about exits.
+            if (gate == GateType.FinishLine) return;
 
-            // The QueueArea exit fires when the PLAYER skates out;
-            // their puck leaving doesn't start the timer (the player
-            // is the canonical "I'm running now" signal).
             if (!ResolveOwner(other, out var clientId, out var bodyKind)) return;
+
+            if (gate == GateType.CheckPoint)
+            {
+                TimeTrial.OnCheckpointTrigger(clientId, bodyKind, entering: false);
+                return;
+            }
+
+            // QueueArea exit fires when the PLAYER skates out; their puck
+            // leaving doesn't start the timer (the player is the canonical
+            // "I'm running now" signal).
             if (bodyKind != TriggerBodyKind.Player) return;
             TimeTrial.OnTrigger_QueueAreaExit(clientId);
         }

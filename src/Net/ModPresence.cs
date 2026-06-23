@@ -51,6 +51,11 @@ namespace MyPuckMod.Net
             VotingDisablePatch.Enable();
             ChatBypassPatch.Enable();
             UnlimitedSpawnsPatch.Enable();
+            // Theatre camera aid — steers the resting camera toward the screen
+            // when you're near it.  Self-gates on config + proximity + a
+            // spawned screen, so installing it here (whenever the mod is
+            // presence-active) is a no-op until you actually walk up.
+            TheatreAutoLook.Enable();
 
             // Push the local player's saved config preset up to the server
             // (or apply locally on a host) so the server knows which preset
@@ -158,6 +163,7 @@ namespace MyPuckMod.Net
             VotingDisablePatch.Disable();
             ChatBypassPatch.Disable();
             UnlimitedSpawnsPatch.Disable();
+            TheatreAutoLook.Disable();
             // Belt + braces: even if the IL patch lingers, force ActivePrecision
             // back to vanilla so the local encode/decode matches a vanilla
             // server's encode/decode if we just disconnected from a modded one.

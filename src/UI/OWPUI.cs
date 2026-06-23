@@ -759,6 +759,7 @@ namespace MyPuckMod.UI
                 // it on the menu / locker-room screen.
                 HideRespawnTip();
                 HideIdleSpawnPrompt();
+                HideTheatrePrompt();
                 return;
             }
 
@@ -781,6 +782,11 @@ namespace MyPuckMod.UI
             // lookup + XZ distance check), runs every frame so a player
             // stepping in/out of the queue gets immediate UI feedback.
             PollQueueAreaPresence();
+
+            // Theatre F2 prompt — shows "press F2 to open the screen menu" when
+            // a screen-menu mod is loaded and the player walks up to the screen.
+            // Cheap per-frame poll, same shape as the queue-area presence check.
+            PollTheatrePrompt();
 
             // Challenge popup hotkeys — Y accepts, N declines.  Active
             // ONLY when the popup is currently shown and the chat input
@@ -937,6 +943,7 @@ namespace MyPuckMod.UI
                 // when the cursor is unlocked (e.g. F1 is open).
                 BuildChallengePopup(root);
                 BuildLobbySideUI(root);
+                BuildTheatrePromptPanel(root);
                 BuildRecordsTooltip(root);
 
                 _backdrop = new UITK.VisualElement { name = "OWP_Backdrop" };
@@ -1307,6 +1314,40 @@ namespace MyPuckMod.UI
             b.style.color = TextPrimary;
             ForceUIFont(b);
             AddButtonFlash(b);
+            return b;
+        }
+
+        // A two-click confirm button: the first click arms it (turns red, reads
+        // "CONFIRM?"); a second click within ~3s runs onConfirm, otherwise it
+        // auto-disarms.  Guards the destructive admin leaderboard actions so a
+        // stray click can't wipe a board.
+        private UITK.Button MakeConfirmButton(string label, Action onConfirm)
+        {
+            string up = label.ToUpperInvariant();
+            UITK.Button b = null;
+            bool armed = false;
+            b = MakeFooterButton(label, () =>
+            {
+                if (!armed)
+                {
+                    armed = true;
+                    b.text = "CONFIRM?";
+                    b.style.backgroundColor = new UITK.StyleColor(new Color(0.55f, 0.16f, 0.16f, 1f));
+                    b.schedule.Execute(() =>
+                    {
+                        if (!armed) return;
+                        armed = false;
+                        b.text = up;
+                        b.style.backgroundColor = new UITK.StyleColor(FooterBtnBg);
+                    }).StartingIn(3000);
+                    return;
+                }
+                armed = false;
+                b.text = up;
+                b.style.backgroundColor = new UITK.StyleColor(FooterBtnBg);
+                try { onConfirm?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] confirm action failed: " + ex.Message); }
+            });
             return b;
         }
 
@@ -1822,6 +1863,82 @@ namespace MyPuckMod.UI
             _customFieldsSectionVE.style.marginTop = 8;
             _settingsSectionVE.Add(_customFieldsSectionVE);
             RebuildCustomFieldsSection();
+
+            // Admin-only: leaderboard management (reset boards / scrub one
+            // player).  Gated on the server-confirmed admin flag; the SETTINGS
+            // tab rebuilds on every open, so it appears the moment the flag
+            // arrives.  Server re-checks IsHostOrAdmin on each command anyway.
+            if (Net.OpenWorldNetworkSync.IsLocalAdmin)
+                _settingsSectionVE.Add(BuildLeaderboardAdminSection());
+        }
+
+        private UITK.VisualElement BuildLeaderboardAdminSection()
+        {
+            var sec = new UITK.VisualElement();
+            sec.style.marginTop = 14;
+            sec.Add(MakeSectionHeader("LEADERBOARDS — ADMIN",
+                "Reset a leaderboard or scrub one player's records on THIS server. "
+              + "Each action needs a second click to confirm."));
+
+            var resetRow = new UITK.VisualElement();
+            resetRow.style.flexDirection = UITK.FlexDirection.Row;
+            resetRow.style.flexWrap = UITK.Wrap.Wrap;
+            resetRow.style.marginBottom = 10;
+            var resets = new (string Label, string Cmd)[]
+            {
+                ("Reset Time Trial", "/lbreset tt"),
+                ("Reset Skeeball",   "/lbreset skeeball"),
+                ("Reset Darts",      "/lbreset darts"),
+                ("Reset Target",     "/lbreset target"),
+                ("Reset All",        "/lbreset all"),
+            };
+            foreach (var r in resets)
+            {
+                string cmd = r.Cmd;
+                var b = MakeConfirmButton(r.Label, () =>
+                {
+                    try { Net.OpenWorldNetworkSync.SendCommandToServer(cmd); }
+                    catch (Exception ex) { Debug.LogWarning("[OWP] LB reset send failed: " + ex.Message); }
+                });
+                b.style.height = 36; b.style.fontSize = 12;
+                b.style.paddingLeft = 12; b.style.paddingRight = 12;
+                b.style.marginRight = 6; b.style.marginBottom = 6;
+                resetRow.Add(b);
+            }
+            sec.Add(resetRow);
+
+            var rmLabel = new UITK.Label("Remove one player's records (name or Steam ID — works for offline players):");
+            rmLabel.style.fontSize = 12; rmLabel.style.color = TextMuted;
+            rmLabel.style.whiteSpace = UITK.WhiteSpace.Normal; rmLabel.style.marginBottom = 4;
+            ForceUIFont(rmLabel);
+            sec.Add(rmLabel);
+
+            var removeRow = new UITK.VisualElement();
+            removeRow.style.flexDirection = UITK.FlexDirection.Row;
+            removeRow.style.alignItems = UITK.Align.Center;
+
+            var field = new UITK.TextField();
+            field.style.flexGrow = 1; field.style.flexShrink = 1; field.style.minWidth = 0;
+            field.style.marginRight = 6; field.style.height = 36;
+            field.style.backgroundColor = new UITK.StyleColor(TextFieldBg);
+            ForceUIFont(field);
+
+            var removeBtn = MakeConfirmButton("Remove", () =>
+            {
+                string t = field.value != null ? field.value.Trim() : "";
+                if (string.IsNullOrEmpty(t)) return;
+                try { Net.OpenWorldNetworkSync.SendCommandToServer("/lbremove " + t); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] LB remove send failed: " + ex.Message); }
+            });
+            removeBtn.style.height = 36; removeBtn.style.fontSize = 12;
+            removeBtn.style.paddingLeft = 14; removeBtn.style.paddingRight = 14;
+            removeBtn.style.flexShrink = 0;
+
+            removeRow.Add(field);
+            removeRow.Add(removeBtn);
+            sec.Add(removeRow);
+
+            return sec;
         }
 
         // Dropdown model field — mirrors the saved config value so the
@@ -1912,7 +2029,10 @@ namespace MyPuckMod.UI
             F("Stick",    "BladeTargetFocusPointOffsetY",  "BLADE FOCUS Y-OFFSET",     "Vertical offset of the blade-target focus point.",                     -1f,  1f, 0.01f),
             // ── Puck ─────────────────────────────────────────────────
             F("Puck",     "PuckMaxSpeed",                  "PUCK MAX SPEED",           "Hard cap on the puck's velocity.",                                      0f, 100f, 0.5f),
-            F("Puck",     "PuckScale",                     "PUCK SCALE",               "Visual size of your puck (1.0 = vanilla).",                             0.5f, 1.5f, 0.01f),
+            F("Puck",     "PuckScale",                     "PUCK SCALE",               "Uniform size of your puck (1.0 = vanilla). Multiplies the per-axis values below.", 0.5f, 1.5f, 0.01f),
+            F("Puck",     "PuckScaleX",                    "PUCK SCALE X",             "Per-axis width scale (left/right). Multiplied by PUCK SCALE.",            0.5f, 1.5f, 0.01f),
+            F("Puck",     "PuckScaleY",                    "PUCK SCALE Y",             "Per-axis height scale (thickness). Multiplied by PUCK SCALE.",            0.5f, 1.5f, 0.01f),
+            F("Puck",     "PuckScaleZ",                    "PUCK SCALE Z",             "Per-axis length scale (front/back). Multiplied by PUCK SCALE.",           0.5f, 1.5f, 0.01f),
             F("Puck",     "PuckDrag",                      "PUCK DRAG",                "Linear drag (base).",                                                   0f,  2f, 0.01f),
             F("Puck",     "PuckMass",                      "PUCK MASS",                "Rigidbody mass of your puck (2.5 = curling stone).",                    0f,  3f, 0.005f, "0.000"),
             F("Puck",     "PuckStickTensorX",              "STICK TENSOR X",           "Inertia tensor for puck-on-stick contact (X axis).",                    0f, 0.05f, 0.0005f, "0.0000"),

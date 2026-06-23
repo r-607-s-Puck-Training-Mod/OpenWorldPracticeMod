@@ -22,10 +22,11 @@ namespace MyPuckMod.Net
         // decoder uses this to reject mismatched payloads cleanly instead
         // of garbling the floats.
         //
-        // v2 (this version): added the Goalie* movement fields +
-        //                    GoaliePositionerOutputMax at the end of the
-        //                    float section (before the bool flags).
-        private const byte WireVersion = 2;
+        // v2: added the Goalie* movement fields + GoaliePositionerOutputMax at
+        //     the end of the float section (before the bool flags).
+        // v3 (this version): added PuckScaleX / PuckScaleY / PuckScaleZ right
+        //     after PuckScale (per-axis puck scale).
+        private const byte WireVersion = 3;
 
         public static void Write(FastBufferWriter w, PresetValues v)
         {
@@ -87,6 +88,9 @@ namespace MyPuckMod.Net
             // ── Puck floats ─────────────────────────────────────────
             w.WriteValueSafe(v.PuckMaxSpeed);
             w.WriteValueSafe(v.PuckScale);
+            w.WriteValueSafe(v.PuckScaleX);
+            w.WriteValueSafe(v.PuckScaleY);
+            w.WriteValueSafe(v.PuckScaleZ);
             w.WriteValueSafe(v.PuckDrag);
             w.WriteValueSafe(v.PuckMass);
             w.WriteValueSafe(v.PuckStickTensorX);
@@ -181,6 +185,9 @@ namespace MyPuckMod.Net
 
             r.ReadValueSafe(out v.PuckMaxSpeed);
             r.ReadValueSafe(out v.PuckScale);
+            r.ReadValueSafe(out v.PuckScaleX);
+            r.ReadValueSafe(out v.PuckScaleY);
+            r.ReadValueSafe(out v.PuckScaleZ);
             r.ReadValueSafe(out v.PuckDrag);
             r.ReadValueSafe(out v.PuckMass);
             r.ReadValueSafe(out v.PuckStickTensorX);
@@ -280,6 +287,12 @@ namespace MyPuckMod.Net
             // and breaks collisions; zero mass = NaN physics).
             v.PuckMaxSpeed                      = Clamp(v.PuckMaxSpeed,                      0f, 100f);
             v.PuckScale                         = ClampNonZero(v.PuckScale,                  0.5f, 1.5f);
+            // Per-axis scale: 0 means "un-set" (ComposePuckScale treats it as
+            // 1), so keep 0 as-is; only clamp genuinely-set values to a sane
+            // range and scrub NaN/Inf.
+            v.PuckScaleX                        = SanitizeAxis(v.PuckScaleX);
+            v.PuckScaleY                        = SanitizeAxis(v.PuckScaleY);
+            v.PuckScaleZ                        = SanitizeAxis(v.PuckScaleZ);
             v.PuckDrag                          = Clamp(v.PuckDrag,                          0f,  2f);
             v.PuckMass                          = ClampNonZero(v.PuckMass,                   0.01f, 3f);
             v.PuckStickTensorX                  = Clamp(v.PuckStickTensorX,                  0f, 0.05f);
@@ -311,6 +324,14 @@ namespace MyPuckMod.Net
         {
             if (float.IsNaN(v) || float.IsInfinity(v) || v <= 0f) return min;
             return v < min ? min : (v > max ? max : v);
+        }
+
+        // Per-axis puck scale: 0 (or NaN/Inf) stays "un-set" as 0 so the
+        // composer applies 1×; any real value is clamped to a sane range.
+        private static float SanitizeAxis(float v)
+        {
+            if (float.IsNaN(v) || float.IsInfinity(v) || v <= 0f) return 0f;
+            return v < 0.5f ? 0.5f : (v > 1.5f ? 1.5f : v);
         }
     }
 }

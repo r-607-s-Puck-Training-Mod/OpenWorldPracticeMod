@@ -67,5 +67,36 @@ namespace MyPuckMod.UI
 
         /// <summary>True if any third-party mod has registered a footer button.</summary>
         private static bool HasExternalFooterButtons => _externalFooterButtons.Count > 0;
+
+        /// <summary>
+        /// Resolve the screen-menu mod's open action for the theatre F2 prompt.
+        /// Reuses the footer buttons other mods register via
+        /// <see cref="RegisterFooterButton"/>: prefers one whose label mentions
+        /// "MOTD" (the known screen-menu mod, WebsiteMOTD), else falls back to
+        /// the first registered button.  Returns false when no mod has
+        /// registered one — i.e. there's no screen menu to open, so the theatre
+        /// prompt stays hidden.  The F2 key itself is owned by that mod; we only
+        /// surface the reminder + a click-to-open button, so we never bind F2
+        /// (which would risk double-toggling its menu).
+        /// </summary>
+        internal static bool TryGetScreenMenu(out string label, out Action onOpen)
+        {
+            label = null;
+            onOpen = null;
+            if (_externalFooterButtons.Count == 0) return false;
+
+            ExternalFooterButton pick = null;
+            foreach (var b in _externalFooterButtons)
+            {
+                if (b == null || b.OnClick == null || string.IsNullOrEmpty(b.Text)) continue;
+                if (b.Text.IndexOf("MOTD", StringComparison.OrdinalIgnoreCase) >= 0) { pick = b; break; }
+                if (pick == null) pick = b;
+            }
+            if (pick == null) return false;
+
+            label = pick.Text;
+            onOpen = pick.OnClick;
+            return true;
+        }
     }
 }
