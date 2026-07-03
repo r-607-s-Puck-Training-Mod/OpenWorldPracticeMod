@@ -175,23 +175,27 @@ namespace MyPuckMod.Net
             ulong networkObjectId,
             Vector3 position,
             Quaternion rotation,
-            ref System.ValueTuple<ushort, short[], short[]> __result)
+            ref SynchronizedObjectData __result)
         {
             ushort id = (ushort)networkObjectId;
 
-            short rx = (short)(rotation.x * 32767f);
-            short ry = (short)(rotation.y * 32767f);
-            short rz = (short)(rotation.z * 32767f);
-            short rw = (short)(rotation.w * 32767f);
-
-            short px = ChunkRegistry.EncodeX(position.x, id);
-            short py = ChunkRegistry.EncodeY(position.y);
-            short pz = ChunkRegistry.EncodeZ(position.z, id);
-
-            __result = new System.ValueTuple<ushort, short[], short[]>(
-                id,
-                new short[] { px, py, pz },
-                new short[] { rx, ry, rz, rw });
+            // b1117: EncodeSynchronizedObject now returns the SynchronizedObjectData
+            // struct (was ValueTuple<ushort, short[], short[]> in b897).  Populate the
+            // struct's individual short fields instead of the old triple-array tuple —
+            // Harmony binds __result to the target's real return type, so a mismatched
+            // type throws at Patch() time and silently disables the whole chunk path.
+            // Mirrors the chunked encode in SyncObjectChunkPatches.
+            __result = new SynchronizedObjectData
+            {
+                NetworkObjectId = id,
+                X  = ChunkRegistry.EncodeX(position.x, id),
+                Y  = ChunkRegistry.EncodeY(position.y),
+                Z  = ChunkRegistry.EncodeZ(position.z, id),
+                Rx = (short)(rotation.x * 32767f),
+                Ry = (short)(rotation.y * 32767f),
+                Rz = (short)(rotation.z * 32767f),
+                Rw = (short)(rotation.w * 32767f),
+            };
 
             return false; // skip the original (possibly transpiled) body
         }

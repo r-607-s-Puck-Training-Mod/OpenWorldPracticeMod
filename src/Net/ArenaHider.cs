@@ -16,7 +16,7 @@ namespace MyPuckMod.Net
     ///     scoreboard and our own platform are explicitly skipped.
     ///
     ///   * <see cref="DisableColliders"/> — runs server-side once.  Layer
-    ///     based: any collider on the "Boards" or "Ice" Unity layer gets
+    ///     based: any collider on the "Barrier" or "Ice" Unity layer gets
     ///     turned off (excluding our own platform).  Goal trigger / post
     ///     colliders go too so the puck doesn't ricochet off the invisible
     ///     net frame.
@@ -165,13 +165,13 @@ namespace MyPuckMod.Net
             => s.StartsWith(token, StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
-        /// Disable colliders on the "Boards" and "Ice" Unity layers across
+        /// Disable colliders on the "Barrier" and "Ice" Unity layers across
         /// the whole scene, plus all goal frame/post/net colliders.  Skip
         /// our own platform colliders so the player still has ground.
         /// </summary>
         public static void DisableColliders()
         {
-            int boardsLayer = LayerMask.NameToLayer("Boards");
+            int barrierLayer = LayerMask.NameToLayer("Barrier"); // b1117: "Boards" layer renamed to "Barrier"
             int iceLayer    = LayerMask.NameToLayer("Ice");
 
             HashSet<int> ownIds = BuildOwnInstanceIdSet(
@@ -188,8 +188,8 @@ namespace MyPuckMod.Net
 
                 int layer = c.gameObject.layer;
                 bool onTargetLayer =
-                    (boardsLayer >= 0 && layer == boardsLayer) ||
-                    (iceLayer    >= 0 && layer == iceLayer);
+                    (barrierLayer >= 0 && layer == barrierLayer) ||
+                    (iceLayer     >= 0 && layer == iceLayer);
                 if (!onTargetLayer) continue;
 
                 c.enabled = false;
@@ -214,7 +214,7 @@ namespace MyPuckMod.Net
 
             int delta = _disabledColliders.Count - disabledBefore;
             Debug.Log("[OWP] ArenaHider: disabled " + delta
-                      + " arena collider(s) (Boards/Ice/Goal).");
+                      + " arena collider(s) (Barrier/Ice/Goal).");
         }
 
         /// <summary>Reverse both <see cref="HideRenderers"/> and <see cref="DisableColliders"/>.</summary>
@@ -239,7 +239,7 @@ namespace MyPuckMod.Net
 
         /// <summary>
         /// Belt-and-suspenders sweep: scan the whole scene for any disabled
-        /// Boards/Ice-layer colliders (and any disabled Goal-child colliders)
+        /// Barrier/Ice-layer colliders (and any disabled Goal-child colliders)
         /// and re-enable them, ignoring our own open-world platform GameObjects.
         /// Catches the cases where <see cref="RestoreAll"/>'s tracking list got
         /// cleared by a scene transition between <see cref="DisableColliders"/>
@@ -248,7 +248,7 @@ namespace MyPuckMod.Net
         /// </summary>
         public static void ForceRestoreRinkColliders()
         {
-            int boardsLayer = LayerMask.NameToLayer("Boards");
+            int barrierLayer = LayerMask.NameToLayer("Barrier"); // b1117: "Boards" layer renamed to "Barrier"
             int iceLayer    = LayerMask.NameToLayer("Ice");
 
             HashSet<int> ownIds = BuildOwnInstanceIdSet(
@@ -257,7 +257,7 @@ namespace MyPuckMod.Net
 
             int reEnabled = 0;
 
-            // 1. Layer-based pass — re-enable anything on Boards/Ice that we
+            // 1. Layer-based pass — re-enable anything on Barrier/Ice that we
             //    didn't author and that happens to be disabled.
             foreach (var c in UnityEngine.Object.FindObjectsByType<Collider>(FindObjectsSortMode.None))
             {
@@ -267,8 +267,8 @@ namespace MyPuckMod.Net
 
                 int layer = c.gameObject.layer;
                 bool onTargetLayer =
-                    (boardsLayer >= 0 && layer == boardsLayer) ||
-                    (iceLayer    >= 0 && layer == iceLayer);
+                    (barrierLayer >= 0 && layer == barrierLayer) ||
+                    (iceLayer     >= 0 && layer == iceLayer);
                 if (!onTargetLayer) continue;
 
                 c.enabled = true;

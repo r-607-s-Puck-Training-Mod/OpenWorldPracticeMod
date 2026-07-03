@@ -383,8 +383,9 @@ CTRL+CapsLock - Teleport to Spawn Point
                 var uiChat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
                 if (uiChat != null)
                 {
+                    // b1117 renamed UIChat.ScrollToBottom -> RefreshContentAndScroll.
                     var method = typeof(UIChat).GetMethod(
-                        "ScrollToBottom",
+                        "RefreshContentAndScroll",
                         System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
                     method?.Invoke(uiChat, null);
                 }
