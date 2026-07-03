@@ -956,7 +956,10 @@ namespace MyPuckMod
         {
             var uiChat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
             if (uiChat == null) return;
-            var method = typeof(UIChat).GetMethod("ScrollToBottom",
+            // b1117 renamed UIChat.ScrollToBottom -> RefreshContentAndScroll
+            // (still private, parameterless; recomputes content height + scrolls
+            // to bottom when autoScroll is set).
+            var method = typeof(UIChat).GetMethod("RefreshContentAndScroll",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
             method?.Invoke(uiChat, null);
         }

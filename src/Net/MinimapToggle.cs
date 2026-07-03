@@ -842,7 +842,8 @@ namespace MyPuckMod.Net
                 {
                     foreach (var val in playerDict.Values)
                     {
-                        if (!(val is VisualElement chip)) continue;
+                        var chip = PlayerChipRoot(val);
+                        if (chip == null) continue;
                         chip.style.scale = StyleKeyword.Null;
                     }
                 }
@@ -912,6 +913,19 @@ namespace MyPuckMod.Net
             _harmony = null;
         }
 
+        // b1117: UIMinimap.playerBodyVisualElementMap values changed from a bare
+        // VisualElement to a (VisualElement Root, VisualElement Body) tuple.  We
+        // read the dict via reflection (boxed values), so extract the Root wrapper
+        // — the element we scale — from either shape (tuple on b1117, plain element
+        // on older builds) so the player-chip scaling survives the value-type change.
+        // puckVisualElementMap is still a plain VisualElement, so its loops are unchanged.
+        private static VisualElement PlayerChipRoot(object val)
+        {
+            if (val is VisualElement ve) return ve;                                        // pre-b1117
+            if (val is System.ValueTuple<VisualElement, VisualElement> t) return t.Item1;  // b1117 (Root, Body)
+            return null;
+        }
+
         // ReSharper disable once UnusedMember.Global
         public static void UIMinimapUpdatePostfix(UIMinimap __instance)
         {
@@ -949,7 +963,8 @@ namespace MyPuckMod.Net
                 {
                     foreach (var val in playerDict.Values)
                     {
-                        if (!(val is VisualElement chip)) continue;
+                        var chip = PlayerChipRoot(val);
+                        if (chip == null) continue;
                         chip.style.scale = new StyleScale(new Scale(new Vector2(PLAYER_CHIP_SCALE, PLAYER_CHIP_SCALE)));
                     }
                 }
