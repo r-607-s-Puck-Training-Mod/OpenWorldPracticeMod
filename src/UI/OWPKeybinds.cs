@@ -156,6 +156,14 @@ namespace MyPuckMod.UI
         // (0) to a thick blizzard (1).  Only meaningful while SnowEnabled.
         // Defaults to a light 25%.  JsonUtility persists a plain float.
         public float SnowIntensity = 0.25f;
+
+        // ── Free blade (client-side / input) ─────────────────────────────
+        // When true, the local player's stick blade-angle clamp is widened from
+        // the vanilla ±4 steps (±50°) to the full sbyte range, letting the blade
+        // angle freely for toe-drag / deking practice.  Off by default; per-
+        // player and client-side (see FreeBlade), applied only while the mod is
+        // active.  JsonUtility persists the plain bool.
+        public bool FreeBlade = false;
     }
 
     /// <summary>
