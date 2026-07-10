@@ -122,6 +122,9 @@ namespace MyPuckMod.UI
             { "SET SPAWN POINT",   "/owp_setspawn"},
             { "TELEPORT TO SPAWN", "/owp_tpspawn" },
 
+            // Client-side input toggle (handled locally, not sent to the server)
+            { "FREE BLADE",        "/owp_freeblade" },
+
             // Movement / scene
             { "GO TO SPAWN",       "/spawnpoint"     },
             { "RETURN TO RINK",    "/rinkreturn"     },
@@ -148,6 +151,7 @@ namespace MyPuckMod.UI
             { "/owp_rhit",     "RANDOM HIT"        },
             { "/owp_setspawn", "SET SPAWN POINT"   },
             { "/owp_tpspawn",  "TELEPORT TO SPAWN" },
+            { "/owp_freeblade","FREE BLADE"        },
             { "/spawnpoint",   "GO TO SPAWN"     },
             { "/rinkreturn",   "RETURN TO RINK"  },
             { "/worldreturn",  "RETURN TO WORLD" },
@@ -760,8 +764,14 @@ namespace MyPuckMod.UI
                 HideRespawnTip();
                 HideIdleSpawnPrompt();
                 HideTheatrePrompt();
+                FreeBlade.Suspend(); // keep free blade dormant while the mod is inert
                 return;
             }
+
+            // Free blade: maintain the local blade-angle clamp override each
+            // active frame — a fresh PlayerInput spawns on every respawn, so the
+            // override has to be re-applied when the instance changes.
+            FreeBlade.Tick();
 
             // Toggle UI with F1 (works even when panel is closed).
             // When a picker modal is up, F1 closes the MODAL first
@@ -1751,6 +1761,24 @@ namespace MyPuckMod.UI
                     OWPKeybindManager.Config.BodyShadows = v;
                     OWPKeybindManager.SaveConfig();
                     DayNightCycle.RefreshBodyShadowsNow();
+                }));
+
+            // Free blade: widen the stick blade-angle clamp so the blade can
+            // rotate freely (toe-drags / deking practice) instead of the vanilla
+            // fixed range.  Client-side + per-player; also bindable to a key as
+            // FREE BLADE in the COMMANDS tab.
+            _settingsSectionVE.Add(BuildToggleRow(
+                "FREE BLADE",
+                "Unlock the stick blade angle: instead of the game's small fixed "
+              + "range, the blade can rotate freely for toe-drags and deking "
+              + "practice. Applies to your own stick, while you're in the open "
+              + "world. Off is the normal blade. (Can also be bound to a key.)",
+                () => OWPKeybindManager.Config.FreeBlade,
+                v =>
+                {
+                    OWPKeybindManager.Config.FreeBlade = v;
+                    OWPKeybindManager.SaveConfig();
+                    FreeBlade.Tick();
                 }));
 
             // Snowfall weather: a particle system that follows you around the
@@ -5110,7 +5138,16 @@ namespace MyPuckMod.UI
                     if (!modPressed) continue;
                 }
 
-                TrySendChat(DecorateCommand(kvp.Value));
+                string cmd = kvp.Value;
+                if (string.Equals(cmd, "/owp_freeblade", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Client-side input toggle — handled locally, never sent to
+                    // the server (unlike the CMM/chat-routed gameplay binds).
+                    bool on = FreeBlade.Toggle();
+                    Debug.Log("[OWP] Free blade toggled: " + (on ? "ON" : "OFF"));
+                    continue;
+                }
+                TrySendChat(DecorateCommand(cmd));
             }
         }
 
