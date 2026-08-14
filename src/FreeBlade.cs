@@ -45,6 +45,7 @@ namespace MyPuckMod
         // respawns / despawns).  A fresh instance spawns with every respawn, so
         // Tick re-applies when it changes.
         private static PlayerInput _applied;
+        private static bool _loggedMissingFields;
 
         public static bool Enabled => OWPKeybindManager.Config != null && OWPKeybindManager.Config.FreeBlade;
 
@@ -65,8 +66,38 @@ namespace MyPuckMod
         /// vanilla); restores + forgets it when the toggle is off.  Cheap — a
         /// reference compare in the steady state.
         /// </summary>
+        // Last state we told the server about, so we send only on change.
+        private static bool _sentState;
+        private static bool _sentAny;
+
+        /// <summary>
+        /// Tell the server what we want. REQUIRED, not an optimisation:
+        /// PlayerInput.Server_BladeAngleInputRpc re-clamps the incoming angle against the
+        /// SERVER's copy of minimumBladeAngle/maximumBladeAngle, so widening the local copy
+        /// alone gets clamped straight back before Stick ever reads it. The client half below
+        /// still matters, because it is what lets the local input buffer reach past +/-4 in
+        /// the first place; the two halves are both necessary and neither is sufficient.
+        /// </summary>
+        private static void PushStateToServer()
+        {
+            bool want = Enabled;
+            if (_sentAny && want == _sentState) return;
+            try
+            {
+                Net.OpenWorldNetworkSync.SendCommandToServer(
+                    Net.FreeBladeServer.Command + (want ? " 1" : " 0"));
+                _sentState = want;
+                _sentAny = true;
+            }
+            catch { /* retried on the next change */ }
+        }
+
+        /// <summary>Forget what the server knows, so a reconnect re-announces.</summary>
+        public static void ResetServerState() { _sentAny = false; }
+
         public static void Tick()
         {
+            PushStateToServer();
             var pi = LocalInput();
             if (Enabled)
             {
@@ -98,7 +129,19 @@ namespace MyPuckMod
 
         private static void ApplyBounds(PlayerInput pi, bool free)
         {
-            if (pi == null || _fMin == null || _fMax == null) return;
+            // Say so rather than failing silently: a null field ref here means the reflection
+            // no longer matches the build, and the old code just returned.
+            if (_fMin == null || _fMax == null)
+            {
+                if (!_loggedMissingFields)
+                {
+                    _loggedMissingFields = true;
+                    Debug.LogWarning("[OWP] FreeBlade: PlayerInput blade-angle fields did not resolve on "
+                                     + "this build, so the local clamp cannot be widened.");
+                }
+                return;
+            }
+            if (pi == null) return;
             try
             {
                 // Widen / restore the clamp first — the important part — so a

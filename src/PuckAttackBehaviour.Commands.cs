@@ -420,6 +420,18 @@ CTRL+CapsLock - Teleport to Spawn Point
             // PlayerManager (LocalClientId is set, but the corresponding
             // Player NetworkObject hasn't spawned yet).  Without this the
             // preference was silently dropped on every host session start.
+            // Free blade is a SERVER-side clamp: PlayerInput.Server_BladeAngleInputRpc
+            // re-clamps the incoming angle against the server's own
+            // minimumBladeAngle/maximumBladeAngle, so widening only on the client
+            // achieved exactly nothing. Handled before the PlayerManager lookup for the
+            // same reason /owp_config is: the request can arrive before the body spawns.
+            if (string.Equals(cmd, Net.FreeBladeServer.Command, System.StringComparison.OrdinalIgnoreCase))
+            {
+                bool want = parts.Length > 1 && parts[1] == "1";
+                Net.FreeBladeServer.SetForClient(clientId, want);
+                return;
+            }
+
             if (string.Equals(cmd, "/owp_config", System.StringComparison.OrdinalIgnoreCase))
             {
                 if (parts.Length < 2 || !ConfigPresets.TryParse(parts[1], out var requestedPreset))

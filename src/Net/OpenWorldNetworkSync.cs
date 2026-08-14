@@ -83,7 +83,10 @@ namespace MyPuckMod.Net
         // Server → clients: per-object chunk offset announcements (single
         // update or bulk snapshot).  Reliable; handled by ChunkSyncClient.
         // Routed here so all CMM handler registration lives in one place.
-        private const string CMM_CHUNKS            = ChunkSyncServer.CmmName;
+        // The chunk channel is gone: B1231 removed the encode/decode hook points the
+        // chunked scheme replaced, and wrapped positions need no side channel for the
+        // coordinates themselves. WrapSyncSeed owns its own predictor-seed message.
+
         // Server → single client: "you are (or are not) an admin on this
         // server".  Sent on connect right after Hello.  The client uses
         // this to decide whether admin-only commands are listed in the F1 UI.
@@ -634,6 +637,13 @@ namespace MyPuckMod.Net
                 return;
             }
 
+            // Hung here because this method already ticks on every role and already owns the
+            // CustomMessagingManager. The announce self-gates: it fires once per connection,
+            // only from a pure client, and only when the decode hooks actually installed.
+            WrapSyncCaps.TickClientAnnounce(nm);
+            WrapSync.MaybeLogStats();
+            FreeBladeServer.TickReapply();
+
             var cmm = nm.CustomMessagingManager;
             if (cmm == null) return;
 
@@ -647,6 +657,12 @@ namespace MyPuckMod.Net
             {
                 try
                 {
+                    // Wrapped positions: the capability handshake and the predictor-seed
+                    // channel. Without the first the server downgrades every record and
+                    // wrapping silently never happens; without the second a client has no
+                    // predictor to unwrap against on first sight of an object.
+                    _cmm.RegisterNamedMessageHandler(WrapSyncCaps.MessageName, WrapSyncCaps.OnCapsMsg);
+                    _cmm.RegisterNamedMessageHandler(WrapSyncSeed.MessageName, WrapSyncSeed.OnSeedMsg);
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_ENTER, OnEnterMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE, OnLeaveMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_OPEN_WORLD_CMD,   OnCommandMessage);
@@ -656,7 +672,6 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_MOVE,        OnPropMoveMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PROP_DESPAWN,     OnPropDespawnMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_ACTIVITY,         OnActivityMessage);
-                    _cmm.RegisterNamedMessageHandler(CMM_CHUNKS,           ChunkSyncClient.OnChunkMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_ADMIN_STATUS,     OnAdminStatusMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CONFIG_PRESET,    OnConfigPresetMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CUSTOM_CONFIG,    OnCustomConfigMessage);
@@ -886,6 +901,8 @@ namespace MyPuckMod.Net
             if (!_registered || _cmm == null) return;
             try
             {
+                _cmm.UnregisterNamedMessageHandler(WrapSyncCaps.MessageName);
+                _cmm.UnregisterNamedMessageHandler(WrapSyncSeed.MessageName);
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_ENTER);
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_LEAVE);
                 _cmm.UnregisterNamedMessageHandler(CMM_OPEN_WORLD_CMD);
@@ -895,7 +912,6 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_MOVE);
                 _cmm.UnregisterNamedMessageHandler(CMM_PROP_DESPAWN);
                 _cmm.UnregisterNamedMessageHandler(CMM_ACTIVITY);
-                _cmm.UnregisterNamedMessageHandler(CMM_CHUNKS);
                 _cmm.UnregisterNamedMessageHandler(CMM_ADMIN_STATUS);
                 _cmm.UnregisterNamedMessageHandler(CMM_CONFIG_PRESET);
                 _cmm.UnregisterNamedMessageHandler(CMM_CUSTOM_CONFIG);
@@ -948,6 +964,11 @@ namespace MyPuckMod.Net
             // surviving player waiting for a vanished opponent's turn.
             if (nm.IsServer)
             {
+                // Client ids are recycled: a stale capability entry would have us send the
+                // wrapped encoding to a fresh client that has announced nothing.
+                try { WrapSyncCaps.ForgetClient(clientId); } catch { }
+                try { FreeBladeServer.ForgetClient(clientId); } catch { }
+
                 try { DartsDuel.OnClientDisconnect(clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] DartsDuel.OnClientDisconnect threw: " + ex.Message); }
                 try { TimeTrial.OnClientDisconnect(clientId); }
