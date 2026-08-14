@@ -57,7 +57,14 @@ namespace MyPuckMod.Net
         /// </summary>
         public static bool PrecisionWanted { get; private set; }
 
-        private static bool _installed;
+        // Tracked SEPARATELY on purpose. These two halves install under different
+        // conditions and, on a listen host, at different times: decode can go in the moment
+        // the mod activates, but encode needs NetworkManager to already report IsServer.
+        // A single flag meant the first call latched "installed" off the decode result and
+        // the early return then guaranteed encode was never attempted again, so a host would
+        // quietly never wrap anything. Retrying the encode half costs one bool test.
+        private static bool _decodeInstalled;
+        private static bool _encodeInstalled;
 
         /// <summary>
         /// Install the hooks. Safe to call repeatedly and safe on both roles: decode is
@@ -68,23 +75,29 @@ namespace MyPuckMod.Net
         {
             try
             {
-                if (_installed) return;
-
-                bool decodeOk = WrapSyncDecode.Install();
-
                 var nm = Unity.Netcode.NetworkManager.Singleton;
                 bool headless = Application.isBatchMode
                                 || SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null;
                 bool isServer = (nm != null && nm.IsServer) || headless;
 
-                bool encodeOk = true;
-                if (isServer) encodeOk = WrapSyncEncode.Install();
+                bool first = !_decodeInstalled && !_encodeInstalled;
 
-                _installed = decodeOk;
-                Debug.Log($"[OWP] NetworkBoundsPatch: wrapped positions installed "
-                          + $"(decode={decodeOk} encode={encodeOk} server={isServer}). "
-                          + $"Periods X={WrapSync.PeriodX} Y={WrapSync.PeriodY} Z={WrapSync.PeriodZ}, "
-                          + $"protocol fingerprint {WrapSyncSeed.Fingerprint():X8}.");
+                if (!_decodeInstalled)
+                    _decodeInstalled = WrapSyncDecode.Install();
+
+                // Retried until it takes. On a dedicated server headless is true from the
+                // start, but a listen host only becomes IsServer once it starts hosting,
+                // which can be after the mod activates.
+                if (isServer && !_encodeInstalled)
+                    _encodeInstalled = WrapSyncEncode.Install();
+
+                if (first || (isServer && _encodeInstalled))
+                {
+                    Debug.Log($"[OWP] NetworkBoundsPatch: wrapped positions "
+                              + $"(decode={_decodeInstalled} encode={_encodeInstalled} server={isServer}). "
+                              + $"Periods X={WrapSync.PeriodX} Y={WrapSync.PeriodY} Z={WrapSync.PeriodZ}, "
+                              + $"protocol fingerprint {WrapSyncSeed.Fingerprint():X8}.");
+                }
             }
             catch (Exception ex)
             {
@@ -121,7 +134,8 @@ namespace MyPuckMod.Net
             {
                 RestoreVanillaPrecision();
                 WrapSyncEncode.Uninstall();
-                _installed = false;
+                _encodeInstalled = false;
+                _decodeInstalled = false;
                 Debug.Log("[OWP] NetworkBoundsPatch fully disabled.");
             }
             catch (Exception ex)

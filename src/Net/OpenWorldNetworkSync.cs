@@ -640,6 +640,9 @@ namespace MyPuckMod.Net
             // Hung here because this method already ticks on every role and already owns the
             // CustomMessagingManager. The announce self-gates: it fires once per connection,
             // only from a pure client, and only when the decode hooks actually installed.
+            // Retries the encode install: on a listen host IsServer only becomes true
+            // once hosting starts, which can be after ModPresence activated.
+            if (ModPresence.Active) NetworkBoundsPatch.EnsurePatched();
             WrapSyncCaps.TickClientAnnounce(nm);
             WrapSync.MaybeLogStats();
             FreeBladeServer.TickReapply();

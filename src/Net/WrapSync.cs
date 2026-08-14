@@ -255,16 +255,11 @@ namespace MyPuckMod.Net
         }
 
         /// <summary>
-        /// Also drops ServerIsWrapping: client ids and sessions are reused, and a stale true
-        /// carried into a vanilla or older server would hold the wire range at vanilla on a
-        /// resized rink, which saturates every coordinate.
         /// </summary>
         public static void ClearClient()
         {
             System.Array.Clear(_cliWorld, 0, TableSize);
             System.Array.Clear(_cliSeen, 0, TableSize);
-            ServerIsWrapping = false;
-            ServerStatusKnown = false;
         }
 
         public static void ClearAll() { ClearServer(); ClearClient(); }
@@ -317,44 +312,10 @@ namespace MyPuckMod.Net
         /// <summary>Records actually shipped wrapped, and records restored to absolute.</summary>
         public static long TxWrapped, TxDowngraded;
 
-        /// <summary>
-        /// Client-side mirror of "the server is wrapping", written ONLY by the config-sync
-        /// unpack.
-        ///
-        /// This deliberately does NOT live in ServerConfig. It used to be a public field of
-        /// [Serializable] CompAdjustConfig, which meant a second channel serialized it: the
-        /// PPKB/ConfigFull JSON carried the server's on-disk value (always false, because no
-        /// server code ever wrote the real state into it) and landed AFTER the sync package
-        /// that carried the truth. The client's status was clobbered back to false, so it
-        /// re-widened its decode window to the arena scale while the server kept encoding
-        /// wrapped locals against the vanilla window. Every coordinate then decoded by the
-        /// widen ratio too large and got snapped to whole-period multiples.
-        ///
-        /// A replicated status with two writers and two transports is the bug. One field,
-        /// one writer, no serializer can reach it.
-        /// </summary>
-        public static bool ServerIsWrapping;
-
-        /// <summary>
-        /// True once a config sync has actually told us what the server is doing.
-        ///
-        /// ServerIsWrapping defaults to false, and false means "widen the range with the
-        /// arena". So before the first sync a client would answer the range question from a
-        /// default rather than from anything the server said. The trigger that asks is
-        /// PPKB/GoalTweaks, which carries the arena scale but NOT the wrap status, so that
-        /// window is real: the client learns the rink is 10x while still assuming vanilla
-        /// encoding, and widens against a server that is wrapping.
-        ///
-        /// Until this is true, a client must leave the range alone.
-        /// </summary>
-        public static bool ServerStatusKnown;
-
-        /// <summary>Records the server's wrapping status from a config sync.</summary>
-        public static void SetServerWrapping(bool wrapping)
-        {
-            ServerIsWrapping = wrapping;
-            ServerStatusKnown = true;
-        }
+        // NOTE vs CompetitiveAdjustments: that project also carries a replicated
+        // "the server is wrapping" status, because it must arbitrate against its
+        // range-widening path and both ends have to agree which is live. OpenWorld
+        // never widens, so there is nothing to arbitrate and no status to replicate.
 
         private static float _nextStatsAt;
 
