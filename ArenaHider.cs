@@ -1,0 +1,381 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace MyPuckMod.Net
+{
+    /// <summary>
+    /// Strips the base-game arena (boards / ice / glass / hangar / crowd /
+    /// goals) so the open-world platform is the only thing standing.
+    ///
+    /// Two independent operations:
+    ///
+    ///   * <see cref="HideRenderers"/> — runs per-client.  Walks every
+    ///     renderer under the arena root AND every renderer under each
+    ///     <see cref="Goal"/> component, disabling them all.  Lights,
+    ///     scoreboard and our own platform are explicitly skipped.
+    ///
+    ///   * <see cref="DisableColliders"/> — runs server-side once.  Layer
+    ///     based: any collider on the "Boards" or "Ice" Unity layer gets
+    ///     turned off (excluding our own platform).  Goal trigger / post
+    ///     colliders go too so the puck doesn't ricochet off the invisible
+    ///     net frame.
+    ///
+    /// Both record what they changed so <see cref="RestoreAll"/> can reverse
+    /// them on mod disable / scene reload.
+    /// </summary>
+    public static class ArenaHider
+    {
+        private static readonly List<Renderer> _hiddenRenderers   = new List<Renderer>();
+        private static readonly List<Collider> _disabledColliders = new List<Collider>();
+        private static readonly List<Cloth>    _disabledCloths    = new List<Cloth>();
+
+        // ── Public API ─────────────────────────────────────────────────
+
+        /// <summary>Hide every base-game renderer that makes the arena visible.</summary>
+        public static void HideRenderers()
+        {
+            int hiddenBefore = _hiddenRenderers.Count;
+
+            // Build the skip set once: everything that belongs to OUR
+            // open-world platform spawn list.
+            HashSet<EntityId> ownIds = BuildOwnInstanceIdSet(
+                PuckAttackBehaviour.openWorldServerObjects,
+                PuckAttackBehaviour.openWorldClientObjects);
+
+            // 1. Arena root walk.
+            Transform arenaRoot = FindArenaRoot();
+            if (arenaRoot != null)
+            {
+                foreach (var r in arenaRoot.GetComponentsInChildren<Renderer>(true))
+                    TryHideRenderer(r, ownIds);
+            }
+            else
+            {
+                Debug.LogWarning("[OWP] ArenaHider: no arena root found — skipping arena renderer walk.");
+            }
+
+            // 2. Every Goal in the scene (the goals are usually parented under
+            //    the arena anyway, but Goal-rooted renderers can include extra
+            //    cloth/frame nodes that aren't part of the arena root).  We
+            //    also disable the Cloth so the net stops simulating.
+            foreach (var goal in UnityEngine.Object.FindObjectsByType<Goal>(FindObjectsSortMode.None))
+            {
+                if (goal == null) continue;
+
+                foreach (var r in goal.GetComponentsInChildren<Renderer>(true))
+                    TryHideRenderer(r, ownIds);
+
+                foreach (var cloth in goal.GetComponentsInChildren<Cloth>(true))
+                {
+                    if (cloth == null || !cloth.enabled) continue;
+                    cloth.enabled = false;
+                    _disabledCloths.Add(cloth);
+                }
+            }
+
+            // 3. Scene-wide name pass.  The arena hangar / spectator crowd /
+            //    bleachers in level_default are siblings of "arena", not
+            //    children, so the root walk above misses them.  Match by the
+            //    renderer's name AND its full transform path so we catch
+            //    parents like "Hangar/Roof/MeshA" when only the parent is named.
+            foreach (var r in UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None))
+            {
+                if (r == null || !r.enabled) continue;
+                if (_hiddenRenderers.Contains(r)) continue;
+                if (!HasArenaShellName(r)) continue;
+
+                TryHideRenderer(r, ownIds);
+            }
+
+            int delta = _hiddenRenderers.Count - hiddenBefore;
+            Debug.Log("[OWP] ArenaHider: hid " + delta + " arena renderer(s) (+ "
+                      + _disabledCloths.Count + " net cloth(s)).");
+        }
+
+        private static void TryHideRenderer(Renderer r, HashSet<EntityId> ownIds)
+        {
+            if (r == null || !r.enabled) return;
+            if (ownIds.Contains(r.gameObject.GetEntityId())) return;
+            if (IsExemptRenderer(r)) return;
+            if (_hiddenRenderers.Contains(r)) return;
+
+            r.enabled = false;
+            _hiddenRenderers.Add(r);
+        }
+
+        /// <summary>
+        /// True if this renderer (or any ancestor) is named like part of the
+        /// arena shell that lives outside the arena/rink hierarchy: hangar
+        /// roof, spectator crowd, stands, ceiling beams etc.  Used as a
+        /// belt-and-suspenders pass over the arena-root walk.
+        /// </summary>
+        private static bool HasArenaShellName(Renderer r)
+        {
+            for (Transform t = r.transform; t != null; t = t.parent)
+            {
+                string n = t.name ?? string.Empty;
+                if (n.Length == 0) continue;
+
+                if (NameMatches(n, "hangar"))    return true;
+                if (NameMatches(n, "hanger"))    return true;
+                if (NameMatches(n, "crowd"))     return true;
+                if (NameMatches(n, "spectator")) return true;
+                if (NameMatches(n, "stand"))     return true;
+                if (NameMatches(n, "seat"))      return true;
+                if (NameMatches(n, "bleacher"))  return true;
+                if (NameMatches(n, "rafter"))    return true;
+                if (NameMatches(n, "ceiling"))   return true;
+                if (NameMatches(n, "roof"))      return true;
+                if (NameMatches(n, "scoreboard")) return true;
+                if (NameMatches(n, "lamp"))       return true;
+                // Arena overhead-light meshes.  Match prefixes (Light_, Lights_)
+                // and exact stems instead of bare "light" — substring would
+                // catch unrelated names like "highlight", "lightpole",
+                // "Spotlight*", or modded-map objects.
+                if (IsLightNodeName(n)) return true;
+            }
+            return false;
+        }
+
+        private static bool NameMatches(string name, string needle)
+            => name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0;
+
+        // Word-stem-style match for "light" — bare substring would catch
+        // "highlight", "lightpole" etc. on a modded map.  We accept:
+        //   * the literal token "light" / "lights" (case-insensitive)
+        //   * prefixes followed by a separator: "Light_", "Lights_",
+        //     "Light.", "Light-", "Light "
+        // The Stadium overhead-light hierarchy in level_default uses
+        // "Lights" / "Light_*" naming per the decompile.
+        private static bool IsLightNodeName(string n)
+        {
+            if (string.IsNullOrEmpty(n)) return false;
+            if (n.Equals("light",  StringComparison.OrdinalIgnoreCase)) return true;
+            if (n.Equals("lights", StringComparison.OrdinalIgnoreCase)) return true;
+            if (StartsWithToken(n, "light_"))  return true;
+            if (StartsWithToken(n, "lights_")) return true;
+            if (StartsWithToken(n, "light."))  return true;
+            if (StartsWithToken(n, "light-"))  return true;
+            if (StartsWithToken(n, "light "))  return true;
+            return false;
+        }
+
+        private static bool StartsWithToken(string s, string token)
+            => s.StartsWith(token, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Disable colliders on the "Boards" and "Ice" Unity layers across
+        /// the whole scene, plus all goal frame/post/net colliders.  Skip
+        /// our own platform colliders so the player still has ground.
+        /// </summary>
+        public static void DisableColliders()
+        {
+            int boardsLayer = LayerMask.NameToLayer("Boards");
+            int iceLayer    = LayerMask.NameToLayer("Ice");
+
+            HashSet<EntityId> ownIds = BuildOwnInstanceIdSet(
+                PuckAttackBehaviour.openWorldServerObjects,
+                PuckAttackBehaviour.openWorldClientObjects);
+
+            int disabledBefore = _disabledColliders.Count;
+
+            // 1. Layer-based pass — most reliable way to find boards / ice.
+            foreach (var c in UnityEngine.Object.FindObjectsByType<Collider>(FindObjectsSortMode.None))
+            {
+                if (c == null || !c.enabled) continue;
+                if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
+
+                int layer = c.gameObject.layer;
+                bool onTargetLayer =
+                    (boardsLayer >= 0 && layer == boardsLayer) ||
+                    (iceLayer    >= 0 && layer == iceLayer);
+                if (!onTargetLayer) continue;
+
+                c.enabled = false;
+                _disabledColliders.Add(c);
+            }
+
+            // 2. Goal frames / posts / net triggers — even on layers we don't
+            //    target above, the puck shouldn't bounce off invisible nets.
+            foreach (var goal in UnityEngine.Object.FindObjectsByType<Goal>(FindObjectsSortMode.None))
+            {
+                if (goal == null) continue;
+                foreach (var c in goal.GetComponentsInChildren<Collider>(true))
+                {
+                    if (c == null || !c.enabled) continue;
+                    if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
+                    if (_disabledColliders.Contains(c)) continue;
+
+                    c.enabled = false;
+                    _disabledColliders.Add(c);
+                }
+            }
+
+            int delta = _disabledColliders.Count - disabledBefore;
+            Debug.Log("[OWP] ArenaHider: disabled " + delta
+                      + " arena collider(s) (Boards/Ice/Goal).");
+        }
+
+        /// <summary>Reverse both <see cref="HideRenderers"/> and <see cref="DisableColliders"/>.</summary>
+        public static void RestoreAll()
+        {
+            int rs = 0, cs = 0, cls = 0;
+
+            foreach (var r in _hiddenRenderers)
+                if (r != null) { r.enabled = true; rs++; }
+            foreach (var c in _disabledColliders)
+                if (c != null) { c.enabled = true; cs++; }
+            foreach (var cloth in _disabledCloths)
+                if (cloth != null) { cloth.enabled = true; cls++; }
+
+            _hiddenRenderers.Clear();
+            _disabledColliders.Clear();
+            _disabledCloths.Clear();
+
+            Debug.Log("[OWP] ArenaHider: restored " + rs + " renderer(s), "
+                      + cs + " collider(s), " + cls + " cloth(s).");
+        }
+
+        /// <summary>
+        /// Belt-and-suspenders sweep: scan the whole scene for any disabled
+        /// Boards/Ice-layer colliders (and any disabled Goal-child colliders)
+        /// and re-enable them, ignoring our own open-world platform GameObjects.
+        /// Catches the cases where <see cref="RestoreAll"/>'s tracking list got
+        /// cleared by a scene transition between <see cref="DisableColliders"/>
+        /// and the eventual restore — without this, players /rinkreturn back
+        /// to the rink and fall through the ice on a dedicated server.
+        /// </summary>
+        public static void ForceRestoreRinkColliders()
+        {
+            int boardsLayer = LayerMask.NameToLayer("Boards");
+            int iceLayer    = LayerMask.NameToLayer("Ice");
+
+            HashSet<EntityId> ownIds = BuildOwnInstanceIdSet(
+                PuckAttackBehaviour.openWorldServerObjects,
+                PuckAttackBehaviour.openWorldClientObjects);
+
+            int reEnabled = 0;
+
+            // 1. Layer-based pass — re-enable anything on Boards/Ice that we
+            //    didn't author and that happens to be disabled.
+            foreach (var c in UnityEngine.Object.FindObjectsByType<Collider>(FindObjectsSortMode.None))
+            {
+                if (c == null) continue;
+                if (c.enabled) continue;
+                if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
+
+                int layer = c.gameObject.layer;
+                bool onTargetLayer =
+                    (boardsLayer >= 0 && layer == boardsLayer) ||
+                    (iceLayer    >= 0 && layer == iceLayer);
+                if (!onTargetLayer) continue;
+
+                c.enabled = true;
+                reEnabled++;
+            }
+
+            // 2. Goal-rooted colliders — same logic but checks the Goal
+            //    hierarchy explicitly since posts/triggers can live on layers
+            //    we don't target above.
+            foreach (var goal in UnityEngine.Object.FindObjectsByType<Goal>(FindObjectsSortMode.None))
+            {
+                if (goal == null) continue;
+                foreach (var c in goal.GetComponentsInChildren<Collider>(true))
+                {
+                    if (c == null) continue;
+                    if (c.enabled) continue;
+                    if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
+                    c.enabled = true;
+                    reEnabled++;
+                }
+            }
+
+            Debug.Log("[OWP] ArenaHider: ForceRestoreRinkColliders re-enabled "
+                      + reEnabled + " collider(s).");
+        }
+
+        // ── Internals ──────────────────────────────────────────────────
+
+        /// <summary>
+        /// Renderer skip rules.  Aggressive — only the minimap is exempt
+        /// (it's a UI element, not part of the arena geometry).  Lights
+        /// and the scoreboard *do* get hidden: the user wants the rink
+        /// gone in its entirety, and Scoreboard.TurnOff() only kills the
+        /// LED text, not the frame mesh.
+        /// </summary>
+        private static bool IsExemptRenderer(Renderer r)
+        {
+            string name = r.name ?? string.Empty;
+            if (name.IndexOf("minimap", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        // ── Arena root location ────────────────────────────────────────
+
+        private static Transform FindArenaRoot()
+        {
+            Transform best = null;
+            float bestScore = float.MinValue;
+
+            foreach (var t in UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsSortMode.None))
+            {
+                if (t == null) continue;
+                string name = t.name ?? string.Empty;
+                if (name.Length == 0) continue;
+
+                bool exactArena    = string.Equals(name, "arena", StringComparison.OrdinalIgnoreCase);
+                bool exactRink     = string.Equals(name, "rink",  StringComparison.OrdinalIgnoreCase);
+                bool containsArena = name.IndexOf("arena", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool containsRink  = name.IndexOf("rink",  StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (!exactArena && !exactRink && !containsArena && !containsRink)
+                    continue;
+
+                // Skip our own custom arena instances.
+                if (name.IndexOf("Custom",    StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (name.IndexOf("OWP",       StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (name.IndexOf("OpenWorld", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+
+                float score = 0f;
+                if      (exactArena)    score += 1200f;
+                else if (exactRink)     score += 1100f;
+                else if (containsArena) score += 700f;
+                else if (containsRink)  score += 600f;
+
+                if (t.parent == null) score += 200f;
+                score += Mathf.Min(200f, t.GetComponentsInChildren<Renderer>(true).Length * 4f);
+
+                int depth = 0;
+                var p = t.parent;
+                while (p != null) { depth++; p = p.parent; }
+                score -= depth * 5f;
+
+                if (score > bestScore) { bestScore = score; best = t; }
+            }
+
+            return best;
+        }
+
+        // ── Helpers ────────────────────────────────────────────────────
+
+        private static HashSet<EntityId> BuildOwnInstanceIdSet(
+            params List<GameObject>[] lists)
+        {
+            var ids = new HashSet<EntityId>();
+            if (lists == null) return ids;
+
+            foreach (var list in lists)
+            {
+                if (list == null) continue;
+                foreach (var go in list)
+                {
+                    if (go == null) continue;
+                    foreach (var t in go.GetComponentsInChildren<Transform>(true))
+                        ids.Add(t.gameObject.GetEntityId());
+                }
+            }
+            return ids;
+        }
+    }
+}
