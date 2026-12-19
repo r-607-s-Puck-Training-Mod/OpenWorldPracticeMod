@@ -59,7 +59,7 @@ namespace MyPuckMod.Net
             {
                 var nm = NetworkManager.Singleton;
                 if (nm == null) return null;
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 if (pm == null) return null;
                 var p = pm.GetPlayerByClientId(nm.LocalClientId);
                 return p != null && p.PlayerBody != null ? p.PlayerBody.transform : null;

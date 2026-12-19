@@ -94,6 +94,20 @@ namespace MyPuckMod
         public static readonly Vector3 TimeTrialsD_Body      = new Vector3(-132.635f, 1.000f, -87.1212f);
         public static readonly Vector3 TimeTrialsD_Blade     = new Vector3(-135.485f, 2.000f, -87.1212f);
 
+        // ── League Races 2-4 — four start slots each ──
+        public static readonly Vector3 LeagueRace2A_Body     = new Vector3(   9.000f, 1.000f,   0.500f);
+        public static readonly Vector3 LeagueRace2B_Body     = new Vector3(   3.750f, 1.000f,   0.500f);
+        public static readonly Vector3 LeagueRace2C_Body     = new Vector3(  -2.110f, 1.000f,   0.500f);
+        public static readonly Vector3 LeagueRace2D_Body     = new Vector3(  -7.960f, 1.000f,   0.500f);
+        public static readonly Vector3 LeagueRace3A_Body     = new Vector3(   0.760f, 1.000f,  51.570f);
+        public static readonly Vector3 LeagueRace3B_Body     = new Vector3(   4.990f, 1.000f,  55.590f);
+        public static readonly Vector3 LeagueRace3C_Body     = new Vector3(   9.310f, 1.000f,  61.370f);
+        public static readonly Vector3 LeagueRace3D_Body     = new Vector3(  14.060f, 1.000f,  68.780f);
+        public static readonly Vector3 LeagueRace4A_Body     = new Vector3( 231.000f, 5.000f, 125.500f);
+        public static readonly Vector3 LeagueRace4B_Body     = new Vector3( 236.020f, 5.000f, 124.000f);
+        public static readonly Vector3 LeagueRace4C_Body     = new Vector3( 239.360f, 5.000f, 123.000f);
+        public static readonly Vector3 LeagueRace4D_Body     = new Vector3( 243.200f, 5.000f, 122.000f);
+
         // ── Theatre — two seats ──
         public static readonly Vector3 TheatreA_Body         = new Vector3(-57.078f,  0.054f, -123.288f);
         public static readonly Vector3 TheatreA_Blade        = new Vector3(-59.827f,  0.793f, -122.366f);
@@ -123,5 +137,9 @@ namespace MyPuckMod
         // ── Cave ──
         public static readonly Vector3 Cave_Body             = new Vector3( 131.249f, 0.054f, -49.663f);
         public static readonly Vector3 Cave_Blade            = new Vector3( 132.477f, 1.468f, -47.099f);
+
+        // ── Restaurant / Cabins ──
+        public static readonly Vector3 Restaurant_Body       = new Vector3(-118.650f, 4.000f, 145.795f);
+        public static readonly Vector3 Cabins_Body           = new Vector3(-172.270f, 1.000f,  24.400f);
     }
 }

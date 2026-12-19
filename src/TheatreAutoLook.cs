@@ -15,8 +15,8 @@ namespace MyPuckMod
     /// the same per-tick method where the base game computes the camera look
     /// angle and where its built-in "track the puck" feature steers the camera
     /// toward the puck.  We reuse that exact pattern (build a body-relative
-    /// look euler via <c>Utils.WrapEulerAngles</c>, clamp to the player's look
-    /// limits via <c>Utils.Vector2Clamp</c>, lerp <c>LookAngleInput</c> toward
+    /// look euler via <c>VectorMath.WrapEulerAngles</c>, clamp to the player's look
+    /// limits via <c>VectorMath.Vector2Clamp</c>, lerp <c>LookAngleInput</c> toward
     /// it) but aim at the screen instead.  Running in the POSTFIX means we
     /// override AFTER the game's own resting-camera recentre, and
     /// <c>PlayerCamera.OnTick</c> reads <c>LookAngleInput.ClientValue</c>
@@ -119,8 +119,8 @@ namespace MyPuckMod
                 // the screen: body-relative look euler, clamped to the player's
                 // look limits, lerped from the current angle.
                 Quaternion rhs = Quaternion.LookRotation(screenCenter - camPos);
-                Vector3 euler = Utils.WrapEulerAngles((Quaternion.Inverse(body.transform.rotation) * rhs).eulerAngles);
-                Vector3 target = Utils.Vector2Clamp(euler, __instance.MinimumLookAngle, __instance.MaximumLookAngle);
+                Vector3 euler = VectorMath.WrapEulerAngles((Quaternion.Inverse(body.transform.rotation) * rhs).eulerAngles);
+                Vector3 target = VectorMath.Vector2Clamp(euler, __instance.MinimumLookAngle, __instance.MaximumLookAngle);
                 __instance.LookAngleInput.ClientValue =
                     Vector3.LerpUnclamped((Vector3)__instance.LookAngleInput.ClientValue, target, deltaTime * STEER_SPEED);
             }

@@ -64,6 +64,10 @@ namespace MyPuckMod
         // The single celestial directional — sun by day, moon by night.
         private Light _light;
 
+        // The cave is always lit as night, whatever the clock says.
+        private static bool _caveTimeOverride;
+        private const float CaveTimeOfDayHours = 22f;
+
         // Recompute cadence.  Real-clock 1:1 means the light barely moves, so a
         // few times a second is plenty; even Cycle24's accelerated sweep only
         // moves the sun ~0.06° per tick at this rate, so it still reads smooth.
@@ -212,6 +216,7 @@ namespace MyPuckMod
         {
             // Force an immediate apply so the first frame in the open world is
             // already lit for the current time instead of the spawn defaults.
+            UpdateCaveTimeOverride();
             _nextUpdate = 0f;
             Apply();
         }
@@ -219,6 +224,7 @@ namespace MyPuckMod
         private void Update()
         {
             float now = Time.unscaledTime;
+            if (UpdateCaveTimeOverride()) _nextUpdate = 0f;
 
             if (now >= _nextUpdate)
             {
@@ -336,6 +342,7 @@ namespace MyPuckMod
         /// </summary>
         private static float EffectiveTimeOfDayHours()
         {
+            if (_caveTimeOverride) return CaveTimeOfDayHours;
             switch (OWPKeybindManager.Config.LightingSource)
             {
                 case DayNightSource.Manual:
@@ -390,7 +397,7 @@ namespace MyPuckMod
                     return;
                 }
 
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 if (pm == null) return;
 
                 PruneDeadBodyShadowKeys();
@@ -561,8 +568,21 @@ namespace MyPuckMod
             // when it dies.
             if (_liveCount > 0) return;
 
+            _caveTimeOverride = false;
             RestorePlayerBodyShadows();
             RestoreRenderSettings();
+        }
+
+        /// <summary>Track whether the local player is in the cave; true when that changed.</summary>
+        private static bool UpdateCaveTimeOverride()
+        {
+            Transform body = NetworkRoles.LocalPlayerBody();
+            if (body == null || AreaRegistry.Count == 0) return false;
+            if (!AreaRegistry.TryFindClosest(body.position, out var area)) return false;
+            bool inCave = string.Equals(area, "CAVE", StringComparison.OrdinalIgnoreCase);
+            if (_caveTimeOverride == inCave) return false;
+            _caveTimeOverride = inCave;
+            return true;
         }
 
         private void RestoreRenderSettings()

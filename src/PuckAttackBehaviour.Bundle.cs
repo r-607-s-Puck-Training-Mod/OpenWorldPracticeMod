@@ -27,46 +27,19 @@ namespace MyPuckMod
                 return;
             }
 
-            string modPath = Path.GetDirectoryName(
-                System.Reflection.Assembly.GetExecutingAssembly().Location
-            );
+            // DLL folder (B<build>\) first, then the mod root's assets\ — see ModAssets.
+            Debug.Log("[OWP] modPath: " + ModAssets.ModDir + " | modRoot: " + ModAssets.ModRootDir);
+            foreach (var candidate in ModAssets.Candidates("puckobjects"))
+                Debug.Log("[OWP] bundle candidate: " + candidate + " | Exists: " + File.Exists(candidate));
 
-            string assetsPath = Path.Combine(modPath, "assets", "puckobjects");
-            string windowsPath = Path.Combine(modPath, "Windows", "puckobjects");
-            string linuxPath = Path.Combine(modPath, "Linux", "puckobjects");
-            string rootPath = Path.Combine(modPath, "puckobjects");
-
-            Debug.Log("modPath: " + modPath);
-            Debug.Log("assets path: " + assetsPath + " | Exists: " + File.Exists(assetsPath));
-            Debug.Log("Windows path: " + windowsPath + " | Exists: " + File.Exists(windowsPath));
-            Debug.Log("Linux path: " + linuxPath + " | Exists: " + File.Exists(linuxPath));
-            Debug.Log("Root path: " + rootPath + " | Exists: " + File.Exists(rootPath));
-
-            if (File.Exists(assetsPath))
-            {
-                bundle = AssetBundle.LoadFromFile(assetsPath);
-                Debug.Log("Loaded ASSETS bundle");
-            }
-            else if (File.Exists(windowsPath))
-            {
-                bundle = AssetBundle.LoadFromFile(windowsPath);
-                Debug.Log("Loaded Windows bundle");
-            }
-            else if (File.Exists(linuxPath))
-            {
-                bundle = AssetBundle.LoadFromFile(linuxPath);
-                Debug.Log("Loaded Linux bundle");
-            }
-            else if (File.Exists(rootPath))
-            {
-                bundle = AssetBundle.LoadFromFile(rootPath);
-                Debug.Log("Loaded ROOT bundle");
-            }
-            else
+            string bundlePath = ModAssets.ResolvePath("puckobjects");
+            if (bundlePath == null)
             {
                 Debug.LogError("NO BUNDLE FOUND ANYWHERE");
                 return;
             }
+            bundle = AssetBundle.LoadFromFile(bundlePath);
+            Debug.Log("[OWP] Loaded bundle from " + bundlePath);
 
             if (bundle == null)
             {
@@ -93,6 +66,13 @@ namespace MyPuckMod
 
                 string lower = asset.ToLower();
                 string assetName = Path.GetFileNameWithoutExtension(asset).ToLower();
+
+                if (asset.EndsWith(".prefab"))
+                {
+                    if      (lower.EndsWith("/league races/race 2.prefab")) leagueRace2Prefab = bundle.LoadAsset<GameObject>(asset);
+                    else if (lower.EndsWith("/league races/race 3.prefab")) leagueRace3Prefab = bundle.LoadAsset<GameObject>(asset);
+                    else if (lower.EndsWith("/league races/race 4.prefab")) leagueRace4Prefab = bundle.LoadAsset<GameObject>(asset);
+                }
 
                 if (lower.Contains("zigzag"))
                     zigzagPrefab = bundle.LoadAsset<GameObject>(asset);
@@ -232,9 +212,34 @@ namespace MyPuckMod
                     nightSkyTexture = bundle.LoadAsset<Texture>(asset);
             }
 
+            EnsureLeagueRacePrefabsLoaded();
             // Belt-and-braces: recover any platform prefab the enumeration
             // above missed.  See EnsurePlatformPrefabsLoaded for the why.
             EnsurePlatformPrefabsLoaded();
+        }
+
+        private const string LeagueRacePrefabPath = "assets/openworld/league races/race {0}.prefab";
+
+        // The race routes are optional: a bundle without them just means
+        // League Races 2-4 can't start (TimeTrial reports the missing gates).
+        private void EnsureLeagueRacePrefabsLoaded()
+        {
+            if (bundle == null) return;
+            TryLoadLeagueRacePrefab(ref leagueRace2Prefab, 2);
+            TryLoadLeagueRacePrefab(ref leagueRace3Prefab, 3);
+            TryLoadLeagueRacePrefab(ref leagueRace4Prefab, 4);
+            if (leagueRace2Prefab == null || leagueRace3Prefab == null || leagueRace4Prefab == null)
+                Debug.LogWarning("[OWP] League Race prefabs missing from puckobjects: race2=" + (leagueRace2Prefab != null)
+                                 + ", race3=" + (leagueRace3Prefab != null) + ", race4=" + (leagueRace4Prefab != null)
+                                 + ". League Races need the newer bundle.");
+        }
+
+        private void TryLoadLeagueRacePrefab(ref GameObject field, int raceNumber)
+        {
+            if (field != null) return;
+            string path = string.Format(LeagueRacePrefabPath, raceNumber);
+            field = bundle.LoadAsset<GameObject>(path);
+            if (field != null) Debug.Log("[OWP] Loaded League Race " + raceNumber + " prefab: " + path);
         }
 
         // Guards the single bundle-reload recovery below so a genuinely bad
@@ -307,16 +312,8 @@ namespace MyPuckMod
                              + "(flaky AssetBundle enumeration) — reopening the bundle once to recover.");
             try
             {
-                string modPath = Path.GetDirectoryName(
-                    System.Reflection.Assembly.GetExecutingAssembly().Location);
-                string assetsPath = Path.Combine(modPath, "assets", "puckobjects");
-                string winPath  = Path.Combine(modPath, "Windows", "puckobjects");
-                string linPath  = Path.Combine(modPath, "Linux", "puckobjects");
-                string rootPath = Path.Combine(modPath, "puckobjects");
-                string path = File.Exists(assetsPath) ? assetsPath
-                            : File.Exists(winPath) ? winPath
-                            : File.Exists(linPath) ? linPath
-                            : rootPath;
+                string path = ModAssets.ResolvePath("puckobjects")
+                              ?? Path.Combine(ModAssets.ModRootDir ?? "", "assets", "puckobjects");
 
                 // Unload(FALSE), deliberately: release the flaky bundle object +
                 // its file handle so the file can be reopened, but KEEP every

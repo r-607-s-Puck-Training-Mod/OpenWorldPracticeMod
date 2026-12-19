@@ -32,11 +32,16 @@ namespace MyPuckMod
     {
         public enum GateType { QueueArea, CheckPoint, FinishLine }
         public GateType gate;
+        // Which course these gates belong to.  The race-1 gates stay
+        // spawned during League Races 2-4, so they must ignore crossings
+        // unless their own race is the one running.
+        public int raceNumber = 1;
 
         void OnTriggerEnter(Collider other)
         {
             if (!NetworkRoles.IsServer) return;
             if (other == null) return;
+            if (!TimeTrial.IsRaceActive(raceNumber)) return;
 
             // QueueArea uses exit semantics — see OnTriggerExit below.
             if (gate == GateType.QueueArea) return;
@@ -56,6 +61,7 @@ namespace MyPuckMod
         {
             if (!NetworkRoles.IsServer) return;
             if (other == null) return;
+            if (!TimeTrial.IsRaceActive(raceNumber)) return;
 
             // FinishLine is a one-shot enter event; QueueArea + CheckPoint
             // both care about exits.

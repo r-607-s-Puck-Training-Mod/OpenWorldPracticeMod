@@ -97,7 +97,7 @@ namespace MyPuckMod
             catch (Exception ex) { Debug.LogError("[OWP] NetworkBoundsPatch.Disable failed: " + ex); }
             try { Net.AudioEnvironmentTweaks.Restore(); }
             catch (Exception ex) { Debug.LogError("[OWP] AudioEnvironmentTweaks.Restore failed: " + ex); }
-            try { Net.ArenaHider.RestoreAll(); }
+            try { Net.ArenaHider.RestoreAll(); Net.ArenaHider.Unpatch(); }
             catch (Exception ex) { Debug.LogError("[OWP] ArenaHider.RestoreAll failed: " + ex); }
             try { Net.OpenWorldNetworkSync.Shutdown(); }
             catch (Exception ex) { Debug.LogError("[OWP] OpenWorldNetworkSync.Shutdown failed: " + ex); }

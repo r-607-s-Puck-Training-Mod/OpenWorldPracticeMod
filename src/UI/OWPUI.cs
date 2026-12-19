@@ -20,12 +20,12 @@ namespace MyPuckMod.UI
         // F1 opens/closes the panel.  Skip UI entirely on a dedicated server.
         private static readonly Key ToggleKey = Key.F1;
 
-        private UITK.UIDocument _doc;
         private UITK.VisualElement _panel;
         private UITK.VisualElement _backdrop;
         private UITK.VisualElement _footerVE;
         private UITK.VisualElement _welcomeSectionVE;
         private UITK.VisualElement _activitiesSectionVE;
+        private UITK.VisualElement _standingsSectionVE;
         private UITK.VisualElement _bindsSectionVE;
         private UITK.ScrollView _bindsScroll;
         private UITK.Button _tabWelcome;
@@ -55,9 +55,6 @@ namespace MyPuckMod.UI
         public static OWPUI Instance { get; private set; }
 
         private bool _isVisible;
-        private bool _savedCursorState;
-        private CursorLockMode _prevLockState = CursorLockMode.None;
-        private bool _prevCursorVisible;
 
         // Game-wide input suppression flag.  Setting UIState.IsMouseRequired=true
         // gates PlayerInput.UpdateInputs and every InputAction handler in
@@ -77,9 +74,9 @@ namespace MyPuckMod.UI
         private int _captureBestWeight;
         private OWPKeybindManager.KeyChord _captureBestChord;
 
-        // Tab order on the panel.  Welcome → Activities → Binds → Settings.
+        // Tab order on the panel.  Welcome → Activities → Standings → Binds → Settings.
         // (Removed: Help.  Chat-command reference moved into Settings.)
-        private enum UiTab { Welcome, Activities, Binds, Settings }
+        private enum UiTab { Welcome, Activities, Standings, Binds, Settings }
         private UiTab _activeTab = UiTab.Welcome;
 
         // Cached welcome image — loaded once from disk and reused for the
@@ -87,10 +84,17 @@ namespace MyPuckMod.UI
         // controller GameObject is DontDestroyOnLoad and re-enabling the mod
         // re-creates the OWPUI but reuses the same image bytes.
         private static Texture2D _welcomeTexture;
+        // Footer link logos (assets/logos/*.png), loaded once and cached.
+        // A null entry means "tried and missing" only until the next call,
+        // so a late-installed asset still shows up on the next footer build.
+        private static readonly Dictionary<string, Texture2D> _footerLogoTextures =
+            new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
 
         // SETTINGS tab references — built once, kept in sync with config.
         private UITK.VisualElement _settingsSectionVE;
         private UITK.Button _tabSettings;
+        private UITK.Button _tabStandings;
+        private float _nextStandingsRefreshAt;
         private bool _spawnModeOverStickUI;
 
         private class CmdRow
@@ -222,6 +226,14 @@ namespace MyPuckMod.UI
             ("SKEEBALL MINIGAME", "Open a skeeball lobby. 1-4 players. 3-minute round, pink/blue/green zones score.", "__lobby_skeeball__", "__lobby_skeeball_stop__", null, false),
             ("CURLING MINIGAME",  "Open a curling lobby.  1-4 players via the side panel.",                             "__lobby_curling__",  "__lobby_curling_stop__",  null, false),
             ("TIME TRIAL",        "Open a time-trial lobby.  1-4 racers via the side panel.",                           "__lobby_timetrial__","__lobby_timetrial_stop__",null, false),
+            ("PARKOUR",           "Open a Parkour lobby. 1-4 racers; finish above PFinish.",                            "__lobby_parkour__",  "__lobby_parkour_stop__",  null, false),
+            ("PUCK OFF",          "Open a Puck Off lobby. Exactly 2 or 4 players; survive on your team platform.",      "__lobby_puckoff__",  "__lobby_puckoff_stop__",  null, false),
+            // League Race rows are listed in their own LEAGUE RACE TRACKS
+            // section (BuildLeagueRaceTracksSection), not the main list.
+            ("LEAGUE RACE 1",     "", "__lobby_timetrial_race1__", "__lobby_timetrial_stop__", null, false),
+            ("LEAGUE RACE 2",     "", "__lobby_timetrial_race2__", "__lobby_timetrial_stop__", null, false),
+            ("LEAGUE RACE 3",     "", "__lobby_timetrial_race3__", "__lobby_timetrial_stop__", null, false),
+            ("LEAGUE RACE 4",     "", "__lobby_timetrial_race4__", "__lobby_timetrial_stop__", null, false),
             ("OBSTACLE COURSE",   "Spawns the preset-1 obstacle course around the world.",                        "/p1",          "/clearobjects", null, true),
             ("ZIGZAG DRILL",      "Lays down a row of zigzag gates to weave through.",                            "/spawnzigzag", "/clearobjects", null, true),
             ("RANDOM GATES",      "Scatters 100 gates across the play area.",                                     "/randomgates", "/clearobjects", null, true),
@@ -245,6 +257,8 @@ namespace MyPuckMod.UI
             ("RAPIDS",          "Visit the rapids.",                                  "/owp_tp_rapids"),
             ("TARGET PRACTICE", "Stand at the target practice area.",                 "/owp_tp_targetpractice"),
             ("CAVE",            "Visit the cave.",                                    "/owp_tp_cave"),
+            ("RESTAURANT",      "Visit the restaurant.",                              "/owp_tp_restaurant"),
+            ("CABINS",          "Visit the cabins.",                                  "/owp_tp_cabins"),
         };
 
         // Per-row "is currently running" state for toggleable Activities
@@ -305,7 +319,7 @@ namespace MyPuckMod.UI
             _uiFont = null;
             try
             {
-                var uiManager = MonoBehaviourSingleton<UIManager>.Instance;
+                var uiManager = GameApi.Find<UIManager>();
                 if (uiManager != null && uiManager.PanelSettings != null)
                 {
                     var textSettings = uiManager.PanelSettings.textSettings;
@@ -359,6 +373,7 @@ namespace MyPuckMod.UI
             // a server-side teardown flips the corresponding Activities
             // row's STOP pill back to START without requiring a click.
             UI.ActivityHud.OnStateChanged += OnActivityHudStateChanged;
+            Net.ClientLeaderboard.OnChanged += OnLeaderboardChanged;
         }
 
         private void Start()
@@ -370,13 +385,16 @@ namespace MyPuckMod.UI
                 enabled = false;
                 return;
             }
+            OwpInputCapture.Enable();
             OWPKeybindManager.Initialize();
         }
 
         private void OnDestroy()
         {
             if (Instance == this) Instance = null;
+            OwpInputCapture.Disable();
             UI.ActivityHud.OnStateChanged -= OnActivityHudStateChanged;
+            Net.ClientLeaderboard.OnChanged -= OnLeaderboardChanged;
             // Network-sync event unsubs.  BuildLobbySideUI's -= / +=
             // pattern only protects against double-subscription on the
             // SAME instance — a destroyed-then-recreated OWPUI gets a
@@ -387,10 +405,14 @@ namespace MyPuckMod.UI
             Net.OpenWorldNetworkSync.OnLobbySnapshotChanged   -= RefreshQueuePrompt;
             Net.OpenWorldNetworkSync.OnActiveActivityChanged  -= RefreshLobbyUI;
             Net.OpenWorldNetworkSync.OnActiveActivityChanged  -= RefreshQueuePrompt;
+            Net.OpenWorldNetworkSync.OnActiveActivityChanged  -= QueueUiCloseOnActivityStart;
             _panel?.RemoveFromHierarchy();
             _backdrop?.RemoveFromHierarchy();
             _captureOverlay?.RemoveFromHierarchy();
             _challengePopup?.RemoveFromHierarchy();
+            _parkourRespawnPrompt?.RemoveFromHierarchy();
+            _pucklympicsScoreboard?.RemoveFromHierarchy();
+            _pucklympicsPrompt?.RemoveFromHierarchy();
             _targetPickerBackdrop?.RemoveFromHierarchy();
             _dartsModePickerBackdrop?.RemoveFromHierarchy();
             _timeTrialModePickerBackdrop?.RemoveFromHierarchy();
@@ -425,6 +447,12 @@ namespace MyPuckMod.UI
         /// the user clicks the popup's own ACCEPT / DECLINE buttons (the
         /// server will also re-confirm via the close CMM).
         /// </summary>
+        // MMR / leaderboard broadcast landed — refresh the STANDINGS tab.
+        private void OnLeaderboardChanged()
+        {
+            if (_standingsSectionVE != null) SafeRebuild("standings", BuildStandingsSection);
+        }
+
         public void HideChallengePopup()
         {
             if (_challengePopup == null) return;
@@ -573,10 +601,8 @@ namespace MyPuckMod.UI
             if (_panel == null) CreateUI();
             if (_panel == null) return;
 
-            _prevLockState     = UnityEngine.Cursor.lockState;
-            _prevCursorVisible = UnityEngine.Cursor.visible;
-            _savedCursorState  = true;
-
+            // Show the cursor now; OwpInputCapture keeps it (via UIState) until
+            // close, then hands it back to the game's own UI state.
             UnityEngine.Cursor.lockState = CursorLockMode.None;
             UnityEngine.Cursor.visible = true;
 
@@ -584,6 +610,12 @@ namespace MyPuckMod.UI
 
             _backdrop.style.display = DisplayStyle.Flex;
             _panel.style.display    = DisplayStyle.Flex;
+            // B1692 attaches game UIViews to the same root lazily (UIManager
+            // AttachViewsAwaitingAttach), so a view attached after CreateUI
+            // would draw over us. Re-stack on every open.
+            _backdrop.BringToFront();
+            _panel.BringToFront();
+            if (_captureOverlay != null) _captureOverlay.BringToFront();
             _isVisible = true;
             SetLobbySideUIVisible(true);
             RepositionLobbyOnPanelGeometry();
@@ -600,6 +632,7 @@ namespace MyPuckMod.UI
             SafeRebuild("binds rows",  LoadRowsFromConfig);
             SafeRebuild("settings",    BuildSettingsSection);
             SafeRebuild("activities",  BuildActivitiesSection);
+            SafeRebuild("standings",   BuildStandingsSection);
             // Re-rendering the welcome section + footer here lets cross-mod
             // registrations (RegisterFooterButton) that arrived after first
             // CreateUI still appear on the next open without forcing other
@@ -630,12 +663,9 @@ namespace MyPuckMod.UI
             // is hidden, so without this the tooltip can stay floating
             // over the in-world view after F1 closes mid-hover.
             HideRecordsTooltip();
-            // Restore IsMouseRequired BEFORE the cursor — the game pipes
-            // IsMouseRequired changes through ApplicationManager.SetMouseVisibility,
-            // which also writes cursor state.  Doing it first lets our explicit
-            // RestoreCursor have the final say.
+            // Also hands the cursor back: whatever the game's UI wants once our
+            // capture is gone (e.g. visible for team select, locked in play).
             RestorePlayerInput();
-            RestoreCursor();
         }
 
         /// <summary>
@@ -646,19 +676,18 @@ namespace MyPuckMod.UI
         /// the previous value so close can restore — important if another
         /// game UI was already holding the flag true when ours opened.
         /// </summary>
+        // B1692: UIManager.RefreshUIState recomputes UIState every frame from
+        // its own views, so the capture is held by OwpInputCapture's prefix
+        // rather than a one-off write. Releasing just drops the flag; the next
+        // vanilla RefreshUIState restores whatever the game's own views need.
         private void SuppressPlayerInput()
         {
             try
             {
                 _prevIsMouseRequired = GlobalStateManager.UIState.IsMouseRequired;
                 _savedMouseRequiredState = true;
-                if (!_prevIsMouseRequired)
-                {
-                    GlobalStateManager.SetUIState(new Dictionary<string, object>
-                    {
-                        { "isMouseRequired", true },
-                    });
-                }
+                OwpInputCapture.Captured = true;
+                OwpInputCapture.Apply();
             }
             catch (Exception ex)
             {
@@ -669,26 +698,8 @@ namespace MyPuckMod.UI
         private void RestorePlayerInput()
         {
             if (!_savedMouseRequiredState) return;
-            try
-            {
-                GlobalStateManager.SetUIState(new Dictionary<string, object>
-                {
-                    { "isMouseRequired", _prevIsMouseRequired },
-                });
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning("[OWP] RestorePlayerInput failed: " + ex.Message);
-            }
+            OwpInputCapture.Release();
             _savedMouseRequiredState = false;
-        }
-
-        private void RestoreCursor()
-        {
-            if (!_savedCursorState) return;
-            UnityEngine.Cursor.lockState = _prevLockState;
-            UnityEngine.Cursor.visible = _prevCursorVisible;
-            _savedCursorState = false;
         }
 
         // Set true while a standalone modal (no F1 panel open) is
@@ -715,10 +726,6 @@ namespace MyPuckMod.UI
             if (_isVisible) return;   // F1 already owns cursor + input
             if (_modalOwnsCursor) return;
 
-            _prevLockState     = UnityEngine.Cursor.lockState;
-            _prevCursorVisible = UnityEngine.Cursor.visible;
-            _savedCursorState  = true;
-
             UnityEngine.Cursor.lockState = CursorLockMode.None;
             UnityEngine.Cursor.visible   = true;
 
@@ -739,12 +746,19 @@ namespace MyPuckMod.UI
             // owns cursor + input — bow out without releasing.
             if (_isVisible) { _modalOwnsCursor = false; return; }
             RestorePlayerInput();
-            RestoreCursor();
             _modalOwnsCursor = false;
         }
 
         private void Update()
         {
+            if (Net.ModPresence.Active) TrackLocalPlaytimeActivity();
+
+            if (_activityStartUiClosePending)
+            {
+                _activityStartUiClosePending = false;
+                CloseUiForActivityStart();
+            }
+
             // Out-of-date Workshop popup: runs regardless of ModPresence (shows
             // on the menu / locker room too) and is modal — while it's up, block
             // F1 / keybinds / everything else this frame.
@@ -772,6 +786,12 @@ namespace MyPuckMod.UI
             // active frame — a fresh PlayerInput spawns on every respawn, so the
             // override has to be re-applied when the instance changes.
             FreeBlade.Tick();
+
+            if (_isVisible && _activeTab == UiTab.Standings && Time.unscaledTime >= _nextStandingsRefreshAt)
+            {
+                _nextStandingsRefreshAt = Time.unscaledTime + 10f;
+                SafeRebuild("standings", BuildStandingsSection);
+            }
 
             // Toggle UI with F1 (works even when panel is closed).
             // When a picker modal is up, F1 closes the MODAL first
@@ -832,17 +852,23 @@ namespace MyPuckMod.UI
             // Leave-game prompt hotkey — K forfeits the running minigame
             // the player has skated away from.  The queue prompt is
             // hidden during a running game, so K never conflicts.
+            // Parkour: CTRL+R respawns at the start while the prompt is up.
+            if (kb != null && !IsChatOpen() && !_isCapturing && TryHandleParkourRespawnHotkey(kb)) return;
+
             if (LeaveGamePromptVisible && kb != null && !IsChatOpen() && !_isCapturing)
             {
                 if (kb.kKey.wasPressedThisFrame && TryHandleLeaveGameHotkey(UnityEngine.InputSystem.Key.K)) return;
             }
 
-            // Lobby-invite popup hotkeys — Y accepts, N declines.  Same
+            // Pucklympics TAB prompt (ready up / vote skip).
+            if (TryHandlePucklympicsPromptHotkey(kb)) return;
+
+            // Lobby-invite popup hotkeys — TAB accepts, N declines.  Same
             // gating as the darts-challenge popup: works while skating,
             // skipped while chat / capture is up.
             if (LobbyInvitePopupVisible && kb != null && !IsChatOpen() && !_isCapturing)
             {
-                if (kb.yKey.wasPressedThisFrame && TryHandleLobbyInviteHotkey(UnityEngine.InputSystem.Key.Y)) return;
+                if (kb.tabKey.wasPressedThisFrame && TryHandleLobbyInviteHotkey(UnityEngine.InputSystem.Key.Tab)) return;
                 if (kb.nKey.wasPressedThisFrame && TryHandleLobbyInviteHotkey(UnityEngine.InputSystem.Key.N)) return;
             }
 
@@ -918,21 +944,9 @@ namespace MyPuckMod.UI
             if (!UnityEngine.Cursor.visible)
                 UnityEngine.Cursor.visible = true;
 
-            // Re-assert input suppression every frame while the panel is up.
-            // UIManager.CheckMouseRequirement (called on registered UIView
-            // state changes) doesn't know about our panel and would reset
-            // IsMouseRequired to false if any vanilla view closed mid-session.
-            if (!GlobalStateManager.UIState.IsMouseRequired)
-            {
-                try
-                {
-                    GlobalStateManager.SetUIState(new Dictionary<string, object>
-                    {
-                        { "isMouseRequired", true },
-                    });
-                }
-                catch { }
-            }
+            // Keep the capture flag up while the panel is open; OwpInputCapture's
+            // RefreshUIState prefix turns it into the blocked-input UIState.
+            OwpInputCapture.Captured = true;
         }
 
         // ── UI construction ────────────────────────────────────────────
@@ -940,9 +954,9 @@ namespace MyPuckMod.UI
         {
             try
             {
-                var uiMgr = FindFirstObjectByType<UIManager>(FindObjectsInactive.Include);
-                _doc = uiMgr != null ? uiMgr.UIDocument : FindFirstObjectByType<UITK.UIDocument>(FindObjectsInactive.Include);
-                var root = _doc != null ? _doc.rootVisualElement : null;
+                // B1692: the game UI is a PanelRenderer owned by UIManager,
+                // not a UIDocument; attach to UIManager.RootVisualElement.
+                var root = GameApi.UIRoot;
                 if (root == null) return;
 
                 // Challenge popup lives directly under the UIDocument
@@ -1044,14 +1058,17 @@ namespace MyPuckMod.UI
 
                 _tabWelcome    = MakeTab("WELCOME",    () => ShowTab(UiTab.Welcome));
                 _tabActivities = MakeTab("ACTIVITIES", () => ShowTab(UiTab.Activities));
+                _tabStandings = MakeTab("STANDINGS", () => ShowTab(UiTab.Standings));
                 _tabBinds      = MakeTab("BINDS",      () => ShowTab(UiTab.Binds));
                 _tabSettings   = MakeTab("SETTINGS",   () => ShowTab(UiTab.Settings));
                 tabBar.Add(_tabWelcome);
                 tabBar.Add(_tabActivities);
+                tabBar.Add(_tabStandings);
                 tabBar.Add(_tabBinds);
                 tabBar.Add(_tabSettings);
                 AddTabHover(_tabWelcome,    () => _activeTab == UiTab.Welcome);
                 AddTabHover(_tabActivities, () => _activeTab == UiTab.Activities);
+                AddTabHover(_tabStandings, () => _activeTab == UiTab.Standings);
                 AddTabHover(_tabBinds,      () => _activeTab == UiTab.Binds);
                 AddTabHover(_tabSettings,   () => _activeTab == UiTab.Settings);
 
@@ -1065,15 +1082,18 @@ namespace MyPuckMod.UI
 
                 _welcomeSectionVE    = new UITK.VisualElement();
                 _activitiesSectionVE = new UITK.VisualElement();
+                _standingsSectionVE = new UITK.VisualElement();
                 _bindsSectionVE      = new UITK.VisualElement();
                 _settingsSectionVE   = new UITK.VisualElement();
                 scroll.Add(_welcomeSectionVE);
                 scroll.Add(_activitiesSectionVE);
+                scroll.Add(_standingsSectionVE);
                 scroll.Add(_bindsSectionVE);
                 scroll.Add(_settingsSectionVE);
 
                 BuildWelcomeSection();
                 BuildActivitiesSection();
+                BuildStandingsSection();
                 BuildBindsSection();
                 BuildSettingsSection();
 
@@ -1254,6 +1274,17 @@ namespace MyPuckMod.UI
             });
             _footerVE.Add(workshop);
 
+            // Community links (RT Studios / regional Discords / Instagram).
+            var rt = BuildImageLinkButton("RT Studios", "https://rtstudios.uk/",
+                LoadFooterLogoTexture("rtstudios_logo.png"), "RT");
+            rt.style.marginLeft = 8;
+            _footerVE.Add(rt);
+            _footerVE.Add(BuildDiscordLinkButton("EU Discord", "https://discord.gg/ShKGzcWgfk", "EU"));
+            _footerVE.Add(BuildDiscordLinkButton("NA Discord", "https://discord.gg/G6bStf4WS7", "NA"));
+            _footerVE.Add(BuildImageLinkButton("Instagram",
+                "https://www.instagram.com/mhl__official?cplk=MXRrMWN2cTRlaGQ3Ng==",
+                LoadFooterLogoTexture("Instagram Logo.png"), "IG"));
+
             // External link-style buttons from other mods (e.g. MOTD's
             // welcome-screen entry point).  Reuse the workshop palette
             // because they're conceptually peers of the workshop link —
@@ -1306,6 +1337,92 @@ namespace MyPuckMod.UI
         private void RebuildFooterIfBuilt()
         {
             if (_footerVE != null) BuildFooter();
+        }
+
+        private UITK.Button BuildDiscordLinkButton(string tooltip, string url, string region)
+        {
+            var btn = BuildImageLinkButton(tooltip, url, LoadFooterLogoTexture("discord-logo.png"), region);
+            var tag = new UITK.Label(region);
+            tag.style.position = UITK.Position.Absolute;
+            tag.style.right = 0;
+            tag.style.bottom = 0;
+            tag.style.paddingLeft = 4; tag.style.paddingRight = 4;
+            tag.style.paddingTop = 1;  tag.style.paddingBottom = 1;
+            tag.style.fontSize = 11;
+            tag.style.unityFontStyleAndWeight = FontStyle.Bold;
+            tag.style.color = TextPrimary;
+            tag.style.backgroundColor = new UITK.StyleColor((Color)new Color32(0, 0, 0, 13));
+            tag.pickingMode = UITK.PickingMode.Ignore;
+            ForceUIFont(tag);
+            btn.Add(tag);
+            return btn;
+        }
+
+        // 42px square link button showing a 40px logo.  When the logo file
+        // is missing, falls back to a short text label so the link still
+        // works and doesn't render as an empty grey square.
+        private UITK.Button BuildImageLinkButton(string tooltip, string url, Texture2D texture, string fallbackText)
+        {
+            var btn = new UITK.Button(() =>
+            {
+                try { Application.OpenURL(url); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] " + tooltip + " link failed: " + ex.Message); }
+            });
+            btn.tooltip = tooltip;
+            btn.style.width = 42; btn.style.height = 42; btn.style.minWidth = 42;
+            btn.style.marginLeft = 6;
+            btn.style.paddingLeft = 0; btn.style.paddingRight = 0;
+            btn.style.paddingTop = 0;  btn.style.paddingBottom = 0;
+            btn.style.borderTopWidth = 0; btn.style.borderBottomWidth = 0;
+            btn.style.borderLeftWidth = 0; btn.style.borderRightWidth = 0;
+            if (texture != null)
+            {
+                var img = new UITK.Image
+                {
+                    image = texture,
+                    scaleMode = ScaleMode.ScaleToFit,
+                    pickingMode = UITK.PickingMode.Ignore,
+                };
+                img.style.width = 40; img.style.height = 40;
+                btn.Add(img);
+            }
+            else
+            {
+                btn.text = fallbackText;
+                btn.style.fontSize = 12;
+                btn.style.unityFontStyleAndWeight = FontStyle.Bold;
+                btn.style.color = TextPrimary;
+                btn.style.backgroundColor = new UITK.StyleColor(AccentDim);
+                btn.style.unityTextAlign = TextAnchor.MiddleCenter;
+                ForceUIFont(btn);
+            }
+            return btn;
+        }
+
+        private static Texture2D LoadFooterLogoTexture(string fileName)
+        {
+            if (_footerLogoTextures.TryGetValue(fileName, out var cached) && cached != null)
+                return cached;
+            try
+            {
+                string path = ModAssets.ResolvePath(Path.Combine("logos", fileName));
+                if (path == null) return null;
+                var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                tex.name = "OWP_Logo_" + fileName;
+                tex.hideFlags = HideFlags.HideAndDontSave;
+                if (ImageConversion.LoadImage(tex, File.ReadAllBytes(path)))
+                {
+                    _footerLogoTextures[fileName] = tex;
+                    return tex;
+                }
+                UnityEngine.Object.Destroy(tex);
+                Debug.LogWarning("[OWP] logos/" + fileName + " could not be decoded.");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] Loading logo " + fileName + " failed: " + ex.Message);
+            }
+            return null;
         }
 
         private UITK.Button MakeFooterButton(string text, Action onClick)
@@ -1404,7 +1521,6 @@ namespace MyPuckMod.UI
                 });
                 frame.Add(image);
                 _welcomeSectionVE.Add(frame);
-                AppendWelcomeLeaderboard();
                 MaybeAppendExternalDisclaimer();
                 return;
             }
@@ -1459,28 +1575,29 @@ namespace MyPuckMod.UI
             Line("Please consider Giving the mod a Thumbs Up on the workshop page.", orange, 0);
 
             _welcomeSectionVE.Add(card);
-            AppendWelcomeLeaderboard();
             MaybeAppendExternalDisclaimer();
         }
 
         /// <summary>
-        /// Render the server-wide leaderboard (best player per metric) under
-        /// the welcome content.  Reads the client-cached snapshot the server
-        /// pushes (<see cref="Net.ClientLeaderboard"/>) — the same data the
-        /// ACTIVITIES-tab records tooltip uses — so no extra plumbing is
-        /// needed; it refreshes whenever the Welcome tab is (re)built (every
-        /// F1 open).  The whole Welcome section sits inside the panel's
-        /// ScrollView, so a tall board simply scrolls.
+        /// Render server records and active-time standings from the client
+        /// caches populated by the server. The section lives in the panel's
+        /// ScrollView so the full hours list and per-event boards can scroll.
         /// </summary>
-        private void AppendWelcomeLeaderboard()
+        private void BuildStandingsSection()
         {
+            if (_standingsSectionVE == null) return;
+            _standingsSectionVE.Clear();
+            _standingsSectionVE.style.flexDirection = UITK.FlexDirection.Column;
+            _standingsSectionVE.style.alignItems = UITK.Align.Stretch;
+
             var lb = Net.ClientLeaderboard.Snapshot ?? new Net.LeaderboardSnapshot();
+            var mine = Net.ClientPlayerRecords.MyRecord;
 
             var section = new UITK.VisualElement();
             section.style.flexDirection = UITK.FlexDirection.Column;
             section.style.marginTop = 16;
 
-            var header = new UITK.Label("LEADERBOARD");
+            var header = new UITK.Label("PLAYER STANDINGS");
             header.style.color = Accent;
             header.style.fontSize = 16;
             header.style.unityFontStyleAndWeight = FontStyle.Bold;
@@ -1488,7 +1605,7 @@ namespace MyPuckMod.UI
             ForceUIFont(header);
             section.Add(header);
 
-            var sub = new UITK.Label("Server bests — top player per event");
+            var sub = new UITK.Label("Server records and active playtime");
             sub.style.color = TextMuted;
             sub.style.fontSize = 11;
             sub.style.marginBottom = 8;
@@ -1557,26 +1674,148 @@ namespace MyPuckMod.UI
                 card.Add(row);
             }
 
+            void PersonalStanding(UITK.VisualElement card, string text)
+            {
+                var line = new UITK.Label("YOUR STANDING  ·  " + text);
+                line.style.color = TextDim;
+                line.style.fontSize = 11;
+                line.style.marginTop = 8;
+                line.style.paddingTop = 6;
+                line.style.whiteSpace = UITK.WhiteSpace.Normal;
+                ForceUIFont(line);
+                card.Add(line);
+            }
+
+            string Personal(int rank, string record)
+            {
+                return rank > 0 ? "#" + rank + " · " + record : "No record yet";
+            }
+
             var tt = Card("TIME TRIAL");
             Metric(tt, "Normal", lb.ttNormalSec > 0f, FormatPbTime(lb.ttNormalSec), lb.ttNormalName);
             Metric(tt, "Hard",   lb.ttHardSec   > 0f, FormatPbTime(lb.ttHardSec),   lb.ttHardName);
+            PersonalStanding(tt, "Normal " + Personal(mine != null ? mine.timeTrialNormalRank : 0,
+                mine != null ? FormatPbTime(mine.timeTrialBestNormal) : "—") + "  ·  Hard " +
+                Personal(mine != null ? mine.timeTrialHardRank : 0,
+                    mine != null ? FormatPbTime(mine.timeTrialBestHard) : "—"));
 
             var sk = Card("SKEEBALL");
             Metric(sk, "6 balls",  lb.sk6Score  > 0, lb.sk6Score.ToString(),  lb.sk6Name);
             Metric(sk, "9 balls",  lb.sk9Score  > 0, lb.sk9Score.ToString(),  lb.sk9Name);
             Metric(sk, "16 balls", lb.sk16Score > 0, lb.sk16Score.ToString(), lb.sk16Name);
+            PersonalStanding(sk, "6 balls " + Personal(mine != null ? mine.skeeball6Rank : 0,
+                mine != null ? mine.skeeballHigh6.ToString() : "—") + "  ·  9 balls " +
+                Personal(mine != null ? mine.skeeball9Rank : 0, mine != null ? mine.skeeballHigh9.ToString() : "—") +
+                "  ·  16 balls " + Personal(mine != null ? mine.skeeball16Rank : 0,
+                    mine != null ? mine.skeeballHigh16.ToString() : "—"));
 
             var tg = Card("TARGET PRACTICE");
             Metric(tg, "Easy",   lb.tgEasyHits > 0, lb.tgEasyHits.ToString(), lb.tgEasyName);
             Metric(tg, "Medium", lb.tgMedHits  > 0, lb.tgMedHits.ToString(),  lb.tgMedName);
             Metric(tg, "Hard",   lb.tgHardHits > 0, lb.tgHardHits.ToString(), lb.tgHardName);
+            PersonalStanding(tg, "Easy " + Personal(mine != null ? mine.targetEasyRank : 0,
+                mine != null ? mine.targetEasyMaxHits.ToString() : "—") + "  ·  Medium " +
+                Personal(mine != null ? mine.targetMediumRank : 0, mine != null ? mine.targetMaxHits.ToString() : "—") +
+                "  ·  Hard " + Personal(mine != null ? mine.targetHardRank : 0,
+                    mine != null ? mine.targetHardMaxHits.ToString() : "—"));
 
             var dt = Card("DARTS");
             Metric(dt, "High Score", lb.dtHiScore     > 0, lb.dtHiScore.ToString(),     lb.dtHiScoreName);
             Metric(dt, "Bust",       lb.dtBustDarts   > 0, lb.dtBustDarts   + " darts", lb.dtBustName);
             Metric(dt, "No Bust",    lb.dtNoBustDarts > 0, lb.dtNoBustDarts + " darts", lb.dtNoBustName);
+            PersonalStanding(dt, "High Score " + Personal(mine != null ? mine.dartsHighScoreRank : 0,
+                mine != null ? mine.dartsBestHighScore.ToString() : "—") + "  ·  Bust " +
+                Personal(mine != null ? mine.dartsBustRank : 0,
+                    mine != null ? mine.dartsBestDartsBust + " darts" : "—") + "  ·  No Bust " +
+                Personal(mine != null ? mine.dartsNoBustRank : 0,
+                    mine != null ? mine.dartsBestDartsNoBust + " darts" : "—"));
 
-            _welcomeSectionVE.Add(section);
+            // Rated boards (top 10 each).  Payload rows are "value|base64(name)".
+            MmrBoard(Card("LEAGUE RACE MMR"),     lb.raceMmrTop10,     mine != null && mine.hasRaceMmr,     mine != null ? mine.raceMmr : 0f);
+            MmrBoard(Card("DARTS BUST MMR"),      lb.dartsMmrTop10,    mine != null && mine.hasDartsMmr,    mine != null ? mine.dartsMmr : 0f);
+            MmrBoard(Card("CURLING MMR"),         lb.curlingMmrTop10,  mine != null && mine.hasCurlingMmr,  mine != null ? mine.curlingMmr : 0f);
+            MmrBoard(Card("SKEEBALL 9-BALL MMR"), lb.skeeballMmrTop10, mine != null && mine.hasSkeeballMmr, mine != null ? mine.skeeballMmr : 0f);
+            var parkourTimes = Card("PARKOUR BEST TIMES");
+            BoardRows(parkourTimes, lb.parkourTimeTop10, "No Parkour finishes recorded yet.",
+                v => v > 0f ? FormatPbTime(v) : null);
+            PersonalStanding(parkourTimes, mine != null && mine.parkourBestTime > 0f ? FormatPbTime(mine.parkourBestTime) : "No record yet");
+            MmrBoard(Card("PARKOUR MMR"),         lb.parkourMmrTop10,  mine != null && mine.hasParkourMmr,  mine != null ? mine.parkourMmr : 0f);
+            MmrBoard(Card("PUCK OFF MMR"),        lb.puckOffMmrTop10,  mine != null && mine.hasPuckOffMmr,  mine != null ? mine.puckOffMmr : 0f);
+
+            void MmrBoard(UITK.VisualElement card, string payload, bool hasMine, float myMmr)
+            {
+                BoardRows(card, payload, "No rated results yet.", v => FormatMmrValue(v) + " MMR");
+                PersonalStanding(card, hasMine ? FormatMmrValue(myMmr) + " MMR" : "Unrated");
+            }
+
+            void BoardRows(UITK.VisualElement card, string payload, string emptyText, Func<float, string> format)
+            {
+                int shown = 0;
+                if (!string.IsNullOrEmpty(payload))
+                {
+                    string[] rows = payload.Split('\n');
+                    for (int i = 0; i < rows.Length && shown < 10; i++)
+                    {
+                        string[] cols = rows[i].Split('|');
+                        if (cols.Length != 2 || !float.TryParse(cols[0], System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out float value)
+                            || float.IsNaN(value) || float.IsInfinity(value))
+                        {
+                            Debug.LogWarning("[OWP] Skipping malformed leaderboard row.");
+                            continue;
+                        }
+                        string valueText = format(value);
+                        if (valueText == null) continue;
+                        string who;
+                        try { who = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(cols[1])); }
+                        catch (FormatException ex)
+                        {
+                            Debug.LogWarning("[OWP] Could not decode leaderboard name: " + ex.Message);
+                            continue;
+                        }
+                        shown++;
+                        Metric(card, shown + ".", true, valueText, who);
+                    }
+                }
+                if (shown == 0)
+                {
+                    var none = new UITK.Label(emptyText);
+                    none.style.color = TextDim;
+                    none.style.fontSize = 12;
+                    ForceUIFont(none);
+                    card.Add(none);
+                }
+            }
+
+            var hours = Card("HOURS IN SERVER");
+            var names = lb.hoursNames ?? new string[0];
+            var minutes = lb.hoursMinutes ?? new int[0];
+            var ranks = lb.hoursRanks ?? new int[0];
+            int count = Math.Min(names.Length, minutes.Length);
+            for (int i = 0; i < count; i++)
+                Metric(hours, "#" + (i < ranks.Length ? ranks[i] : i + 1),
+                    true, FormatPlaytimeMinutes(minutes[i]), names[i]);
+            if (count == 0) Metric(hours, "Players", false, "", "");
+            PersonalStanding(hours, Personal(mine != null ? mine.playtimeRank : 0,
+                mine != null ? FormatPlaytime(mine.playtimeSeconds) : "0h 0m"));
+
+            _standingsSectionVE.Add(section);
+        }
+
+        private static string FormatMmrValue(float mmr)
+            => mmr.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+
+        private static string FormatPlaytime(float seconds)
+        {
+            int totalMinutes = Mathf.Max(0, Mathf.FloorToInt(seconds / 60f));
+            return FormatPlaytimeMinutes(totalMinutes);
+        }
+
+        private static string FormatPlaytimeMinutes(int totalMinutes)
+        {
+            int hours = Mathf.Max(0, totalMinutes) / 60;
+            int minutes = Mathf.Max(0, totalMinutes) % 60;
+            return hours + "h " + minutes + "m";
         }
 
         /// <summary>
@@ -1664,6 +1903,12 @@ namespace MyPuckMod.UI
         }
 
         // ── SETTINGS tab ───────────────────────────────────────────────
+        /// <summary>Rebuild the preferences section after the preset changed from outside the UI.</summary>
+        public void RefreshPresetSettings()
+        {
+            if (_settingsSectionVE != null) BuildSettingsSection();
+        }
+
         private void BuildSettingsSection()
         {
             _settingsSectionVE.Clear();
@@ -1858,6 +2103,12 @@ namespace MyPuckMod.UI
                 getter: () => _presetUI,
                 setter: p =>
                 {
+                    // A League Race locks the preset to Vanilla until it ends.
+                    if (OWPKeybindManager.LeagueRacePresetOverrideActive)
+                    {
+                        _presetUI = ConfigPreset.Vanilla;
+                        return;
+                    }
                     _presetUI = p;
                     OWPKeybindManager.Config.Preset = p;
                     // Picking Custom for the first time seeds CustomValues
@@ -3386,8 +3637,11 @@ namespace MyPuckMod.UI
             {
                 var entry = ACTIVITY_BUTTONS[i];
                 if (entry.AdminOnly) continue;
+                if (entry.Label.StartsWith("LEAGUE RACE ", StringComparison.Ordinal)) continue;
                 _activitiesSectionVE.Add(BuildActivityButtonRow(i));
             }
+            BuildLeagueRaceTracksSection();
+            BuildPucklympicsSection();
 
             // TELEPORT section sits BETWEEN the public activities and
             // the admin section — everyone-friendly, no admin gate.
@@ -3418,6 +3672,77 @@ namespace MyPuckMod.UI
                     _activitiesSectionVE.Add(BuildActivityButtonRow(i));
                 }
             }
+        }
+
+        private void BuildLeagueRaceTracksSection()
+        {
+            _activitiesSectionVE.Add(MakeSectionHeader("LEAGUE RACE TRACKS", "Choose a race to open its lobby."));
+            for (int race = 1; race <= 4; race++)
+            {
+                string label = "LEAGUE RACE " + race;
+                int idx = Array.FindIndex(ACTIVITY_BUTTONS, b => b.Label == label);
+                if (idx >= 0) _activitiesSectionVE.Add(BuildActivityButtonRow(idx));
+            }
+        }
+
+        private void BuildPucklympicsSection()
+        {
+            _activitiesSectionVE.Add(MakeSectionHeader("TOURNAMENT", "Invite-only events for 2, 4, or 8 players."));
+
+            var row = new UITK.VisualElement();
+            row.style.flexDirection = UITK.FlexDirection.Row;
+            row.style.alignItems = UITK.Align.Center;
+            row.style.marginBottom = 8;
+            row.style.backgroundColor = new UITK.StyleColor(RowBg);
+            row.style.paddingLeft = 14; row.style.paddingRight = 10;
+            row.style.paddingTop  = 10; row.style.paddingBottom = 10;
+            row.style.borderTopLeftRadius = ROW_RADIUS; row.style.borderTopRightRadius = ROW_RADIUS;
+            row.style.borderBottomLeftRadius = ROW_RADIUS; row.style.borderBottomRightRadius = ROW_RADIUS;
+
+            var textCol = new UITK.VisualElement();
+            textCol.style.flexDirection = UITK.FlexDirection.Column;
+            textCol.style.flexGrow = 1; textCol.style.flexShrink = 1; textCol.style.minWidth = 0;
+            textCol.style.marginRight = 12;
+
+            var title = new UITK.Label("PUCKLYMPICS");
+            title.style.fontSize = 14;
+            title.style.color = TextPrimary;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 1;
+            ForceUIFont(title);
+            textCol.Add(title);
+
+            var desc = new UITK.Label("League Races 1-4, Darts, Skeeball, Curling, Parkour, and Puck Off.");
+            desc.style.fontSize = 11;
+            desc.style.color = TextMuted;
+            desc.style.marginTop = 2;
+            desc.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(desc);
+            textCol.Add(desc);
+            row.Add(textCol);
+
+            var host = new UITK.Button { text = "HOST" };
+            host.style.height = 32;
+            host.style.minWidth = 80; host.style.maxWidth = 80;
+            host.style.marginLeft = 8;
+            host.style.borderTopLeftRadius = 16; host.style.borderTopRightRadius = 16;
+            host.style.borderBottomLeftRadius = 16; host.style.borderBottomRightRadius = 16;
+            host.style.color = TextPrimary;
+            host.style.backgroundColor = new UITK.StyleColor(AccentDim);
+            host.style.unityFontStyleAndWeight = FontStyle.Bold;
+            host.style.fontSize = 12;
+            host.style.letterSpacing = 2;
+            host.style.unityTextAlign = TextAnchor.MiddleCenter;
+            SetBorderColor(host, Accent);
+            SetBorderWidth(host, 1f);
+            ForceUIFont(host);
+            host.clicked += () =>
+            {
+                try { Net.OpenWorldNetworkSync.SendLobbyActionToServer(0, (byte)LobbyKind.Pucklympics, 0); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Pucklympics lobby open request failed: " + ex.Message); }
+            };
+            row.Add(host);
+            _activitiesSectionVE.Add(row);
         }
 
         private void BuildTeleportSection()
@@ -3652,7 +3977,7 @@ namespace MyPuckMod.UI
 
         private void BuildDuelPickerModal()
         {
-            var root = _doc != null ? _doc.rootVisualElement : null;
+            var root = GameApi.UIRoot;
             if (root == null) return;
 
             _duelPickerBackdrop = new UITK.VisualElement { name = "OWP_DuelPickerBackdrop" };
@@ -3760,7 +4085,7 @@ namespace MyPuckMod.UI
 
         private void BuildTargetDifficultyModal()
         {
-            var root = _doc != null ? _doc.rootVisualElement : null;
+            var root = GameApi.UIRoot;
             if (root == null) return;
 
             _targetPickerBackdrop = new UITK.VisualElement { name = "OWP_TargetPickerBackdrop" };
@@ -3904,7 +4229,7 @@ namespace MyPuckMod.UI
 
         private void BuildDartsModePickerModal()
         {
-            var root = _doc != null ? _doc.rootVisualElement : null;
+            var root = GameApi.UIRoot;
             if (root == null) return;
 
             _dartsModePickerBackdrop = new UITK.VisualElement { name = "OWP_DartsModePickerBackdrop" };
@@ -4004,7 +4329,7 @@ namespace MyPuckMod.UI
 
         private void BuildTimeTrialModePickerModal()
         {
-            var root = _doc != null ? _doc.rootVisualElement : null;
+            var root = GameApi.UIRoot;
             if (root == null) return;
 
             _timeTrialModePickerBackdrop = new UITK.VisualElement { name = "OWP_TimeTrialModePickerBackdrop" };
@@ -4052,10 +4377,10 @@ namespace MyPuckMod.UI
 
             _timeTrialModePickerPanel.Add(BuildTimeTrialModeButton(
                 "NORMAL", "Lose the puck?  /owp_spawn for a fresh one (5s penalty per spawn).",
-                "/timetrial host normal", Accent, AccentDim));
+                "normal", Accent, AccentDim));
             _timeTrialModePickerPanel.Add(BuildTimeTrialModeButton(
                 "HARD", "Puck spawning DISABLED. Lose the puck, go retrieve it.",
-                "/timetrial host hard", Danger,
+                "hard", Danger,
                 new Color(Danger.r * 0.45f, Danger.g * 0.2f, Danger.b * 0.2f, 1f)));
 
             var cancelRow = new UITK.VisualElement();
@@ -4072,8 +4397,24 @@ namespace MyPuckMod.UI
             root.Add(_timeTrialModePickerBackdrop);
         }
 
+        // Which course the next TT host request is for: 0 = classic Time
+        // Trial, 1-4 = League Race N.  Set by RequestLobbyHost.
+        private int _timeTrialRaceNumber;
+
+        private static int LeagueRaceNumberForSentinel(string command)
+        {
+            switch (command)
+            {
+                case "__lobby_timetrial_race1__": return 1;
+                case "__lobby_timetrial_race2__": return 2;
+                case "__lobby_timetrial_race3__": return 3;
+                case "__lobby_timetrial_race4__": return 4;
+                default: return 0;
+            }
+        }
+
         private UITK.VisualElement BuildTimeTrialModeButton(
-            string label, string sublabel, string command, Color borderColor, Color bg)
+            string label, string sublabel, string mode, Color borderColor, Color bg)
         {
             var row = new UITK.VisualElement();
             row.style.flexDirection = UITK.FlexDirection.Row;
@@ -4102,7 +4443,8 @@ namespace MyPuckMod.UI
             btn.style.minWidth = 110; btn.style.maxWidth = 110;
             btn.clicked += () =>
             {
-                try { Net.OpenWorldNetworkSync.SendCommandToServer(command); }
+                string arg = _timeTrialRaceNumber >= 1 ? "race" + _timeTrialRaceNumber + mode : mode;
+                try { Net.OpenWorldNetworkSync.SendCommandToServer("/timetrial host " + arg); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] TimeTrial mode send failed: " + ex.Message); }
                 // Just close the modal.  If F1 was already open
                 // (mode-picker launched from the side panel), expand the
@@ -4147,7 +4489,7 @@ namespace MyPuckMod.UI
 
         private void BuildSkeeballModePickerModal()
         {
-            var root = _doc != null ? _doc.rootVisualElement : null;
+            var root = GameApi.UIRoot;
             if (root == null) return;
 
             _skeeballModePickerBackdrop = new UITK.VisualElement { name = "OWP_SkeeballModePickerBackdrop" };
@@ -4405,7 +4747,7 @@ namespace MyPuckMod.UI
             if (_duelPickerListVE == null) return;
             _duelPickerListVE.Clear();
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             var nm = Unity.Netcode.NetworkManager.Singleton;
             ulong localId = nm != null ? nm.LocalClientId : ulong.MaxValue;
 
@@ -4423,7 +4765,7 @@ namespace MyPuckMod.UI
             {
                 if (p == null || p.Username == null) continue;
                 if (p.OwnerClientId == localId) continue;   // skip self — can't duel yourself
-                string name = p.Username.Value.ToString();
+                string name = p.Username.ToString();
                 if (string.IsNullOrEmpty(name)) continue;
                 _duelPickerListVE.Add(BuildDuelPickerRow(name, p.Team, p.OwnerClientId));
                 added++;
@@ -4548,6 +4890,13 @@ namespace MyPuckMod.UI
         {
             var entry = ACTIVITY_BUTTONS[rowIndex];
             string label       = entry.Label;
+            switch (label)
+            {
+                case "LEAGUE RACE 1": label = "League Race 1 - Time Trial";    break;
+                case "LEAGUE RACE 2": label = "League Race 2 - Full Map Loop"; break;
+                case "LEAGUE RACE 3": label = "League Race 3 - Up The Rapids"; break;
+                case "LEAGUE RACE 4": label = "League Race 4 - Into The Cave"; break;
+            }
             string description = entry.Description;
             string command     = entry.Command;
             string stopCommand = entry.StopCommand;
@@ -4577,13 +4926,16 @@ namespace MyPuckMod.UI
             ForceUIFont(title);
             textCol.Add(title);
 
-            var desc = new UITK.Label(description);
-            desc.style.fontSize = 11;
-            desc.style.color = TextMuted;
-            desc.style.marginTop = 2;
-            desc.style.whiteSpace = UITK.WhiteSpace.Normal;
-            ForceUIFont(desc);
-            textCol.Add(desc);
+            if (!string.IsNullOrEmpty(description))
+            {
+                var desc = new UITK.Label(description);
+                desc.style.fontSize = 11;
+                desc.style.color = TextMuted;
+                desc.style.marginTop = 2;
+                desc.style.whiteSpace = UITK.WhiteSpace.Normal;
+                ForceUIFont(desc);
+                textCol.Add(desc);
+            }
 
             row.Add(textCol);
 
@@ -4680,7 +5032,7 @@ namespace MyPuckMod.UI
                     // time-trial get their mode picker modal at
                     // HOST time instead of opening the lobby
                     // immediately with no mode chosen.
-                    RequestLobbyHost(openKind);
+                    RequestLobbyHost(openKind, LeagueRaceNumberForSentinel(command));
                     return;
                 }
 
@@ -4795,9 +5147,10 @@ namespace MyPuckMod.UI
             //1:1 assumption that's true for unscaled runtime panels.
             float panelW = Screen.width;
             float panelH = Screen.height;
-            if (_doc != null && _doc.rootVisualElement != null)
+            var uiRoot = GameApi.UIRoot;
+            if (uiRoot != null)
             {
-                var rootLayout = _doc.rootVisualElement.layout;
+                var rootLayout = uiRoot.layout;
                 if (!float.IsNaN(rootLayout.width)  && rootLayout.width  > 0f) panelW = rootLayout.width;
                 if (!float.IsNaN(rootLayout.height) && rootLayout.height > 0f) panelH = rootLayout.height;
             }
@@ -4820,7 +5173,9 @@ namespace MyPuckMod.UI
             return rowLabel == "START TARGET"
                 || rowLabel == "DARTS DUEL"
                 || rowLabel == "SKEEBALL DUEL"
-                || rowLabel == "TIME TRIAL";
+                || rowLabel == "TIME TRIAL"
+                || rowLabel == "PARKOUR"
+                || rowLabel == "PUCK OFF";
         }
 
         // Format the inline tooltip text for one activity row.  Composed
@@ -4863,6 +5218,13 @@ namespace MyPuckMod.UI
                         if (r.timeTrialBestNormal > 0f) parts.Add("Normal " + FormatPbTime(r.timeTrialBestNormal));
                         if (r.timeTrialBestHard   > 0f) parts.Add("Hard "   + FormatPbTime(r.timeTrialBestHard));
                         break;
+                    case "PARKOUR":
+                        if (r.parkourBestTime > 0f) parts.Add(FormatPbTime(r.parkourBestTime));
+                        if (r.hasParkourMmr) parts.Add(FormatMmrValue(r.parkourMmr) + " MMR");
+                        break;
+                    case "PUCK OFF":
+                        if (r.hasPuckOffMmr) parts.Add(FormatMmrValue(r.puckOffMmr) + " MMR");
+                        break;
                 }
             }
             // Two prefixes ("YOUR PB" / "LEADER ") are padded to 7 chars
@@ -4896,6 +5258,11 @@ namespace MyPuckMod.UI
                     case "TIME TRIAL":
                         if (lb.ttNormalSec > 0f) parts.Add("Normal " + FormatPbTime(lb.ttNormalSec) + " " + lb.ttNormalName);
                         if (lb.ttHardSec   > 0f) parts.Add("Hard "   + FormatPbTime(lb.ttHardSec)   + " " + lb.ttHardName);
+                        break;
+                    case "PARKOUR":
+                    case "PUCK OFF":
+                        string board = rowLabel == "PARKOUR" ? lb.parkourMmrTop10 : lb.puckOffMmrTop10;
+                        if (!string.IsNullOrEmpty(board)) parts.Add("MMR leaderboard in STANDINGS");
                         break;
                 }
             }
@@ -5091,6 +5458,50 @@ namespace MyPuckMod.UI
                    (mouse?.backButton?.wasPressedThisFrame    ?? false);
         }
 
+        private void TrackLocalPlaytimeActivity()
+        {
+            if (!AnyPlayerInputThisFrame()) return;
+            if (Time.unscaledTime < _nextPlaytimeActivityReportAt) return;
+            _nextPlaytimeActivityReportAt = Time.unscaledTime + 2f;
+            Net.OpenWorldNetworkSync.ReportLocalPlayerActivity();
+        }
+
+        private float _nextPlaytimeActivityReportAt;
+
+        private static bool AnyPlayerInputThisFrame()
+        {
+            var kb = Keyboard.current;
+            if (kb != null && (kb.anyKey.wasPressedThisFrame || kb.anyKey.isPressed)) return true;
+
+            var mouse = Mouse.current;
+            if (mouse != null &&
+                ((mouse.delta.ReadValue().sqrMagnitude > 1f) ||
+                 mouse.leftButton.isPressed || mouse.rightButton.isPressed ||
+                 mouse.middleButton.isPressed ||
+                 (mouse.forwardButton?.isPressed ?? false) ||
+                 (mouse.backButton?.isPressed ?? false) ||
+                 mouse.scroll.ReadValue().sqrMagnitude > 0f))
+                return true;
+
+            foreach (var gamepad in Gamepad.all)
+            {
+                if (gamepad.leftStick.ReadValue().sqrMagnitude > 0.04f ||
+                   gamepad.rightStick.ReadValue().sqrMagnitude > 0.04f ||
+                   gamepad.dpad.ReadValue().sqrMagnitude > 0f ||
+                   gamepad.buttonSouth.isPressed || gamepad.buttonEast.isPressed ||
+                   gamepad.buttonWest.isPressed || gamepad.buttonNorth.isPressed ||
+                   gamepad.leftShoulder.isPressed || gamepad.rightShoulder.isPressed ||
+                   gamepad.startButton.isPressed || gamepad.selectButton.isPressed ||
+                   gamepad.leftTrigger.ReadValue() > 0.1f || gamepad.rightTrigger.ReadValue() > 0.1f)
+                   return true;
+            }
+
+            var touchscreen = Touchscreen.current;
+            return touchscreen != null &&
+                   (touchscreen.primaryTouch.press.wasPressedThisFrame ||
+                   touchscreen.primaryTouch.delta.ReadValue().sqrMagnitude > 1f);
+        }
+
         private static bool HasAnyInputDown()
         {
             var kb = Keyboard.current;
@@ -5250,12 +5661,15 @@ namespace MyPuckMod.UI
         private void ShowTab(UiTab t)
         {
             _activeTab = t;
+            if (t == UiTab.Standings) BuildStandingsSection();
             _welcomeSectionVE.style.display    = (t == UiTab.Welcome)    ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             _activitiesSectionVE.style.display = (t == UiTab.Activities) ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            _standingsSectionVE.style.display = (t == UiTab.Standings) ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             _bindsSectionVE.style.display      = (t == UiTab.Binds)      ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             _settingsSectionVE.style.display   = (t == UiTab.Settings)   ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
             SetTabVisual(_tabWelcome,    _activeTab == UiTab.Welcome);
             SetTabVisual(_tabActivities, _activeTab == UiTab.Activities);
+            SetTabVisual(_tabStandings, _activeTab == UiTab.Standings);
             SetTabVisual(_tabBinds,      _activeTab == UiTab.Binds);
             SetTabVisual(_tabSettings,   _activeTab == UiTab.Settings);
         }
@@ -5451,7 +5865,7 @@ namespace MyPuckMod.UI
         {
             try
             {
-                var chat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
+                var chat = GameApi.Find<UIChat>();
                 if (chat != null && chat.IsFocused) return true;
             }
             catch { }
@@ -5476,8 +5890,7 @@ namespace MyPuckMod.UI
 
             try
             {
-                var chatMgr = NetworkBehaviourSingleton<ChatManager>.Instance;
-                if (chatMgr != null) chatMgr.Client_SendChatMessage(text, false, false);
+                GameApi.SendChatMessage(text);
             }
             catch (Exception ex)
             {

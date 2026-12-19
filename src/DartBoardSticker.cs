@@ -480,7 +480,7 @@ namespace MyPuckMod
 
         private static PlayerTeam ResolveTeam(ulong clientId)
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             Player p = pm != null ? pm.GetPlayerByClientId(clientId) : null;
             return p != null ? p.Team : PlayerTeam.None;
         }

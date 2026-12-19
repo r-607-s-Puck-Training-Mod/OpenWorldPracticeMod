@@ -76,7 +76,7 @@ namespace MyPuckMod.Net
             if (now < _nextScanAbs) return;
             _nextScanAbs = now + ScanIntervalSec;
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
 
             // Defensive: the per-frame server tick must never throw past this
@@ -93,7 +93,7 @@ namespace MyPuckMod.Net
                 // Need a real, in-world body — skip spectators / no-body /
                 // replay players (they can't spawn a puck anyway).
                 if (p.PlayerBody == null) continue;
-                if (p.IsReplay != null && p.IsReplay.Value) continue;
+                if (p.IsReplay) continue;
                 ulong clientId = p.OwnerClientId;
 
                 // Never nudge someone who's mid-activity — they're already

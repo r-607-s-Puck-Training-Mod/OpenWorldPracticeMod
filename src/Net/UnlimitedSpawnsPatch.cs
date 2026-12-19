@@ -23,11 +23,11 @@ namespace MyPuckMod.Net
     ///      <see cref="UIPositionSelect"/> — visually correct since the slot
     ///      is no longer exclusive.
     ///
-    ///   2. <c>PlayerController.Event_Everyone_OnPlayerPositionClaimedByPlayerChanged</c>
+    ///   2. <c>Player.OnPlayerPositionClaimedByPlayerChanged</c>
     ///      — keep the "new claimer ← position" back-link write but skip the
     ///      "old claimer ← null" reset.  Vanilla's reset assumes single-owner
     ///      semantics: when B claims a position A already has, A's
-    ///      <c>PlayerPositionReference</c> gets cleared, which would
+    ///      <c>PlayerPosition</c> gets cleared, which would
     ///      yank A out the instant B picks the same slot.  Suppressing the
     ///      reset preserves every existing claimer's pointer; the per-player
     ///      back-link is what actually drives the spawn point in
@@ -40,7 +40,7 @@ namespace MyPuckMod.Net
     /// <c>StandardGameMode&lt;TConfig&gt;.OnPlayerRequestPositionSelect</c>
     /// (patched on each closed type from <see cref="GameModeManager"/>'s
     /// dictionary — currently Public + Competitive configs) clears the
-    /// requester's own <c>PlayerPositionReference</c> directly so they can
+    ///      requester's own <c>PlayerPosition</c> directly so they can
     /// re-pick a slot without their old position re-spawning them.
     /// </summary>
     public static class UnlimitedSpawnsPatch
@@ -68,11 +68,11 @@ namespace MyPuckMod.Net
                 _harmony.Patch(isClaimedGetter,
                     prefix: new HarmonyMethod(typeof(UnlimitedSpawnsPatch), nameof(IsClaimedPrefix)));
 
-                var backlinkHandler = AccessTools.Method(typeof(PlayerController),
-                    "Event_Everyone_OnPlayerPositionClaimedByPlayerChanged");
+                var backlinkHandler = AccessTools.Method(typeof(Player),
+                    "OnPlayerPositionClaimedByPlayerChanged");
                 if (backlinkHandler == null)
                 {
-                    Debug.LogWarning("[OWP] UnlimitedSpawnsPatch: PlayerController back-link handler not found.");
+                    Debug.LogWarning("[OWP] UnlimitedSpawnsPatch: Player back-link handler not found.");
                     return;
                 }
                 _harmony.Patch(backlinkHandler,
@@ -114,57 +114,30 @@ namespace MyPuckMod.Net
         // identical to the original except the "old claimer → reset" branch
         // is dropped.  Returning false skips the original.
         // ReSharper disable once UnusedMember.Global
-        public static bool BacklinkHandlerPrefix(PlayerController __instance, Dictionary<string, object> message)
+        public static bool BacklinkHandlerPrefix(Player __instance, PlayerPositionClaimedByPlayerChanged message)
         {
-            try
-            {
-                if (NetworkManager.Singleton == null || !NetworkManager.Singleton.IsServer)
-                    return false;
+            if (NetworkManager.Singleton == null || !NetworkManager.Singleton.IsServer)
+                return true;
 
-                // PlayerController.player is private; pull it via the
-                // field-cached reflection helper so we don't have to
-                // re-reflect on every event.
-                Player owner = GetPrivatePlayer(__instance);
-                if (owner == null) return false;
-
-                Player newClaimer = (Player)message["newClaimedByPlayer"];
-                if (newClaimer != owner) return false;
-
-                PlayerPosition pos = (PlayerPosition)message["playerPosition"];
-                if (pos == null || pos.NetworkObject == null) return false;
-
-                owner.PlayerPositionReference.Value = new NetworkObjectReference(pos.NetworkObject);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning("[OWP] UnlimitedSpawnsPatch BacklinkHandlerPrefix error: " + ex.Message);
-            }
-            return false;
-        }
-
-        // PlayerController stores its owning Player as a private field — we
-        // need it to gate the back-link write.  Cache the FieldInfo so the
-        // hot path doesn't re-reflect.  Field name comes from the decompile
-        // (PlayerController.cs declares "private Player player;").
-        private static System.Reflection.FieldInfo _playerField;
-        private static Player GetPrivatePlayer(PlayerController controller)
-        {
-            if (_playerField == null)
-            {
-                _playerField = AccessTools.Field(typeof(PlayerController), "player");
-                if (_playerField == null) return null;
-            }
-            return _playerField.GetValue(controller) as Player;
+            return __instance == null || message.OldClaimedByPlayer != __instance;
         }
 
         // ── Position-Select postfix ────────────────────────────────────
         //
         // Patch the closed generic types directly.  StandardGameMode<TConfig>
-        // is generic and the OnPlayerRequestPositionSelect override lives in
-        // that generic class, so each closed instantiation is a separate
-        // method as far as Harmony is concerned.  GameModeManager registers
-        // exactly Public + Competitive configs (Puck.decompiled.cs:40-46);
-        // patch both.
+        // is generic and the position-select override lives in that generic
+        // class, so each closed instantiation is a separate method as far as
+        // Harmony is concerned.  B1692's GameModeManager registers Public,
+        // Competitive, Practice and Tutorial modes; Practice (and Tutorial,
+        // which derives from it) close StandardGameMode over their own config.
+        // B1692 renamed the handler OnPlayerRequestPositionSelect ->
+        // HandlePlayerPositionSelectRequested (driven by the
+        // PlayerPositionSelectRequested event); the old name is a fallback.
+        private static readonly string[] PositionSelectMethodNames =
+        {
+            "HandlePlayerPositionSelectRequested",
+            "OnPlayerRequestPositionSelect",
+        };
 
         private static void PatchPositionSelectPostfix()
         {
@@ -172,15 +145,16 @@ namespace MyPuckMod.Net
                                              nameof(PositionSelectPostfix));
 
             // Resolve the closed types via reflection so the mod assembly
-            // doesn't have to bind a hard reference to PublicGameModeConfig /
-            // CompetitiveGameModeConfig at compile time.  Falls back to a
-            // logged warning if a config type goes missing in a future Puck
-            // build; the other patches still take effect.
+            // doesn't have to bind a hard reference to each game-mode config
+            // at compile time.  Falls back to a logged warning if a config
+            // type goes missing in a future Puck build; the other patches
+            // still take effect.
             var standardOpen = typeof(StandardGameMode<>);
             var configTypeNames = new[]
             {
                 "PublicGameModeConfig",
                 "CompetitiveGameModeConfig",
+                "PracticeGameModeConfig",
             };
 
             foreach (var configName in configTypeNames)
@@ -202,12 +176,15 @@ namespace MyPuckMod.Net
                     continue;
                 }
 
-                var method = AccessTools.Method(closed,
-                    "OnPlayerRequestPositionSelect",
-                    new[] { typeof(Player) });
+                System.Reflection.MethodInfo method = null;
+                foreach (var name in PositionSelectMethodNames)
+                {
+                    method = AccessTools.DeclaredMethod(closed, name, new[] { typeof(Player) });
+                    if (method != null) break;
+                }
                 if (method == null)
                 {
-                    Debug.LogWarning("[OWP] UnlimitedSpawnsPatch: OnPlayerRequestPositionSelect not found on "
+                    Debug.LogWarning("[OWP] UnlimitedSpawnsPatch: position-select handler not found on "
                                      + closed.Name + ".");
                     continue;
                 }
@@ -215,8 +192,8 @@ namespace MyPuckMod.Net
                 try
                 {
                     _harmony.Patch(method, postfix: postfix);
-                    Debug.Log("[OWP] UnlimitedSpawnsPatch: postfixed OnPlayerRequestPositionSelect on "
-                              + closed.Name + ".");
+                    Debug.Log("[OWP] UnlimitedSpawnsPatch: postfixed " + method.Name + " on StandardGameMode<"
+                              + cfgType.Name + ">.");
                 }
                 catch (Exception ex)
                 {
@@ -225,6 +202,8 @@ namespace MyPuckMod.Net
                 }
             }
         }
+
+        private static System.Reflection.MethodInfo _setPlayerPosition;
 
         // ReSharper disable once UnusedMember.Global
         public static void PositionSelectPostfix(Player player)
@@ -240,9 +219,17 @@ namespace MyPuckMod.Net
                 // we'd nuke the player's slot even on no-op requests (e.g.,
                 // pressing the key while already in PositionSelect).
                 if (player.Phase != PlayerPhase.PositionSelect) return;
+                if (player.PlayerPosition == null) return;
 
-                if (player.PlayerPositionReference != null)
-                    player.PlayerPositionReference.Value = default(NetworkObjectReference);
+                // Prefer the game's own setter (B1692: private
+                // Player.SetPlayerPosition) so PlayerPositionChanged fires and
+                // the position-select UI refreshes; raw field write as fallback.
+                if (_setPlayerPosition == null)
+                    _setPlayerPosition = AccessTools.Method(typeof(Player), "SetPlayerPosition", new[] { typeof(PlayerPosition) });
+                if (_setPlayerPosition != null)
+                    _setPlayerPosition.Invoke(player, new object[] { null });
+                else
+                    player.PlayerPosition = null;
             }
             catch (Exception ex)
             {

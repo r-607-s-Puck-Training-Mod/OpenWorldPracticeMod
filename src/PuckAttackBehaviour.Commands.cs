@@ -12,10 +12,10 @@ namespace MyPuckMod
     /// </summary>
     public partial class PuckAttackBehaviour
     {
-        private void OnChatCommand(Dictionary<string, object> message)
+        private void OnChatCommand(ChatCommandReceived message)
         {
-            string command = (string)message["command"];
-            ulong clientId = (ulong)message["clientId"];
+            string command = message.Command;
+            ulong clientId = message.ClientId;
 
             Debug.Log("Chat command received: " + command);
 
@@ -52,7 +52,7 @@ namespace MyPuckMod
             // second /target despawns their previous one.
             if (command == "/targethard" || command == "/target" || command == "/targeteasy")
             {
-                var pmTarget = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pmTarget = GameApi.Players;
                 Player callerTarget = pmTarget != null ? pmTarget.GetPlayerByClientId(clientId) : null;
                 if (callerTarget == null) return;
 
@@ -148,18 +148,27 @@ namespace MyPuckMod
                 if (ttArgs.StartsWith("host ", StringComparison.OrdinalIgnoreCase))
                 {
                     string ttModeArg = ttArgs.Substring("host ".Length).Trim().ToLowerInvariant();
+                    // "normal" / "hard" = the classic course; "race<N><mode>"
+                    // picks course N (2-4 are League Races) via ModeParam.
                     TimeTrialMode ttMode;
-                    switch (ttModeArg)
+                    byte ttRace = 0;
+                    string ttRest = ttModeArg;
+                    if (ttRest.Length > 5 && ttRest.StartsWith("race") && ttRest[4] >= '1' && ttRest[4] <= '4')
+                    {
+                        ttRace = (byte)(ttRest[4] - '0');
+                        ttRest = ttRest.Substring(5);
+                    }
+                    switch (ttRest)
                     {
                         case "normal": ttMode = TimeTrialMode.Normal; break;
                         case "hard":   ttMode = TimeTrialMode.Hard;   break;
                         default:
                             SendOwpFeedback("Unknown TimeTrial mode '" + ttModeArg
-                                + "'. Expected normal / hard.", clientId);
+                                + "'. Expected normal / hard / race1normal-race4normal / race1hard-race4hard.", clientId);
                             return;
                     }
                     MyPuckMod.Lobby.ActivityLobby.OpenWithMode(
-                        MyPuckMod.Lobby.LobbyKind.TimeTrial, clientId, (byte)ttMode);
+                        MyPuckMod.Lobby.LobbyKind.TimeTrial, clientId, (byte)ttMode, ttRace);
                     return;
                 }
             }
@@ -226,7 +235,7 @@ namespace MyPuckMod
                     return;
                 }
 
-                var pmProps = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pmProps = GameApi.Players;
                 Player callerProps = pmProps != null ? pmProps.GetPlayerByClientId(clientId) : null;
 
                 if (command == "/spawnzigzag" || command == "/szz") SpawnZigzag(callerProps);
@@ -329,7 +338,7 @@ namespace MyPuckMod
                 // Per-player teleport to the caller's PlayerPosition — leaves
                 // the open-world visuals (sun, platforms, lights) intact so
                 // the caller stays "in" the world.
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 Player caller = pm != null ? pm.GetPlayerByClientId(clientId) : null;
                 if (caller != null) PerPlayerConfigManager.TeleportToPlayerPosition(caller);
             }
@@ -380,7 +389,7 @@ CTRL+CapsLock - Teleport to Spawn Point
 
             if (scrollChatNextFrame)
             {
-                var uiChat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
+                var uiChat = GameApi.Find<UIChat>();
                 if (uiChat != null)
                 {
                     // b1117 renamed UIChat.ScrollToBottom -> RefreshContentAndScroll.
@@ -456,7 +465,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                 return;
             }
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             Player player = pm != null ? pm.GetPlayerByClientId(clientId) : null;
             if (player == null) { Debug.LogWarning("[OWP] No Player for clientId " + clientId); return; }
 
@@ -645,6 +654,14 @@ CTRL+CapsLock - Teleport to Spawn Point
                     ActivityTeleporter.TeleportTo(player, ActivityKind.Cave);
                     feedback = "Teleported to Cave";
                     break;
+                case "/owp_tp_restaurant":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.Restaurant);
+                    feedback = "Teleported to Restaurant";
+                    break;
+                case "/owp_tp_cabins":
+                    ActivityTeleporter.TeleportTo(player, ActivityKind.Cabins);
+                    feedback = "Teleported to Cabins";
+                    break;
 
                 // ── Time Trial control ────────────────────────────
                 // Start: solo trial for the caller.  Cancel: anyone in
@@ -682,6 +699,12 @@ CTRL+CapsLock - Teleport to Spawn Point
                     // admin check pattern as the others — CurlingDuel
                     // gates it server-side.
                     CurlingDuel.Cancel(clientId);
+                    break;
+                case "/owp_parkour_cancel":
+                    ParkourMinigame.Cancel(clientId);
+                    break;
+                case "/owp_puckoff_cancel":
+                    PuckOff.Cancel(clientId);
                     break;
                 case "/owp_timetrial_diag":
                     // Dumps current gate world positions, collider bounds,
@@ -750,11 +773,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                     if (cmd.StartsWith("/owp_", System.StringComparison.OrdinalIgnoreCase)) break;
                     var inst = Instance;
                     if (inst == null) break;
-                    var msg = new Dictionary<string, object>
-                    {
-                        { "command", command },
-                        { "clientId", clientId },
-                    };
+                    var msg = new ChatCommandReceived(clientId, command, Array.Empty<string>());
                     inst.OnChatCommand(msg);
                     break;
                 }
@@ -784,6 +803,8 @@ CTRL+CapsLock - Teleport to Spawn Point
             if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(clientId)) return true;
             if (CurlingDuel.IsActive  && CurlingDuel.IsParticipant(clientId))  return true;
             if (TimeTrial.IsActive    && TimeTrial.IsParticipant(clientId))    return true;
+            if (ParkourMinigame.IsActive && ParkourMinigame.IsParticipant(clientId)) return true;
+            if (PuckOff.IsActive      && PuckOff.IsParticipant(clientId))      return true;
             return false;
         }
 
@@ -805,7 +826,7 @@ CTRL+CapsLock - Teleport to Spawn Point
         /// <c>Player.AdminLevel</c> NetworkVariable is &gt;= 1 (mod/admin/dev),
         /// or — and this is the case that matters on dedicated servers — for
         /// any player whose Steam ID is in the server's admin list (per
-        /// <c>AdminManager.IsSteamIdAdmin</c>).  Plus the mod's own
+        /// <c>AdminManager.IsServerAdmin</c>). Plus the mod's own
         /// <see cref="HARDCODED_ADMIN_STEAM_IDS"/> allowlist for dev access
         /// regardless of server config.  On dedicated servers Puck does NOT
         /// push the AdminLevel NetworkVariable; admin status lives in
@@ -826,17 +847,17 @@ CTRL+CapsLock - Teleport to Spawn Point
 
             try
             {
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 player = pm != null ? pm.GetPlayerByClientId(clientId) : null;
 
                 if (player != null)
                 {
-                    if (player.AdminLevel != null) level = player.AdminLevel.Value;
+                    level = player.AdminLevel;
                     if (level >= 1) return true;
 
                     if (player.SteamId != null)
                     {
-                        steamId = player.SteamId.Value.ToString();
+                        steamId = player.SteamId;
 
                         // Mod-author allowlist takes precedence — works on
                         // servers that don't have us listed in their admin
@@ -845,11 +866,11 @@ CTRL+CapsLock - Teleport to Spawn Point
                             && HARDCODED_ADMIN_STEAM_IDS.Contains(steamId))
                             return true;
 
-                        var sm = NetworkBehaviourSingleton<ServerManager>.Instance;
+                        var sm = GameApi.Find<ServerManager>();
                         var am = sm != null ? sm.AdminManager : null;
                         if (am != null && !string.IsNullOrEmpty(steamId))
                         {
-                            steamIdAdmin = am.IsSteamIdAdmin(steamId);
+                            steamIdAdmin = am.IsServerAdmin(player.OwnerClientId, steamId);
                             if (steamIdAdmin) return true;
                         }
                     }
@@ -859,7 +880,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                           + " denied — AdminLevel=" + level
                           + ", steamId=" + (steamId ?? "null")
                           + ", steamIdAdmin=" + steamIdAdmin
-                          + " (player=" + (player != null ? player.Username.Value.ToString() : "null") + ").");
+                          + " (player=" + (player != null ? player.Username.ToString() : "null") + ").");
             }
             catch (System.Exception ex)
             {
@@ -899,7 +920,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                 return;
             }
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) { SendOwpFeedback("PlayerManager unavailable.", clientId); return; }
 
             if (!ResolvePlayerByFragment(pm, args, excludeId: clientId, out var opp, out string err))
@@ -914,9 +935,9 @@ CTRL+CapsLock - Teleport to Spawn Point
             ActivityTeleporter.TeleportTo(caller, kind);
             ActivityTeleporter.TeleportTo(opp,    kind);
 
-            string oppName = opp.Username != null ? opp.Username.Value.ToString() : "Opponent";
+            string oppName = opp.Username != null ? opp.Username.ToString() : "Opponent";
             SendOwpFeedback("Teleported you + " + oppName + " to " + label + ".", clientId);
-            SendOwpFeedback((caller.Username != null ? caller.Username.Value.ToString() : "A player")
+            SendOwpFeedback((caller.Username != null ? caller.Username.ToString() : "A player")
                             + " brought you to " + label + ".", opp.OwnerClientId);
         }
 
@@ -993,12 +1014,12 @@ CTRL+CapsLock - Teleport to Spawn Point
             // Invite form: /darts <player> challenges that player.
             // They get an accept-popup top-right; on accept both
             // teleport to the hardcoded throw spots.
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) { SendOwpFeedback("PlayerManager unavailable.", clientId); return; }
 
             Player challenger = pm.GetPlayerByClientId(clientId);
             string challengerName = challenger != null && challenger.Username != null
-                                    ? challenger.Username.Value.ToString()
+                                    ? challenger.Username.ToString()
                                     : "Player";
 
             if (!ResolvePlayerByFragment(pm, args, excludeId: clientId, out var opp, out string err))
@@ -1006,7 +1027,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                 SendOwpFeedback(err, clientId);
                 return;
             }
-            string opponentName = opp.Username.Value.ToString();
+            string opponentName = opp.Username.ToString();
             DartsDuel.Challenge(clientId, challengerName, opp.OwnerClientId, opponentName);
         }
 
@@ -1014,7 +1035,7 @@ CTRL+CapsLock - Teleport to Spawn Point
         // skipping the excludeId (typically the caller or already-matched
         // player).  Returns false + a human-readable reason on ambiguity
         // or no match.
-        private static bool ResolvePlayerByFragment(PlayerManager pm, string fragment, ulong excludeId,
+        private static bool ResolvePlayerByFragment(GameApi.PlayerDirectory pm, string fragment, ulong excludeId,
                                                      out Player matched, out string errReason)
         {
             matched   = null;
@@ -1026,7 +1047,7 @@ CTRL+CapsLock - Teleport to Spawn Point
                 if (p == null) continue;
                 if (p.OwnerClientId == excludeId) continue;
                 if (p.Username == null) continue;
-                string name = p.Username.Value.ToString();
+                string name = p.Username.ToString();
                 if (string.IsNullOrEmpty(name)) continue;
                 if (name.ToLowerInvariant().IndexOf(lower, StringComparison.Ordinal) < 0) continue;
                 matched = p;
@@ -1041,7 +1062,7 @@ CTRL+CapsLock - Teleport to Spawn Point
         {
             try
             {
-                var chatMgr = NetworkBehaviourSingleton<ChatManager>.Instance;
+                var chatMgr = GameApi.Find<ChatManager>();
                 if (chatMgr == null) return;
                 // Wrap in <size=75%> so mod-authored status pings sit visually
                 // below regular chat — Puck's UIChat doesn't strip rich text

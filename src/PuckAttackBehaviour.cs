@@ -30,6 +30,10 @@ namespace MyPuckMod
         GameObject platformNCPrefab;
         GameObject platformsPrefab;
         GameObject platformTPrefab;
+        // League Races 2-4 routes (assets/openworld/league races/race N.prefab).
+        GameObject leagueRace2Prefab;
+        GameObject leagueRace3Prefab;
+        GameObject leagueRace4Prefab;
         GameObject theatreVideoScreenPrefab;
         // Standalone "WorkingSpeakers" prefab — the artist authors one or
         // more speaker GameObjects under a single root and places it inside
@@ -191,8 +195,8 @@ namespace MyPuckMod
         private const float WELCOME_REARM_COOLDOWN_SEC = 5f;
 
         // Event manager listeners
-        private System.Action<Dictionary<string, object>> onSceneLoadedAction;
-        private System.Action<Dictionary<string, object>> onChatCommandAction;
+        private System.Action<SceneLoaded> onSceneLoadedAction;
+        private System.Action<ChatCommandReceived> onChatCommandAction;
 
         // ── Lifecycle ──────────────────────────────────────────────────
 
@@ -209,24 +213,24 @@ namespace MyPuckMod
 
         void OnEnable()
         {
-            onSceneLoadedAction = new System.Action<Dictionary<string, object>>(OnSceneLoaded);
-            EventManager.AddEventListener("Event_OnSceneLoaded", onSceneLoadedAction);
+            onSceneLoadedAction = OnSceneLoaded;
+            EventManager.Subscribe(onSceneLoadedAction);
 
-            onChatCommandAction = new System.Action<Dictionary<string, object>>(OnChatCommand);
-            EventManager.AddEventListener("Event_Server_OnChatCommand", onChatCommandAction);
+            onChatCommandAction = OnChatCommand;
+            EventManager.Subscribe(onChatCommandAction);
         }
 
         void OnDisable()
         {
             if (onSceneLoadedAction != null)
             {
-                EventManager.RemoveEventListener("Event_OnSceneLoaded", onSceneLoadedAction);
+                EventManager.Unsubscribe(onSceneLoadedAction);
                 onSceneLoadedAction = null;
             }
 
             if (onChatCommandAction != null)
             {
-                EventManager.RemoveEventListener("Event_Server_OnChatCommand", onChatCommandAction);
+                EventManager.Unsubscribe(onChatCommandAction);
                 onChatCommandAction = null;
             }
 
@@ -260,11 +264,9 @@ namespace MyPuckMod
 
         // ── Scene management ───────────────────────────────────────────
 
-        private void OnSceneLoaded(Dictionary<string, object> message)
+        private void OnSceneLoaded(SceneLoaded message)
         {
-            if (!message.ContainsKey("scene")) return;
-
-            UnityEngine.SceneManagement.Scene scene = (UnityEngine.SceneManagement.Scene)message["scene"];
+            UnityEngine.SceneManagement.Scene scene = message.Scene;
 
             // Locker room scene → reset clamp + restore scoreboard.
             if (scene.buildIndex == 1)
@@ -275,7 +277,7 @@ namespace MyPuckMod
                 Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
                 if (scoreboard != null)
                 {
-                    scoreboard.TurnOn();
+                    GameApi.SetScoreboardVisible(scoreboard, true);
                     Debug.Log("Scoreboard turned back on");
                 }
             }
@@ -443,7 +445,7 @@ namespace MyPuckMod
         {
             try
             {
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 if (pm == null) return false;   // can't resolve — don't kick on a transient lookup miss
                 var p = pm.GetPlayerByClientId(clientId);
                 if (p == null) return true;
@@ -482,6 +484,8 @@ namespace MyPuckMod
                 try { SkeeballDuel.OnClientDisconnect(cid); } catch { }
                 try { TimeTrial.OnClientDisconnect(cid); } catch { }
                 try { CurlingDuel.OnClientDisconnect(cid); } catch { }
+                try { ParkourMinigame.OnClientDisconnect(cid); } catch { }
+                try { PuckOff.OnClientDisconnect(cid); } catch { }
                 try { MyPuckMod.Lobby.ActivityLobby.OnClientDisconnect(cid); } catch { }
             }
         }
@@ -503,7 +507,10 @@ namespace MyPuckMod
             // no trial is running.
             if (Net.NetworkRoles.IsServer)
             {
+                Net.PlayerRecords.Tick();
                 TimeTrial.Update_Server();
+                ParkourMinigame.Update_Server();
+                PuckOff.Update_Server();
                 // Same shape for skeeball: round timer, results linger,
                 // throttled HUD push.  Server-only; no-op when idle.
                 SkeeballDuel.Update_Server();
@@ -515,6 +522,9 @@ namespace MyPuckMod
                 // spin-curl + sweep effects, HUD broadcasts.  No-op
                 // while Idle.
                 CurlingDuel.Update_Server();
+                // Pucklympics runs after the event minigames so it sees
+                // an event's final result the same frame it lands.
+                Pucklympics.Update_Server();
                 // Drain lobby-action + server-command CMM messages onto
                 // the main thread BEFORE TickServer / Broadcast*.
                 // Without this, dedicated-server CMM callbacks invoke
@@ -630,6 +640,8 @@ namespace MyPuckMod
             // and cause a visible hitch on lower-spec clients.  Spreading
             // across ~25 frames @ MAX_SPAWNS_PER_FRAME=8 keeps Instantiate
             // cost below ~10 ms per tick while still completing within ~400 ms.
+            OpenWorldNetworkSync.ApplyPendingLeagueRaceTrack();
+
             const int MAX_SPAWNS_PER_FRAME = 8;
             int spawnsThisFrame = 0;
             while (OpenWorldNetworkSync.PendingPropSpawns.Count > 0
@@ -740,6 +752,8 @@ namespace MyPuckMod
             // authoritative state.  No-op on the server (early
             // return inside DrainClientPuckLocks).
             PuckPlayerCollisionLock.DrainClientPuckLocks();
+            OpenWorldNetworkSync.DrainPendingParkourParticipants();
+            ParkourMinigame.TickClientVisuals();
 
             // Curling-stone visual broadcasts.  The CMM packet can
             // arrive before the puck's NetworkObject has replicated to
@@ -843,7 +857,7 @@ namespace MyPuckMod
 
             if (active && !_welcomeShown)
             {
-                var chat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
+                var chat = GameApi.Find<UIChat>();
                 if (chat != null)
                 {
                     SendChatMessage("Welcome to the open world practice!");
@@ -873,15 +887,15 @@ namespace MyPuckMod
 
         private void SendChatMessage(string text)
         {
-            var chat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
-            if (chat == null) return;
+            var chatManager = GameApi.Find<ChatManager>();
+            if (chatManager == null) return;
             // Wrap in <size=75%> so mod-authored messages render below the
             // regular chat type — matches the SendOwpFeedback path.
-            chat.AddChatMessage(new ChatMessage
+            chatManager.AddChatMessage(new ChatMessage
             {
                 Content = new FixedString512Bytes("<size=75%>" + text + "</size>"),
                 IsSystem = true
-            }, SettingsManager.Units, false);
+            });
         }
 
         // Pending curling-stone visuals waiting on the puck's
@@ -908,7 +922,7 @@ namespace MyPuckMod
         private void ApplyPendingCurlingVisuals()
         {
             if (_pendingCurlingVisuals.Count == 0) return;
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm == null) return;
 
             System.Collections.Generic.List<ushort> done = null;
@@ -916,7 +930,7 @@ namespace MyPuckMod
             foreach (var kv in _pendingCurlingVisuals)
             {
                 Puck target = null;
-                foreach (var puck in pm.GetPucks())
+                foreach (var puck in GameApi.GetPucks())
                 {
                     if (puck == null) continue;
                     if ((ushort)puck.NetworkObjectId != kv.Key) continue;
@@ -954,7 +968,7 @@ namespace MyPuckMod
 
         private void ScrollChatToBottom()
         {
-            var uiChat = MonoBehaviourSingleton<UIManager>.Instance?.Chat;
+            var uiChat = GameApi.Find<UIChat>();
             if (uiChat == null) return;
             // b1117 renamed UIChat.ScrollToBottom -> RefreshContentAndScroll
             // (still private, parameterless; recomputes content height + scrolls

@@ -154,7 +154,7 @@ namespace MyPuckMod.Net
         {
             try
             {
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 if (pm == null) return null;
                 var players = pm.GetPlayers();
                 if (players == null) return null;

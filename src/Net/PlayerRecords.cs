@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Text;
+using Unity.Netcode;
 using UnityEngine;
 
 namespace MyPuckMod.Net
@@ -8,10 +11,8 @@ namespace MyPuckMod.Net
     [Serializable]
     public class LeaderboardSnapshot
     {
-        // One name + one value per metric.  Flat layout (no nested objects)
-        // because Unity's JsonUtility is unreliable with nested serializable
-        // types — keeping every field a primitive sidesteps the ToJson
-        // wrapper bug we hit earlier on PlayerRecordsFile.
+        // Flat per-metric fields keep JsonUtility serialization reliable;
+        // the hours board uses only primitive string/int arrays.
         public string ttNormalName    = "";  public float ttNormalSec     = -1f;
         public string ttHardName      = "";  public float ttHardSec       = -1f;
         public string sk6Name         = "";  public int   sk6Score        = -1;
@@ -23,11 +24,26 @@ namespace MyPuckMod.Net
         public string dtHiScoreName   = "";  public int   dtHiScore       = -1;
         public string dtBustName      = "";  public int   dtBustDarts     = -1;
         public string dtNoBustName    = "";  public int   dtNoBustDarts   = -1;
+        public string[] hoursNames    = new string[0];
+        public int[] hoursMinutes     = new int[0];
+        public int[] hoursRanks       = new int[0];
+
+        // Top-10 boards, pre-formatted by the server as newline-separated
+        // rows (flat strings keep JsonUtility happy).
+        public string raceMmrTop10     = "";
+        public string dartsMmrTop10    = "";
+        public string curlingMmrTop10  = "";
+        public string skeeballMmrTop10 = "";
+        public string parkourMmrTop10  = "";
+        public string parkourTimeTop10 = "";
+        public string puckOffMmrTop10  = "";
     }
 
     [Serializable]
     public class PlayerRecord
     {
+        public const float StartingMmr = 1000f;
+
         public string steamId;
         public string name;
 
@@ -35,6 +51,9 @@ namespace MyPuckMod.Net
         // -1f sentinels mean "no record yet".  Lower is better.
         public float timeTrialBestNormal = -1f;
         public float timeTrialBestHard   = -1f;
+
+        // Parkour — best (lowest) finish time in seconds.
+        public float parkourBestTime = -1f;
 
         // Skeeball — highest single-round individual score, partitioned
         // by mode (6 / 9 / 16 balls).  All modes are PvP turn-based;
@@ -55,6 +74,38 @@ namespace MyPuckMod.Net
         public int dartsBestHighScore      = -1;
         public int dartsBestDartsBust      = -1;
         public int dartsBestDartsNoBust    = -1;
+
+        // MMR per competitive category (see MmrCategory).  Everyone starts
+        // at StartingMmr; the has* flags mark categories actually played.
+        public float raceMmr     = StartingMmr;
+        public float dartsMmr    = StartingMmr;
+        public float curlingMmr  = StartingMmr;
+        public float skeeballMmr = StartingMmr;
+        public float parkourMmr  = StartingMmr;
+        public float puckOffMmr  = StartingMmr;
+        public bool hasRaceMmr;
+        public bool hasDartsMmr;
+        public bool hasCurlingMmr;
+        public bool hasSkeeballMmr;
+        public bool hasParkourMmr;
+        public bool hasPuckOffMmr;
+
+        public float playtimeSeconds;
+
+        // Per-viewer ranks. These are populated only on the copy sent to the
+        // owning client; the persistent record keeps them at their defaults.
+        public int timeTrialNormalRank;
+        public int timeTrialHardRank;
+        public int skeeball6Rank;
+        public int skeeball9Rank;
+        public int skeeball16Rank;
+        public int targetEasyRank;
+        public int targetMediumRank;
+        public int targetHardRank;
+        public int dartsHighScoreRank;
+        public int dartsBustRank;
+        public int dartsNoBustRank;
+        public int playtimeRank;
     }
 
     [Serializable]
@@ -64,8 +115,8 @@ namespace MyPuckMod.Net
     }
 
     /// <summary>
-    /// Server-side persistent store of per-player activity records (PBs +
-    /// high scores) keyed by Steam ID.  Mirrors the MOTD mod's server-
+    /// Server-side persistent store of per-player activity records, active
+    /// playtime, and high scores keyed by Steam ID. Mirrors the MOTD mod's server-
     /// config pattern: JSON at &lt;puck-root&gt;/config/OWPRecords.json,
     /// loaded lazily on the server, never created on clients.
     ///
@@ -82,8 +133,21 @@ namespace MyPuckMod.Net
         private static string _path;
         private static bool _loaded;
 
-        private static Action<Dictionary<string, object>> _onPlayerBodySpawned;
+        private static Action<PlayerBodySpawned> _onPlayerBodySpawned;
         private static bool _hooked;
+        private const float InactivityTimeoutSeconds = 15f * 60f;
+        private const int HoursLeaderboardLimit = 100;
+        private sealed class PlaytimeSession
+        {
+            public float LastAccountedAt;
+            public float LastInputAt;
+            public float PendingSeconds;
+            public float LastInputSignalAt = -1f;
+            public string SteamId;
+            public string PlayerName;
+        }
+        private static readonly Dictionary<ulong, PlaytimeSession> _playtimeSessions
+            = new Dictionary<ulong, PlaytimeSession>();
 
         // ── Initialize / Shutdown (lifecycle for the body-spawn hook) ─
 
@@ -102,26 +166,35 @@ namespace MyPuckMod.Net
         {
             if (_hooked) return;
             _onPlayerBodySpawned = OnPlayerBodySpawned;
-            try { EventManager.AddEventListener("Event_Everyone_OnPlayerBodySpawned", _onPlayerBodySpawned); }
-            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.Initialize: AddEventListener failed: " + ex.Message); }
+            EventManager.Subscribe(_onPlayerBodySpawned);
             _hooked = true;
         }
 
         public static void Shutdown()
         {
+            if (NetworkRoles.IsServer)
+            {
+                var now = Time.realtimeSinceStartup;
+                var changed = false;
+                foreach (var kv in _playtimeSessions)
+                {
+                    AdvancePlaytime(kv.Key, kv.Value, now);
+                    changed |= CommitPlaytime(kv.Key, kv.Value, true, false);
+                }
+                _playtimeSessions.Clear();
+                if (changed) Save();
+            }
             if (!_hooked) return;
-            try { EventManager.RemoveEventListener("Event_Everyone_OnPlayerBodySpawned", _onPlayerBodySpawned); }
-            catch { }
+            EventManager.Unsubscribe(_onPlayerBodySpawned);
             _hooked = false;
         }
 
-        private static void OnPlayerBodySpawned(Dictionary<string, object> msg)
+        private static void OnPlayerBodySpawned(PlayerBodySpawned message)
         {
             try
             {
                 if (!NetworkRoles.IsServer) return;
-                if (msg == null || !msg.ContainsKey("playerBody")) return;
-                var body = msg["playerBody"] as PlayerBody;
+                var body = message.PlayerBody;
                 if (body == null) return;
 
                 // Use body.Player directly instead of routing through
@@ -131,13 +204,18 @@ namespace MyPuckMod.Net
                 // fires (same guarantee PerPlayerConfigManager relies on).
                 var player = body.Player;
                 if (player == null) return;
-                if (player.IsReplay != null && player.IsReplay.Value) return;
+                if (player.IsReplay) return;
                 if (player.SteamId == null) return;
-                string steamId = player.SteamId.Value.ToString();
+                string steamId = player.SteamId;
                 if (string.IsNullOrEmpty(steamId)) return;
                 ulong clientId = body.OwnerClientId;
 
                 EnsureLoaded();
+                if (_playtimeSessions.TryGetValue(clientId, out var playtimeSession))
+                {
+                    playtimeSession.SteamId = steamId;
+                    playtimeSession.PlayerName = player.Username != null ? player.Username.ToString() : null;
+                }
 
                 // Always push the leaderboard — a joiner with no record of
                 // their own still needs to see the LEADER line.
@@ -149,7 +227,7 @@ namespace MyPuckMod.Net
                 // body-spawn even if the Player→PlayerManager registration
                 // is still in flight.  Name refresh is deferred to the
                 // next GetOrCreate call (i.e. their next PB save).
-                var rec = TryGet(steamId);
+                var rec = CreateClientRecord(steamId);
                 if (rec == null) return;
                 try { OpenWorldNetworkSync.SendPlayerRecordToClient(clientId, rec); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: body-spawn record send failed: " + ex.Message); }
@@ -350,23 +428,51 @@ namespace MyPuckMod.Net
 
         // ── Helpers ───────────────────────────────────────────────────
 
+        // clientId → (steamId, name) as last seen.  Lets results that land
+        // after a player disconnects (e.g. MMR for a race they left) still
+        // reach the right record.  Activities prime it via CacheIdentities.
+        private static readonly Dictionary<ulong, (string steamId, string name)> _identityCache =
+            new Dictionary<ulong, (string steamId, string name)>();
+
         // Resolve (clientId → steamId + name) without crashing if the player
-        // has dropped between the activity finishing and the update call.
+        // has dropped between the activity finishing and the update call;
+        // falls back to the identity cache.
         private static bool ResolveIdentity(ulong clientId, out string steamId, out string name)
         {
             steamId = null; name = null;
             try
             {
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
-                var p = pm?.GetPlayerByClientId(clientId);
-                if (p == null) return false;
-                if (p.SteamId == null) return false;
-                steamId = p.SteamId.Value.ToString();
-                if (string.IsNullOrEmpty(steamId)) return false;
-                name = p.Username != null ? p.Username.Value.ToString() : null;
-                return true;
+                var p = GameApi.Players.GetPlayerByClientId(clientId);
+                if (p != null && !string.IsNullOrEmpty(p.SteamId))
+                {
+                    steamId = p.SteamId;
+                    name = p.Username;
+                    _identityCache[clientId] = (steamId, name);
+                    return true;
+                }
             }
-            catch { return false; }
+            catch { }
+            if (_identityCache.TryGetValue(clientId, out var cached))
+            {
+                steamId = cached.steamId;
+                name = cached.name;
+                return !string.IsNullOrEmpty(steamId);
+            }
+            return false;
+        }
+
+        /// <summary>Remember who is playing an activity, so its results survive disconnects.</summary>
+        public static void CacheIdentities(IEnumerable<ulong> clientIds)
+        {
+            if (!NetworkRoles.IsServer || clientIds == null) return;
+            foreach (ulong clientId in clientIds)
+            {
+                try { ResolveIdentity(clientId, out _, out _); }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[OWP] PlayerRecords: could not cache identity for client " + clientId + ": " + ex.Message);
+                }
+            }
         }
 
         private static PlayerRecord GetOrCreate(string steamId, string name)
@@ -398,7 +504,245 @@ namespace MyPuckMod.Net
             return TryGet(steamId);
         }
 
+        // ── MMR ───────────────────────────────────────────────────────
+
+        // Points for places 1-4 in a 4-player result.
+        private static readonly float[] MmrPlacementPoints = { 50f, 25f, -25f, -50f };
+
+        /// <summary>
+        /// Apply one rated result.  <paramref name="placementGroups"/> lists
+        /// the finishing order, best first; players in the same group tied and
+        /// share the average of the places they span.  Rated results:
+        ///   * League Race / Darts / Curling / Skeeball: exactly 4 players
+        ///     (+50 / +25 / -25 / -50);
+        ///   * Parkour: 2-4 players (2: ±50, 3: +50 / 0 / -50, 4: as above);
+        ///   * Puck Off: two teams of two, winners first.  Base ±50, shifted by
+        ///     the team-average MMR gap (an upset pays up to 75, a stomp down
+        ///     to 25).
+        /// Returns one chat line per player describing the change.
+        /// </summary>
+        public static List<string> ApplyMmrPlacements(MmrCategory category, IList<ulong[]> placementGroups)
+        {
+            var lines = new List<string>();
+            if (!NetworkRoles.IsServer) return lines;
+            EnsureLoaded();
+            if (placementGroups == null || placementGroups.Count == 0) return lines;
+
+            int total = 0;
+            var unique = new HashSet<ulong>();
+            foreach (ulong[] group in placementGroups)
+            {
+                if (group == null || group.Length == 0) return lines;
+                foreach (ulong id in group)
+                {
+                    if (!unique.Add(id)) return lines;
+                    total++;
+                }
+            }
+
+            bool validCount = category == MmrCategory.Parkour ? total >= 2 && total <= 4 : total == 4;
+            if (!validCount)
+            {
+                Debug.LogWarning("[OWP] MMR update skipped: invalid number of unique placements for " + category + ".");
+                return lines;
+            }
+
+            float puckOffDelta = 50f;
+            if (category == MmrCategory.PuckOff)
+            {
+                if (placementGroups.Count != 2 || placementGroups[0].Length != 2 || placementGroups[1].Length != 2)
+                {
+                    Debug.LogWarning("[OWP] Puck Off MMR update skipped: expected two teams of two players.");
+                    return lines;
+                }
+                if (!TryTeamAverageMmr(placementGroups[0], category, out float winnersAvg)
+                    || !TryTeamAverageMmr(placementGroups[1], category, out float losersAvg))
+                    return lines;
+                float gap = losersAvg - winnersAvg;
+                puckOffDelta = Math.Abs(gap) > 3000f
+                    ? (gap > 0f ? 75f : 25f)
+                    : 50f + gap * (25f / 3001f);
+            }
+
+            float[] points = category == MmrCategory.Parkour && total == 2 ? new[] { 50f, -50f }
+                           : category == MmrCategory.Parkour && total == 3 ? new[] { 50f, 0f, -50f }
+                           : MmrPlacementPoints;
+
+            var changes = new List<(ulong clientId, PlayerRecord rec, float delta)>(4);
+            int place = 1;
+            foreach (ulong[] group in placementGroups)
+            {
+                int lastPlace = place + group.Length - 1;
+                float delta;
+                if (category == MmrCategory.PuckOff)
+                {
+                    delta = place == 1 ? puckOffDelta : -puckOffDelta;
+                }
+                else
+                {
+                    delta = 0f;
+                    for (int p = place; p <= lastPlace; p++) delta += points[p - 1];
+                    delta /= group.Length;
+                }
+                foreach (ulong id in group)
+                {
+                    if (!ResolveIdentity(id, out var steamId, out var name))
+                    {
+                        Debug.LogWarning("[OWP] MMR update skipped for client " + id + ": Steam identity could not be resolved.");
+                        continue;
+                    }
+                    changes.Add((id, GetOrCreate(steamId, name), delta));
+                }
+                place = lastPlace + 1;
+            }
+            if (changes.Count != total)
+            {
+                Debug.LogWarning("[OWP] MMR update skipped: not all participant Steam identities were available.");
+                return lines;
+            }
+
+            foreach (var c in changes)
+                SetMmr(c.rec, category, GetMmr(c.rec, category) + c.delta);
+            PersistAndBroadcastAll();
+
+            foreach (var c in changes)
+            {
+                string signed = c.delta > 0f ? "+" + FormatMmr(c.delta) : FormatMmr(c.delta);
+                lines.Add(c.rec.name + ": " + signed + " " + MmrLabel(category) + " MMR (" + FormatMmr(GetMmr(c.rec, category)) + ")");
+            }
+            return lines;
+        }
+
+        private static bool TryTeamAverageMmr(ulong[] team, MmrCategory category, out float average)
+        {
+            average = 0f;
+            foreach (ulong id in team)
+            {
+                if (!ResolveIdentity(id, out var steamId, out var name))
+                {
+                    Debug.LogWarning("[OWP] Puck Off MMR update skipped: Steam identity could not be resolved for client " + id + ".");
+                    return false;
+                }
+                average += GetMmr(GetOrCreate(steamId, name), category);
+            }
+            average /= team.Length;
+            return true;
+        }
+
+        private static bool HasMmr(PlayerRecord r, MmrCategory category)
+        {
+            switch (category)
+            {
+                case MmrCategory.LeagueRace:    return r.hasRaceMmr;
+                case MmrCategory.DartsBust:     return r.hasDartsMmr;
+                case MmrCategory.Curling:       return r.hasCurlingMmr;
+                case MmrCategory.Skeeball9Ball: return r.hasSkeeballMmr;
+                case MmrCategory.PuckOff:       return r.hasPuckOffMmr;
+                default:                        return r.hasParkourMmr;
+            }
+        }
+
+        private static float GetMmr(PlayerRecord r, MmrCategory category)
+        {
+            if (!HasMmr(r, category)) return PlayerRecord.StartingMmr;
+            switch (category)
+            {
+                case MmrCategory.LeagueRace:    return r.raceMmr;
+                case MmrCategory.DartsBust:     return r.dartsMmr;
+                case MmrCategory.Curling:       return r.curlingMmr;
+                case MmrCategory.Skeeball9Ball: return r.skeeballMmr;
+                case MmrCategory.PuckOff:       return r.puckOffMmr;
+                default:                        return r.parkourMmr;
+            }
+        }
+
+        private static void SetMmr(PlayerRecord r, MmrCategory category, float value)
+        {
+            switch (category)
+            {
+                case MmrCategory.LeagueRace:    r.raceMmr = value;     r.hasRaceMmr = true;     break;
+                case MmrCategory.DartsBust:     r.dartsMmr = value;    r.hasDartsMmr = true;    break;
+                case MmrCategory.Curling:       r.curlingMmr = value;  r.hasCurlingMmr = true;  break;
+                case MmrCategory.Skeeball9Ball: r.skeeballMmr = value; r.hasSkeeballMmr = true; break;
+                case MmrCategory.PuckOff:       r.puckOffMmr = value;  r.hasPuckOffMmr = true;  break;
+                default:                        r.parkourMmr = value;  r.hasParkourMmr = true;  break;
+            }
+        }
+
+        private static string MmrLabel(MmrCategory category)
+        {
+            switch (category)
+            {
+                case MmrCategory.LeagueRace:    return "Race";
+                case MmrCategory.DartsBust:     return "Darts";
+                case MmrCategory.Curling:       return "Curling";
+                case MmrCategory.Skeeball9Ball: return "Skeeball";
+                case MmrCategory.PuckOff:       return "Puck Off";
+                default:                        return "Parkour";
+            }
+        }
+
+        private static string FormatMmr(float value) => value.ToString("0.#", CultureInfo.InvariantCulture);
+
+        // Top-10 boards travel as newline-separated "value|base64(name)" rows
+        // (base64 keeps '|' and newlines in names from breaking the format).
+        private static string BuildMmrTop10(MmrCategory category)
+        {
+            var rated = new List<PlayerRecord>();
+            foreach (PlayerRecord r in _byId.Values)
+                if (r != null && HasMmr(r, category)) rated.Add(r);
+            rated.Sort((a, b) =>
+            {
+                int byMmr = GetMmr(b, category).CompareTo(GetMmr(a, category));
+                return byMmr != 0 ? byMmr : string.Compare(a.name, b.name, StringComparison.OrdinalIgnoreCase);
+            });
+            var sb = new StringBuilder();
+            for (int i = 0; i < Math.Min(10, rated.Count); i++)
+            {
+                if (i > 0) sb.Append('\n');
+                sb.Append(FormatMmr(GetMmr(rated[i], category))).Append('|').Append(EncodeBoardName(rated[i].name));
+            }
+            return sb.ToString();
+        }
+
+        private static string BuildParkourTimeTop10()
+        {
+            var timed = new List<PlayerRecord>();
+            foreach (PlayerRecord r in _byId.Values)
+                if (r != null && r.parkourBestTime > 0f && !float.IsNaN(r.parkourBestTime) && !float.IsInfinity(r.parkourBestTime))
+                    timed.Add(r);
+            timed.Sort((a, b) =>
+            {
+                int byTime = a.parkourBestTime.CompareTo(b.parkourBestTime);
+                return byTime != 0 ? byTime : string.Compare(a.name, b.name, StringComparison.OrdinalIgnoreCase);
+            });
+            var sb = new StringBuilder();
+            for (int i = 0; i < Math.Min(10, timed.Count); i++)
+            {
+                if (i > 0) sb.Append('\n');
+                sb.Append(timed[i].parkourBestTime.ToString("0.###", CultureInfo.InvariantCulture))
+                  .Append('|').Append(EncodeBoardName(timed[i].name));
+            }
+            return sb.ToString();
+        }
+
+        private static string EncodeBoardName(string name) =>
+            Convert.ToBase64String(Encoding.UTF8.GetBytes(name ?? "?"));
+
         // ── Update entry points ───────────────────────────────────────
+
+        /// <summary>Lower is better.  No-op if the new time isn't an improvement.</summary>
+        public static void UpdateParkourBestTime(ulong clientId, float seconds)
+        {
+            if (!NetworkRoles.IsServer) return;
+            EnsureLoaded();
+            if (seconds <= 0f || float.IsNaN(seconds) || float.IsInfinity(seconds)) return;
+            if (!ResolveIdentity(clientId, out var steamId, out var name)) return;
+            var rec = GetOrCreate(steamId, name);
+            if (rec.parkourBestTime > 0f && seconds >= rec.parkourBestTime) return;
+            rec.parkourBestTime = seconds;
+            PersistAndSync(rec);
+        }
 
         /// <summary>Lower is better.  No-op if the new time isn't an improvement.</summary>
         public static void UpdateTimeTrial(ulong clientId, TimeTrialMode mode, float seconds)
@@ -426,7 +770,7 @@ namespace MyPuckMod.Net
                     improved = true;
                 }
             }
-            if (improved) PersistAndSync(clientId, rec);
+            if (improved) PersistAndSync(rec);
         }
 
         public static void UpdateSkeeball(ulong clientId, SkeeballGameMode mode, int score)
@@ -451,7 +795,7 @@ namespace MyPuckMod.Net
                     if (score > rec.skeeballHigh9)  { rec.skeeballHigh9  = score; improved = true; }
                     break;
             }
-            if (improved) PersistAndSync(clientId, rec);
+            if (improved) PersistAndSync(rec);
         }
 
         public static void UpdateMovingTarget(ulong clientId, string variantLabel, int hits)
@@ -476,7 +820,7 @@ namespace MyPuckMod.Net
             {
                 if (hits > rec.targetMaxHits) { rec.targetMaxHits = hits; improved = true; }
             }
-            if (improved) PersistAndSync(clientId, rec);
+            if (improved) PersistAndSync(rec);
         }
 
         /// <summary>Lower is better.  No-op if <paramref name="dartsThrown"/> isn't an improvement.</summary>
@@ -504,7 +848,7 @@ namespace MyPuckMod.Net
                 default:
                     break;
             }
-            if (improved) PersistAndSync(clientId, rec);
+            if (improved) PersistAndSync(rec);
         }
 
         /// <summary>Higher is better.  No-op unless <paramref name="score"/>
@@ -519,7 +863,7 @@ namespace MyPuckMod.Net
             if (score > rec.dartsBestHighScore)
             {
                 rec.dartsBestHighScore = score;
-                PersistAndSync(clientId, rec);
+                PersistAndSync(rec);
             }
         }
 
@@ -617,33 +961,19 @@ namespace MyPuckMod.Net
         }
 
         // Save + re-broadcast the leaderboard + re-sync every connected client's
-        // own record so HUD PB suffixes update live.  Shared by the admin
-        // reset / remove paths.
-        private static void PersistAndBroadcastAll()
-        {
-            Save();
-            try { OpenWorldNetworkSync.BroadcastLeaderboard(ComputeLeaderboard()); }
-            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: leaderboard broadcast failed: " + ex.Message); }
-            try
-            {
-                var nm = Unity.Netcode.NetworkManager.Singleton;
-                if (nm != null)
-                    foreach (var cid in nm.ConnectedClientsIds)
-                        SyncToClientOnConnect(cid);
-            }
-            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: client re-sync failed: " + ex.Message); }
-        }
+        // own (ranked) record so HUD PB suffixes update live.  Shared by the
+        // admin reset / remove paths.
+        private static void PersistAndBroadcastAll() => PersistAndSync(null);
 
-        private static void PersistAndSync(ulong clientId, PlayerRecord rec)
+        private static void PersistAndSync(PlayerRecord rec)
         {
             Save();
-            try { OpenWorldNetworkSync.SendPlayerRecordToClient(clientId, rec); }
-            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: client sync failed: " + ex.Message); }
             // Any per-player improvement may also be a new global best —
-            // recompute and broadcast so every connected client's tooltip
-            // shows the updated LEADER line.
+            // recompute and broadcast, then refresh per-viewer ranks for
+            // every connected player.
             try { OpenWorldNetworkSync.BroadcastLeaderboard(ComputeLeaderboard()); }
             catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: leaderboard broadcast failed: " + ex.Message); }
+            SyncOnlinePlayerRecords();
         }
 
         /// <summary>
@@ -656,11 +986,13 @@ namespace MyPuckMod.Net
         public static LeaderboardSnapshot ComputeLeaderboard()
         {
             var lb = new LeaderboardSnapshot();
+            var hours = new List<PlayerRecord>();
             foreach (var kv in _byId)
             {
                 var r = kv.Value;
                 if (r == null) continue;
                 string nm = string.IsNullOrEmpty(r.name) ? "?" : r.name;
+                if (Mathf.FloorToInt(r.playtimeSeconds / 60f) > 0) hours.Add(r);
 
                 // Time trial — lower is better.
                 if (r.timeTrialBestNormal > 0f && (lb.ttNormalSec < 0f || r.timeTrialBestNormal < lb.ttNormalSec))
@@ -687,6 +1019,33 @@ namespace MyPuckMod.Net
                 if (r.dartsBestDartsNoBust   > 0 && (lb.dtNoBustDarts   < 0 || r.dartsBestDartsNoBust   < lb.dtNoBustDarts))
                 { lb.dtNoBustDarts   = r.dartsBestDartsNoBust;   lb.dtNoBustName   = nm; }
             }
+
+            hours.Sort((a, b) =>
+            {
+                int byMinutes = Mathf.FloorToInt(b.playtimeSeconds / 60f)
+                    .CompareTo(Mathf.FloorToInt(a.playtimeSeconds / 60f));
+                return byMinutes != 0 ? byMinutes : StringComparer.OrdinalIgnoreCase.Compare(a.name, b.name);
+            });
+            int hoursCount = Math.Min(hours.Count, HoursLeaderboardLimit);
+            lb.hoursNames = new string[hoursCount];
+            lb.hoursMinutes = new int[hoursCount];
+            lb.hoursRanks = new int[hoursCount];
+            for (int i = 0; i < hoursCount; i++)
+            {
+                lb.hoursNames[i] = string.IsNullOrEmpty(hours[i].name) ? "?" : hours[i].name;
+                lb.hoursMinutes[i] = Mathf.FloorToInt(hours[i].playtimeSeconds / 60f);
+                lb.hoursRanks[i] = i > 0 && lb.hoursMinutes[i] == lb.hoursMinutes[i - 1]
+                    ? lb.hoursRanks[i - 1]
+                    : i + 1;
+            }
+
+            lb.raceMmrTop10     = BuildMmrTop10(MmrCategory.LeagueRace);
+            lb.dartsMmrTop10    = BuildMmrTop10(MmrCategory.DartsBust);
+            lb.curlingMmrTop10  = BuildMmrTop10(MmrCategory.Curling);
+            lb.skeeballMmrTop10 = BuildMmrTop10(MmrCategory.Skeeball9Ball);
+            lb.parkourMmrTop10  = BuildMmrTop10(MmrCategory.Parkour);
+            lb.parkourTimeTop10 = BuildParkourTimeTop10();
+            lb.puckOffMmrTop10  = BuildMmrTop10(MmrCategory.PuckOff);
             return lb;
         }
 
@@ -706,10 +1065,240 @@ namespace MyPuckMod.Net
             try { OpenWorldNetworkSync.SendLeaderboardToClient(clientId, ComputeLeaderboard()); }
             catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: connect leaderboard send failed: " + ex.Message); }
 
-            var rec = TryGetForClient(clientId);
+            if (!TryResolveSteamId(clientId, out var steamId)) return;
+            var rec = CreateClientRecord(steamId);
             if (rec == null) return;
             try { OpenWorldNetworkSync.SendPlayerRecordToClient(clientId, rec); }
             catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: connect sync failed: " + ex.Message); }
+        }
+
+        private static bool TryResolveSteamId(ulong clientId, out string steamId)
+        {
+            return ResolveIdentity(clientId, out steamId, out _);
+        }
+
+        private static PlayerRecord CreateClientRecord(string steamId)
+        {
+            var source = TryGet(steamId);
+            if (source == null) return null;
+
+            var record = new PlayerRecord
+            {
+                steamId = source.steamId,
+                name = source.name,
+                timeTrialBestNormal = source.timeTrialBestNormal,
+                timeTrialBestHard = source.timeTrialBestHard,
+                skeeballHigh6 = source.skeeballHigh6,
+                skeeballHigh9 = source.skeeballHigh9,
+                skeeballHigh16 = source.skeeballHigh16,
+                targetEasyMaxHits = source.targetEasyMaxHits,
+                targetMaxHits = source.targetMaxHits,
+                targetHardMaxHits = source.targetHardMaxHits,
+                dartsBestHighScore = source.dartsBestHighScore,
+                dartsBestDartsBust = source.dartsBestDartsBust,
+                dartsBestDartsNoBust = source.dartsBestDartsNoBust,
+                parkourBestTime = source.parkourBestTime,
+                raceMmr = source.raceMmr,
+                dartsMmr = source.dartsMmr,
+                curlingMmr = source.curlingMmr,
+                skeeballMmr = source.skeeballMmr,
+                parkourMmr = source.parkourMmr,
+                puckOffMmr = source.puckOffMmr,
+                hasRaceMmr = source.hasRaceMmr,
+                hasDartsMmr = source.hasDartsMmr,
+                hasCurlingMmr = source.hasCurlingMmr,
+                hasSkeeballMmr = source.hasSkeeballMmr,
+                hasParkourMmr = source.hasParkourMmr,
+                hasPuckOffMmr = source.hasPuckOffMmr,
+                playtimeSeconds = source.playtimeSeconds
+            };
+
+            record.timeTrialNormalRank = RankFor(source.timeTrialBestNormal, source.timeTrialBestNormal > 0f, r => r.timeTrialBestNormal, true);
+            record.timeTrialHardRank = RankFor(source.timeTrialBestHard, source.timeTrialBestHard > 0f, r => r.timeTrialBestHard, true);
+            record.skeeball6Rank = RankFor(source.skeeballHigh6, source.skeeballHigh6 >= 0, r => r.skeeballHigh6, false);
+            record.skeeball9Rank = RankFor(source.skeeballHigh9, source.skeeballHigh9 >= 0, r => r.skeeballHigh9, false);
+            record.skeeball16Rank = RankFor(source.skeeballHigh16, source.skeeballHigh16 >= 0, r => r.skeeballHigh16, false);
+            record.targetEasyRank = RankFor(source.targetEasyMaxHits, source.targetEasyMaxHits >= 0, r => r.targetEasyMaxHits, false);
+            record.targetMediumRank = RankFor(source.targetMaxHits, source.targetMaxHits >= 0, r => r.targetMaxHits, false);
+            record.targetHardRank = RankFor(source.targetHardMaxHits, source.targetHardMaxHits >= 0, r => r.targetHardMaxHits, false);
+            record.dartsHighScoreRank = RankFor(source.dartsBestHighScore, source.dartsBestHighScore > 0, r => r.dartsBestHighScore, false);
+            record.dartsBustRank = RankFor(source.dartsBestDartsBust, source.dartsBestDartsBust > 0, r => r.dartsBestDartsBust, true);
+            record.dartsNoBustRank = RankFor(source.dartsBestDartsNoBust, source.dartsBestDartsNoBust > 0, r => r.dartsBestDartsNoBust, true);
+            record.playtimeRank = PlaytimeRankFor(source.playtimeSeconds);
+            return record;
+        }
+
+        private static int RankFor(float value, bool hasValue, Func<PlayerRecord, float> selector, bool lowerIsBetter)
+        {
+            if (!hasValue || selector == null) return 0;
+            int rank = 1;
+            foreach (var other in _byId.Values)
+            {
+                if (other == null) continue;
+                float otherValue = selector(other);
+                bool otherHasValue = lowerIsBetter ? otherValue > 0f : otherValue >= 0f;
+                if (!otherHasValue) continue;
+                if (lowerIsBetter ? otherValue < value : otherValue > value) rank++;
+            }
+            return rank;
+        }
+
+        private static int PlaytimeRankFor(float seconds)
+        {
+            int minutes = Mathf.FloorToInt(seconds / 60f);
+            if (minutes <= 0) return 0;
+            int rank = 1;
+            foreach (var other in _byId.Values)
+            {
+                if (other == null) continue;
+                int otherMinutes = Mathf.FloorToInt(other.playtimeSeconds / 60f);
+                if (otherMinutes > minutes) rank++;
+            }
+            return rank;
+        }
+
+        public static void OnClientConnected(ulong clientId)
+        {
+            if (!NetworkRoles.IsServer) return;
+            EnsureLoaded();
+            _playtimeSessions[clientId] = NewPlaytimeSession(Time.realtimeSinceStartup);
+        }
+
+        public static void OnClientDisconnected(ulong clientId)
+        {
+            if (!NetworkRoles.IsServer || !_playtimeSessions.TryGetValue(clientId, out var session)) return;
+            AdvancePlaytime(clientId, session, Time.realtimeSinceStartup);
+            if (CommitPlaytime(clientId, session, true, false)) Save();
+            _playtimeSessions.Remove(clientId);
+        }
+
+        public static void RecordPlayerInput(ulong clientId)
+        {
+            if (!NetworkRoles.IsServer) return;
+            var nm = NetworkManager.Singleton;
+            if (nm == null) return;
+            bool connected = false;
+            foreach (ulong connectedId in nm.ConnectedClientsIds)
+                if (connectedId == clientId) { connected = true; break; }
+            if (!connected) return;
+            EnsureLoaded();
+            float now = Time.realtimeSinceStartup;
+            if (!_playtimeSessions.TryGetValue(clientId, out var session))
+            {
+                session = NewPlaytimeSession(now);
+                _playtimeSessions[clientId] = session;
+            }
+            RememberIdentity(clientId, session);
+            if (session.LastInputSignalAt >= 0f && now - session.LastInputSignalAt < 0.5f) return;
+
+            AdvancePlaytime(clientId, session, now);
+            session.LastInputAt = now;
+            session.LastInputSignalAt = now;
+            if (session.LastAccountedAt < now) session.LastAccountedAt = now;
+        }
+
+        public static void Tick()
+        {
+            if (!NetworkRoles.IsServer) return;
+            EnsureLoaded();
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer) return;
+
+            float now = Time.realtimeSinceStartup;
+            var connected = nm.ConnectedClientsIds;
+            for (int i = 0; i < connected.Count; i++)
+            {
+                ulong clientId = connected[i];
+                if (!_playtimeSessions.TryGetValue(clientId, out var session))
+                {
+                    session = NewPlaytimeSession(now);
+                    _playtimeSessions[clientId] = session;
+                }
+                AdvancePlaytime(clientId, session, now);
+                CommitPlaytime(clientId, session, false, true);
+            }
+
+            var disconnected = new List<ulong>();
+            foreach (var kv in _playtimeSessions)
+            {
+                bool stillConnected = false;
+                for (int i = 0; i < connected.Count; i++)
+                    if (connected[i] == kv.Key) { stillConnected = true; break; }
+                if (stillConnected) continue;
+                AdvancePlaytime(kv.Key, kv.Value, now);
+                if (CommitPlaytime(kv.Key, kv.Value, true, false)) Save();
+                disconnected.Add(kv.Key);
+            }
+            for (int i = 0; i < disconnected.Count; i++) _playtimeSessions.Remove(disconnected[i]);
+        }
+
+        private static PlaytimeSession NewPlaytimeSession(float now)
+        {
+            return new PlaytimeSession { LastAccountedAt = now, LastInputAt = now };
+        }
+
+        private static void AdvancePlaytime(ulong clientId, PlaytimeSession session, float now)
+        {
+            float activeUntil = Mathf.Min(now, session.LastInputAt + InactivityTimeoutSeconds);
+            if (activeUntil > session.LastAccountedAt)
+            {
+                session.PendingSeconds += activeUntil - session.LastAccountedAt;
+                session.LastAccountedAt = activeUntil;
+            }
+            CommitPlaytime(clientId, session, false, true);
+        }
+
+        private static bool CommitPlaytime(ulong clientId, PlaytimeSession session, bool force, bool sync)
+        {
+            if (session.PendingSeconds <= 0f) return false;
+            if (string.IsNullOrEmpty(session.SteamId)) RememberIdentity(clientId, session);
+            if (string.IsNullOrEmpty(session.SteamId)) return false;
+            var existing = TryGet(session.SteamId);
+            float previousSeconds = existing != null ? existing.playtimeSeconds : 0f;
+            int previousMinute = Mathf.FloorToInt(previousSeconds / 60f);
+            if (!force && Mathf.FloorToInt((previousSeconds + session.PendingSeconds) / 60f) <= previousMinute)
+                return false;
+
+            var rec = GetOrCreate(session.SteamId, session.PlayerName);
+            rec.playtimeSeconds += session.PendingSeconds;
+            session.PendingSeconds = 0f;
+            bool minuteChanged = Mathf.FloorToInt(rec.playtimeSeconds / 60f) > previousMinute;
+            Save();
+            if (sync)
+            {
+                try { OpenWorldNetworkSync.SendPlayerRecordToClient(clientId, CreateClientRecord(session.SteamId)); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: playtime record sync failed: " + ex.Message); }
+                if (minuteChanged)
+                {
+                    try { OpenWorldNetworkSync.BroadcastLeaderboard(ComputeLeaderboard()); }
+                    catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: playtime leaderboard broadcast failed: " + ex.Message); }
+                    SyncOnlinePlayerRecords();
+                }
+            }
+            return true;
+        }
+
+        private static void RememberIdentity(ulong clientId, PlaytimeSession session)
+        {
+            if (ResolveIdentity(clientId, out var steamId, out var name))
+            {
+                session.SteamId = steamId;
+                if (!string.IsNullOrEmpty(name)) session.PlayerName = name;
+            }
+        }
+
+        private static void SyncOnlinePlayerRecords()
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer) return;
+            foreach (ulong clientId in nm.ConnectedClientsIds)
+            {
+                if (!TryResolveSteamId(clientId, out var steamId)) continue;
+                var record = CreateClientRecord(steamId);
+                if (record == null) continue;
+                try { OpenWorldNetworkSync.SendPlayerRecordToClient(clientId, record); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords: standing refresh failed: " + ex.Message); }
+            }
         }
     }
 
@@ -724,13 +1313,16 @@ namespace MyPuckMod.Net
         private static LeaderboardSnapshot _snap = new LeaderboardSnapshot();
         public static LeaderboardSnapshot Snapshot => _snap;
 
+        /// <summary>Raised whenever a new snapshot is applied or cleared.</summary>
+        public static event Action OnChanged;
+
         public static void ApplyFromWire(string json)
         {
-            if (string.IsNullOrEmpty(json)) { _snap = new LeaderboardSnapshot(); return; }
+            if (string.IsNullOrEmpty(json)) { _snap = new LeaderboardSnapshot(); OnChanged?.Invoke(); return; }
             try
             {
                 var parsed = JsonUtility.FromJson<LeaderboardSnapshot>(json);
-                if (parsed != null) _snap = parsed;
+                if (parsed != null) { _snap = parsed; OnChanged?.Invoke(); }
             }
             catch (Exception ex)
             {
@@ -738,7 +1330,7 @@ namespace MyPuckMod.Net
             }
         }
 
-        public static void Clear() => _snap = new LeaderboardSnapshot();
+        public static void Clear() { _snap = new LeaderboardSnapshot(); OnChanged?.Invoke(); }
     }
 
     /// <summary>

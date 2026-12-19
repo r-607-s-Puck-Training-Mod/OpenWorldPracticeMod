@@ -58,7 +58,8 @@ namespace MyPuckMod
             bool anyMinigameActive = DartsDuel.IsActive
                                   || SkeeballDuel.IsActive
                                   || CurlingDuel.IsActive
-                                  || TimeTrial.IsActive;
+                                  || TimeTrial.IsActive
+                                  || ParkourMinigame.IsActive;
             if (anyMinigameActive)
             {
                 BuildPuckPairs();
@@ -75,11 +76,11 @@ namespace MyPuckMod
         // are ignored so a stray practice puck can't disrupt curling.
         private static void BuildPuckPairs()
         {
-            var puckMgr = MonoBehaviourSingleton<PuckManager>.Instance;
+            var puckMgr = GameApi.Find<PuckManager>();
             if (puckMgr == null) return;
 
             _pucks.Clear();
-            foreach (var puck in puckMgr.GetPucks())
+            foreach (var puck in GameApi.GetPucks())
                 if (puck != null) _pucks.Add(puck);
 
             for (int i = 0; i < _pucks.Count; i++)
@@ -109,7 +110,7 @@ namespace MyPuckMod
         // stick — no exceptions.
         private static void BuildStickPairs()
         {
-            var playerMgr = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var playerMgr = GameApi.Players;
             if (playerMgr == null) return;
 
             _sticks.Clear();

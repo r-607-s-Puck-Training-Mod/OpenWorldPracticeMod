@@ -173,7 +173,7 @@ namespace MyPuckMod
 
         private static PlayerInput LocalInput()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             var lp = pm != null ? pm.GetLocalPlayer() : null;
             return lp != null ? lp.PlayerInput : null;
         }

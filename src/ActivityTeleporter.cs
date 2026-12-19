@@ -17,6 +17,8 @@ namespace MyPuckMod
         TargetPractice,
         Minigames,
         Cave,
+        Restaurant,
+        Cabins,
     }
 
     /// <summary>
@@ -68,6 +70,8 @@ namespace MyPuckMod
             { ActivityKind.TargetPractice, new[] { ActivityTeleports.TargetPractice_Body } },
             { ActivityKind.Minigames,      new[] { ActivityTeleports.Minigames_Body } },
             { ActivityKind.Cave,           new[] { ActivityTeleports.Cave_Body } },
+            { ActivityKind.Restaurant,     new[] { ActivityTeleports.Restaurant_Body } },
+            { ActivityKind.Cabins,         new[] { ActivityTeleports.Cabins_Body } },
         };
 
         /// <summary>
@@ -99,7 +103,7 @@ namespace MyPuckMod
         // doesn't spawn fully inside another player.
         private static Vector3 PickAvailableSlot(Vector3[] slots, ulong callerId)
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return slots[0];
 
             foreach (var slot in slots)
@@ -131,7 +135,7 @@ namespace MyPuckMod
             return slots[0] + offset;
         }
 
-        private static bool IsSlotOccupied(Vector3 slot, ulong callerId, PlayerManager pm)
+        private static bool IsSlotOccupied(Vector3 slot, ulong callerId, GameApi.PlayerDirectory pm)
         {
             foreach (var p in pm.GetPlayers())
             {
@@ -154,26 +158,7 @@ namespace MyPuckMod
             if (player.PlayerBody == null) return;
             Quaternion rot = player.PlayerBody.transform.rotation;
             Vector3 lifted = pos + Vector3.up * 1f;
-            try
-            {
-                var mi = player.PlayerBody.GetType().GetMethod(
-                    "Server_Teleport",
-                    new[] { typeof(Vector3), typeof(Quaternion) });
-                if (mi != null)
-                {
-                    mi.Invoke(player.PlayerBody, new object[] { lifted, rot });
-                    return;
-                }
-            }
-            catch { }
-
-            var rb = player.PlayerBody.GetComponent<Rigidbody>();
-            if (rb != null)
-            {
-                rb.position = lifted;
-                rb.linearVelocity  = Vector3.zero;
-                rb.angularVelocity = Vector3.zero;
-            }
+            GameApi.TeleportPlayerBody(player.PlayerBody, lifted, rot);
         }
     }
 }

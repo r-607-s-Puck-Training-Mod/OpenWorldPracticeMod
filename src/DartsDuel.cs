@@ -118,6 +118,8 @@ namespace MyPuckMod
         // HUD during the results linger so every viewer gets a correct
         // WIN/LOST line.
         private static int _winnerIdx;
+        // Darts MMR only moves on a full 4-player 501 Bust game.
+        private static bool _bustMmrEligible;
 
         // Per-hit HUD flash bookkeeping.
         private static ulong _lastScorerId;
@@ -412,7 +414,7 @@ namespace MyPuckMod
 
             // Team validation — chat-challenge path requires Blue + Red.
             // Lobby-launched 1v1 goes through LaunchMulti and skips this.
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             Player pA = pm?.GetPlayerByClientId(_pendingChallengerId);
             Player pB = pm?.GetPlayerByClientId(_pendingOpponentId);
             if (pA == null || pB == null)
@@ -508,6 +510,11 @@ namespace MyPuckMod
                     Remaining = startScore,
                 });
             }
+
+            var ids = new List<ulong>(participants.Count);
+            foreach (var p in participants) ids.Add(p.id);
+            PlayerRecords.CacheIdentities(ids);
+            _bustMmrEligible = mode == DartsGameMode.Bust && _players.Count == 4;
 
             // 501 modes always throw 3 per turn; High Score uses the
             // host-picked count, clamped to a sane range.
@@ -783,7 +790,7 @@ namespace MyPuckMod
             // anti-cheese that replaces the puck-player collision lock
             // for darts; the last-touch-in-queue gate still applies on
             // top of it via DartBoardSticker for the chase-and-tap case.
-            var spm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var spm = GameApi.Players;
             var throwerPlayer = spm != null ? spm.GetPlayerByClientId(throwerId) : null;
             var throwPuck = throwerPlayer != null ? PerPlayerConfigManager.TryGetPuck(throwerPlayer) : null;
             if (!ShotDetector.IsValidAttempt(throwPuck))
@@ -1064,7 +1071,7 @@ namespace MyPuckMod
             var board = PuckAttackBehaviour.DartBoardServerObj;
             if (board == null) return;
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             var player = pm.GetPlayerByClientId(current.ClientId);
             if (player == null) return;
@@ -1124,7 +1131,7 @@ namespace MyPuckMod
         /// </summary>
         private static void TickShotDetection()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             foreach (var entry in _players)
             {
@@ -1155,7 +1162,7 @@ namespace MyPuckMod
         // trip the timer.
         private static bool AllParticipantsOutOfArea()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return false;
             int resolvable = 0;
             foreach (var e in _players)
@@ -1189,7 +1196,7 @@ namespace MyPuckMod
 
         private static void TeleportParticipants(bool useTeamSpots)
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
 
             // Team-spot mode (1v1 chat path): Blue → A, Red → B.  Falls
@@ -1278,27 +1285,7 @@ namespace MyPuckMod
             if (player == null || player.PlayerBody == null) return;
             Quaternion yOnly = Quaternion.Euler(0f, rot.eulerAngles.y, 0f);
             Vector3 lifted   = pos + Vector3.up * 1f;
-            try
-            {
-                var mi = player.PlayerBody.GetType().GetMethod(
-                    "Server_Teleport",
-                    new[] { typeof(Vector3), typeof(Quaternion) });
-                if (mi != null)
-                {
-                    mi.Invoke(player.PlayerBody, new object[] { lifted, yOnly });
-                    return;
-                }
-            }
-            catch { }
-
-            Rigidbody rb = player.PlayerBody.GetComponent<Rigidbody>();
-            if (rb != null)
-            {
-                rb.position = lifted;
-                rb.rotation = yOnly;
-                rb.linearVelocity  = Vector3.zero;
-                rb.angularVelocity = Vector3.zero;
-            }
+            GameApi.TeleportPlayerBody(player.PlayerBody, lifted, yOnly);
         }
 
         // ── End of duel ────────────────────────────────────────────────
@@ -1320,6 +1307,31 @@ namespace MyPuckMod
             // loudly in dedicated-server logs.
             try { Net.PlayerRecords.UpdateDartsCheckout(winner.ClientId, _mode, winner.DartsThrown); }
             catch (System.Exception ex) { Debug.LogError("[OWP] PlayerRecords.UpdateDartsCheckout failed — PB not persisted: " + ex); }
+
+            // MMR placements: the winner first, then everyone else by points
+            // left (fewer is better; equal remaining ties).
+            if (_bustMmrEligible && _players.Count == 4)
+            {
+                var placements = new List<ulong[]> { new[] { winner.ClientId } };
+                var rest = new List<Entry>();
+                foreach (var e in _players) if (e.ClientId != winner.ClientId) rest.Add(e);
+                rest.Sort((a, b) => a.Remaining.CompareTo(b.Remaining));
+                var group = new List<ulong>();
+                int groupRemaining = int.MinValue;
+                foreach (var e in rest)
+                {
+                    if (group.Count > 0 && e.Remaining != groupRemaining)
+                    {
+                        placements.Add(group.ToArray());
+                        group.Clear();
+                    }
+                    group.Add(e.ClientId);
+                    groupRemaining = e.Remaining;
+                }
+                if (group.Count > 0) placements.Add(group.ToArray());
+                foreach (string line in PlayerRecords.ApplyMmrPlacements(MmrCategory.DartsBust, placements))
+                    Announce(line);
+            }
 
             _state         = State.Ending;
             _resultsEndAbs = Time.time + ResultsLingerSec;
@@ -1555,6 +1567,12 @@ namespace MyPuckMod
         private static void Reset()
         {
             bool wasActive = _state == State.Active || _state == State.Ending;
+            // A High Score game that ran to completion counts for Pucklympics.
+            if (_state == State.Ending && _mode == DartsGameMode.HighScore)
+            {
+                foreach (var e in _players)
+                    Pucklympics.RecordEventResult(MyPuckMod.Lobby.LobbyKind.DartsDuel, e.ClientId, e.Remaining);
+            }
             _state                   = State.Idle;
             _mode                    = DartsGameMode.Bust;   // default for the next duel's chat-command path
             _throwsPerTurn           = ThrowsPerTurn;        // default until the next duel sets it
@@ -1563,6 +1581,7 @@ namespace MyPuckMod
             _throwsRemainingThisTurn = 0;
             _startOfTurnRemaining    = 0;
             _winnerIdx               = -1;
+            _bustMmrEligible         = false;
             _pendingChallengerId     = 0; _pendingChallengerName = null;
             _pendingOpponentId       = 0; _pendingOpponentName   = null;
             _lastScorerId            = 0;

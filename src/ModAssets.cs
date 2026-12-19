@@ -1,22 +1,24 @@
+using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 
 namespace MyPuckMod
 {
     /// <summary>
-    /// Resolves a shipped media asset (png / mp4 / …) to a full path on disk.
+    /// Resolves a shipped asset (AssetBundle / png / mp4 / …) to a full path on disk.
     ///
-    /// The build's PostBuild copies images and video into an <c>assets/</c>
-    /// subfolder next to the DLL, so that's the preferred location.  Older /
-    /// published layouts kept the files flat next to the DLL (or under a
-    /// <c>Windows/</c> · <c>Linux/</c> subdir some packaging tools use) — still
-    /// probed as fallbacks so a workshop copy that hasn't been re-deployed in
-    /// the new layout keeps working.
+    /// Since B1692 Puck loads a plugin's DLL from a per-build content folder:
+    /// <c>Plugins\OpenWorldPracticeMod\B1692\OpenWorldPracticeMod.dll</c> (the highest
+    /// <c>B&lt;n&gt;</c> folder not newer than the running game; see BasePlugin.ResolveContent).
+    /// The DLL is version-specific but the assets are not, so they ship once in
+    /// <c>assets\</c> at the mod ROOT, one level above the version folder.
     ///
-    /// The AssetBundle (<c>puckobjects</c>) now ships in <c>assets/</c> too,
-    /// but it keeps its own resolver in <c>PuckAttackBehaviour.Bundle</c>
-    /// (same assets/ → flat → Windows/ → Linux/ order, plus per-candidate
-    /// diagnostics) rather than calling through here.
+    /// Search order, first hit wins:
+    ///   1. the DLL's own folder — lets a version folder override an asset;
+    ///   2. the mod root — the parent of a <c>B&lt;n&gt;</c> version folder.
+    /// In each: <c>assets\</c> first, then flat, then <c>Windows\</c> · <c>Linux\</c>
+    /// (older published layouts some packaging tools still produce).
     /// </summary>
     internal static class ModAssets
     {
@@ -31,25 +33,58 @@ namespace MyPuckMod
         }
 
         /// <summary>
-        /// First existing path for <paramref name="fileName"/>, checking the
-        /// <c>assets/</c> subfolder first, then the flat DLL dir, then
-        /// <c>Windows/</c> · <c>Linux/</c> subdirs.  Null if none exist (or the
-        /// DLL dir couldn't be resolved).
+        /// The mod's root folder: the parent of the DLL's folder when that folder is a
+        /// <c>B&lt;n&gt;</c> build folder, otherwise the DLL's folder itself.
+        /// </summary>
+        public static string ModRootDir
+        {
+            get
+            {
+                string dir = ModDir;
+                if (string.IsNullOrEmpty(dir)) return null;
+                if (!IsBuildFolderName(Path.GetFileName(dir))) return dir;
+                try { return Path.GetDirectoryName(dir) ?? dir; }
+                catch { return dir; }
+            }
+        }
+
+        /// <summary>Same rule as BasePlugin.ParseVersionDirectoryPath: "B" + a ushort.</summary>
+        private static bool IsBuildFolderName(string name)
+        {
+            return !string.IsNullOrEmpty(name)
+                && name.Length > 1
+                && (name[0] == 'B' || name[0] == 'b')
+                && ushort.TryParse(name.Substring(1), out _);
+        }
+
+        /// <summary>Every candidate path for <paramref name="fileName"/>, in search order.</summary>
+        public static List<string> Candidates(string fileName)
+        {
+            var result = new List<string>();
+            string modDir = ModDir;
+            string rootDir = ModRootDir;
+            var dirs = new List<string>();
+            if (!string.IsNullOrEmpty(modDir)) dirs.Add(modDir);
+            if (!string.IsNullOrEmpty(rootDir) && !string.Equals(rootDir, modDir, StringComparison.OrdinalIgnoreCase))
+                dirs.Add(rootDir);
+
+            foreach (var dir in dirs)
+            {
+                result.Add(Path.Combine(dir, "assets", fileName));
+                result.Add(Path.Combine(dir, fileName));
+                result.Add(Path.Combine(dir, "Windows", fileName));
+                result.Add(Path.Combine(dir, "Linux",   fileName));
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// First existing path for <paramref name="fileName"/> (see the class summary for
+        /// the order).  Null if none exist or the DLL folder couldn't be resolved.
         /// </summary>
         public static string ResolvePath(string fileName)
         {
-            string modPath = ModDir;
-            if (string.IsNullOrEmpty(modPath)) return null;
-
-            string[] candidates =
-            {
-                Path.Combine(modPath, "assets", fileName),
-                Path.Combine(modPath, fileName),
-                Path.Combine(modPath, "Windows", fileName),
-                Path.Combine(modPath, "Linux",   fileName),
-            };
-
-            foreach (var p in candidates)
+            foreach (var p in Candidates(fileName))
             {
                 try { if (File.Exists(p)) return p; }
                 catch { /* unreadable candidate — try the next */ }

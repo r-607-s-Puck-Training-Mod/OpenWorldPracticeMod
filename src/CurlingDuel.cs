@@ -244,6 +244,8 @@ namespace MyPuckMod
         /// scoring formulas.
         private enum Format { Solo, FFA, Duel, Teams }
         private static Format _format = Format.Solo;
+        // Curling MMR only moves on a full 4-player (2v2) game.
+        private static bool _curlingMmrEligible;
 
         private class Entry
         {
@@ -441,7 +443,7 @@ namespace MyPuckMod
 
             _players.Clear();
             _memberOrder.Clear();
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             int idx = 0;
             foreach (var id in participantIds)
             {
@@ -456,7 +458,7 @@ namespace MyPuckMod
                 _players[id] = new Entry
                 {
                     ClientId = id,
-                    Name = p.Username != null ? p.Username.Value.ToString() : "Player",
+                    Name = p.Username != null ? p.Username.ToString() : "Player",
                     // Team-A vs Team-B assignment snapshot — first two
                     // join → Team A (0), next two → Team B (1).  Snapshot
                     // here so a member re-ordering can't shuffle teams
@@ -472,6 +474,8 @@ namespace MyPuckMod
                 Debug.LogWarning("[OWP] CurlingDuel.Start aborted — no resolvable players.");
                 return;
             }
+            PlayerRecords.CacheIdentities(_players.Keys);
+            _curlingMmrEligible = _players.Count == 4;
 
             // Pick the round format from participant count.
             switch (_players.Count)
@@ -1096,7 +1100,7 @@ namespace MyPuckMod
         /// </summary>
         private static void EmitFailPop(ulong throwerId)
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             Player p = pm != null ? pm.GetPlayerByClientId(throwerId) : null;
             Vector3 pos = (p != null && p.PlayerBody != null)
                 ? p.PlayerBody.transform.position : Vector3.zero;
@@ -1275,7 +1279,7 @@ namespace MyPuckMod
                 return;
             }
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             Player p = pm?.GetPlayerByClientId(activeId);
             if (p == null) return;
 
@@ -1287,9 +1291,9 @@ namespace MyPuckMod
             // is outside the curling queue (see ResolveStoneSpawnPos).
             Vector3 spawnPos = ResolveStoneSpawnPos(p, activeId);
 
-            var pkm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pkm = GameApi.Find<PuckManager>();
             if (pkm == null) return;
-            Puck stone = pkm.Server_SpawnPuck(spawnPos, Quaternion.identity, false);
+            Puck stone = GameApi.SpawnPuck(spawnPos, Quaternion.identity, false);
             if (stone == null) return;
 
             if (stone.Rigidbody != null)
@@ -1399,7 +1403,7 @@ namespace MyPuckMod
 
         private static void TeleportParticipants()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             for (int i = 0; i < _memberOrder.Count; i++)
             {
@@ -1497,22 +1501,7 @@ namespace MyPuckMod
             Quaternion rot = toHouse.sqrMagnitude > 1e-4f
                 ? Quaternion.LookRotation(toHouse.normalized)
                 : Quaternion.identity;
-            try
-            {
-                var mi = player.PlayerBody.GetType().GetMethod(
-                    "Server_Teleport",
-                    new[] { typeof(Vector3), typeof(Quaternion) });
-                if (mi != null) { mi.Invoke(player.PlayerBody, new object[] { lifted, rot }); return; }
-            }
-            catch { }
-            var rb = player.PlayerBody.GetComponent<Rigidbody>();
-            if (rb != null)
-            {
-                rb.position = lifted;
-                rb.rotation = rot;
-                rb.linearVelocity = Vector3.zero;
-                rb.angularVelocity = Vector3.zero;
-            }
+            GameApi.TeleportPlayerBody(player.PlayerBody, lifted, rot);
         }
 
         // ── Internals: vanilla team reassignment ────────────────────────
@@ -1528,7 +1517,7 @@ namespace MyPuckMod
         /// </summary>
         private static void AssignVanillaTeamsForCurling()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             for (int i = 0; i < _memberOrder.Count; i++)
             {
@@ -1736,7 +1725,7 @@ namespace MyPuckMod
             Vector3 forward = vel / speed;
             Vector3 stonePos = rb.position;
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
 
             float bestCos = Mathf.Cos(SweepConeAngleDeg * Mathf.Deg2Rad);
@@ -2040,6 +2029,28 @@ namespace MyPuckMod
                 else
                     Announce("Curling FINAL: " + (blue > red ? "BLUE" : "RED") + " wins "
                              + Mathf.Max(blue, red) + "–" + Mathf.Min(blue, red) + ".");
+
+                if (_curlingMmrEligible && _players.Count == 4)
+                {
+                    var placements = new List<ulong[]>();
+                    if (blue == red)
+                    {
+                        var all = new List<ulong>(_players.Keys);
+                        placements.Add(all.ToArray());
+                    }
+                    else
+                    {
+                        int winningTeam = blue > red ? 0 : 1;
+                        var winners = new List<ulong>(2);
+                        var losers  = new List<ulong>(2);
+                        foreach (var e in _players.Values)
+                            (e.Team == winningTeam ? winners : losers).Add(e.ClientId);
+                        placements.Add(winners.ToArray());
+                        placements.Add(losers.ToArray());
+                    }
+                    foreach (string line in PlayerRecords.ApplyMmrPlacements(MmrCategory.Curling, placements))
+                        Announce(line);
+                }
             }
             else
             {
@@ -2214,6 +2225,13 @@ namespace MyPuckMod
         {
             if (_state == GlobalState.Idle) return;
 
+            // Natural completion → report to Pucklympics (cancels skip this).
+            if (_state == GlobalState.Ending)
+            {
+                foreach (var e in _players.Values)
+                    Pucklympics.RecordEventResult(LobbyKind.CurlingDuel, e.ClientId, e.CumulativeScore);
+            }
+
             // Cleanup all stones spawned this round.  Skip nulls /
             // !IsSpawned — other systems can destroy them mid-round.
             CleanupRoundPucks();
@@ -2252,6 +2270,7 @@ namespace MyPuckMod
             var participantIds = new List<ulong>(_players.Count);
             foreach (var entry in _players.Values) participantIds.Add(entry.ClientId);
             _players.Clear();
+            _curlingMmrEligible = false;
 
             // Restore each participant's normal puck — we cleared it
             // out on Start so curling stones were the only pucks in
@@ -2260,7 +2279,7 @@ namespace MyPuckMod
             // round end and continued open-world play).  EnsurePuckFor
             // is idempotent so a player who reconnected mid-round and
             // got a fresh puck via OnPlayerBodySpawned is unaffected.
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm != null)
             {
                 foreach (var id in participantIds)
@@ -2324,8 +2343,8 @@ namespace MyPuckMod
         {
             try
             {
-                var pm = MonoBehaviourSingleton<PuckManager>.Instance;
-                if (pm != null) { pm.Server_DespawnPuck(puck); return; }
+                var pm = GameApi.Find<PuckManager>();
+                if (pm != null) { GameApi.DespawnPuck(puck); return; }
             }
             catch { }
             try
@@ -2391,7 +2410,7 @@ namespace MyPuckMod
 
         private static bool AllParticipantsOutOfArea()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return false;
             int resolvable = 0;
             foreach (var entry in _players.Values)
@@ -2462,7 +2481,7 @@ namespace MyPuckMod
                     // replication timing on the team flip.
                     return entry.Team == 0 ? 1 : 2;
                 }
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 var p  = pm != null ? pm.GetPlayerByClientId(clientId) : null;
                 if (p == null) return 0;
                 switch (p.Team)
@@ -2729,10 +2748,10 @@ namespace MyPuckMod
         private static string ResolveName(ulong clientId)
         {
             if (_players.TryGetValue(clientId, out var e)) return e.Name;
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             var p = pm?.GetPlayerByClientId(clientId);
             if (p == null || p.Username == null) return "Player";
-            return p.Username.Value.ToString();
+            return p.Username.ToString();
         }
     }
 }

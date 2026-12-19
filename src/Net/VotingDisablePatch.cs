@@ -12,11 +12,10 @@ namespace MyPuckMod.Net
     /// <c>/vs</c> or <c>/vw</c>.  Kick / forfeit votes are intentionally left
     /// alone — they're moderation tools, not game-start paths.
     ///
-    /// Targets <c>VoteManager.Server_AddVote</c> (Puck b897 vote rewrite — the
-    /// previous <c>Server_CreateVote(VoteType, …)</c> entry point and the
-    /// <c>VoteType</c> enum were removed).  Vote types are now identified by
-    /// string name; the stock vote names <c>"start"</c> and <c>"warmup"</c>
-    /// are the ones we block here.
+    /// Targets <c>VoteManager.Server_StartVote(Player, VoteProposal)</c> (B1692;
+    /// earlier builds used Server_AddVote / Server_CreateVote).  Votes are
+    /// identified by <c>VoteProposal.Name</c>; the stock names <c>"start"</c> and
+    /// <c>"warmup"</c> are the ones we block here.
     ///
     /// Always-on (no config flag) and gated through ModPresence like the rest
     /// of this mod's patches, so vanilla servers are untouched.
@@ -37,10 +36,10 @@ namespace MyPuckMod.Net
                 if (_harmony == null)
                     _harmony = new Harmony(HARMONY_ID);
 
-                var target = AccessTools.Method(typeof(VoteManager), "Server_AddVote");
+                var target = AccessTools.Method(typeof(VoteManager), "Server_StartVote");
                 if (target == null)
                 {
-                    Debug.LogWarning("[OWP] VotingDisablePatch: VoteManager.Server_AddVote not found — /vs and /vw will still work.");
+                    Debug.LogWarning("[OWP] VotingDisablePatch: VoteManager.Server_StartVote not found — /vs and /vw will still work.");
                     return;
                 }
 
@@ -67,47 +66,39 @@ namespace MyPuckMod.Net
             _patched = false;
         }
 
-        // Harmony prefix.  Returning false skips the original so the vote is
-        // never created.  Returning true lets it through (kick / forfeit /
-        // anything not in our blocklist).
-        //
-        // Param names match the upstream Server_AddVote signature so Harmony
-        // binds them by name even if the parameter order shifts in a future
-        // build:
-        //   Server_AddVote(string name, string title, string description,
-        //                  PlayerTeam[] teams, float timeout, string steamId,
-        //                  int requiredVotes, object data = null)
+        // Harmony prefix on
+        //   VoteCastResult VoteManager.Server_StartVote(Player initiator, VoteProposal proposal)
+        // (B1692; the vote's name now rides on the VoteProposal record).
+        // Returning false skips the original so the vote is never created; we
+        // report VoteCastResult.Cast, the one result BaseGameMode.SendVoteCastError
+        // stays silent for, so the player sees only our explanation below.
+        // Returning true lets it through (kick / forfeit / anything not in our
+        // blocklist).
         // ReSharper disable once UnusedMember.Global
-        public static bool SkipPrefix(string name, string steamId)
+        public static bool SkipPrefix(Player initiator, VoteProposal proposal, ref VoteCastResult __result)
         {
             try
             {
                 if (NetworkManager.Singleton == null || !NetworkManager.Singleton.IsServer)
                     return true;
 
-                // Vote names are case-sensitive in the new API and the stock
-                // ones are lowercase ("start", "warmup", "kick", "forfeit").
-                // Compare case-insensitively for robustness against any
-                // future mixed-case caller.
+                // Stock names are lowercase ("start", "warmup", "kick",
+                // "forfeit"); compare case-insensitively for robustness.
+                string name = proposal.Name;
                 if (!string.Equals(name, "start",  StringComparison.OrdinalIgnoreCase)
                  && !string.Equals(name, "warmup", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
 
-                // Resolve the requester (so we can DM them a status line back).
-                // steamId can be missing for system-triggered votes; in that
-                // case we skip the chat ping and just silently block.
+                __result = VoteCastResult.Cast;
+
+                // DM the requester a status line back.
                 ulong clientId = 0UL;
                 try
                 {
-                    if (!string.IsNullOrEmpty(steamId))
-                    {
-                        var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
-                        var p = pm != null ? pm.GetPlayerBySteamId(new FixedString32Bytes(steamId)) : null;
-                        if (p != null && p.NetworkObject != null)
-                            clientId = p.NetworkObject.OwnerClientId;
-                    }
+                    if (initiator != null && initiator.NetworkObject != null)
+                        clientId = initiator.NetworkObject.OwnerClientId;
                 }
                 catch { }
 
@@ -115,7 +106,7 @@ namespace MyPuckMod.Net
                 {
                     try
                     {
-                        var chat = NetworkBehaviourSingleton<ChatManager>.Instance;
+                        var chat = GameApi.Find<ChatManager>();
                         if (chat != null)
                         {
                             // Puck b897: Server_SendChatMessageToClients was renamed

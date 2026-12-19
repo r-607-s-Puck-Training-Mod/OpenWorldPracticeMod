@@ -205,7 +205,7 @@ namespace MyPuckMod.UI
         {
             try
             {
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 ulong selfId = ResolveLocalClientId();
                 if (pm == null || selfId == ulong.MaxValue) return false;
                 var p = pm.GetPlayerByClientId(selfId);

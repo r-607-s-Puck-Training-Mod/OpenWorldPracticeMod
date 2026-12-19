@@ -3,10 +3,29 @@
   <PropertyGroup>
     <TargetFramework>net4.8</TargetFramework>
     <AssemblyName>OpenWorldPracticeMod</AssemblyName>
+
+    <!-- Puck build this DLL targets.  Puck loads a plugin from
+         Plugins\<Mod>\B<build>\*.dll (the highest B<n> folder not newer than
+         the running game) and only treats it as compatible on an exact match,
+         so bump this together with libs\ on every game update. -->
+    <GameBuild>1692</GameBuild>
+
+    <!-- Compile against the game's own runtime assemblies (libs\mscorlib.dll,
+         System.dll, netstandard.dll, ...) instead of the .NET Framework 4.8
+         reference pack.  Unity 6000.6's mscorlib defines types such as
+         Queue<T> that the reference pack puts in System.dll, so mixing the two
+         makes those types ambiguous (CS0433). -->
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <NoStdLib>true</NoStdLib>
+    <NoCompilerStandardLib>true</NoCompilerStandardLib>
+    <!-- The game ships a few System.* assemblies at slightly different
+         versions from each other; that is the game's runtime, not ours to fix. -->
+    <MSBuildWarningsAsMessages>$(MSBuildWarningsAsMessages);MSB3277</MSBuildWarningsAsMessages>
   </PropertyGroup>
 
   <ItemGroup>
-    <Libs Include="libs\*.dll" Exclude="libs\System.*.dll" />
+    <!-- libs\ is a straight copy of Puck_Data\Managed\*.dll for $(GameBuild). -->
+    <Libs Include="libs\*.dll" />
 
     <Reference Include="@(Libs)">
       <HintPath>%(Libs.FullPath)</HintPath>
@@ -17,14 +36,15 @@
   <PropertyGroup>
     <buildDir>C:\Program Files (x86)\Steam\steamapps\common\Puck\Plugins\OpenWorldPracticeMod\</buildDir>
     <buildDir2>C:\Users\Amiki\OneDrive\Desktop\Desk\Development\OpenWorldPracticeMod\BuildOutput\OpenWorldPracticeMod\</buildDir2>
+    <!-- Per-build content folder the game loads the DLL from. -->
+    <versionDir>B$(GameBuild)\</versionDir>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- Everything the mod loads at runtime (AssetBundle + images + video)
-         ships in an assets/ subfolder next to the DLL.  Both the bundle loader
-         (PuckAttackBehaviour.Bundle) and ModAssets.ResolvePath check assets/
-         first, then flat / Windows / Linux for backward compat with older
-         deployments. -->
+         ships ONCE in assets\ at the mod root, shared by every B<n> folder.
+         ModAssets.ResolvePath checks the DLL's own folder first (so a version
+         folder can override an asset), then the mod root. -->
     <ModAssets Include="OpenworldAssets\puckobjects" />
     <ModAssets Include="OpenworldAssets\welcome.png" />
     <ModAssets Include="OpenworldAssets\MiniMap.png" />
@@ -36,26 +56,24 @@
   </ItemGroup>
 
   <Target Name="PostBuild" AfterTargets="Build">
-    <!-- MSBuild Copy creates the destination if it's a fresh path, but only
-         when the path ends with a trailing separator. buildDir2 was missing
-         that — the Copy task silently treated the leaf as a file name and
-         the folder never appeared.  Belt-and-braces: explicitly MakeDir
-         both destinations so a fresh clone of the repo doesn't need a
-         manual mkdir before the first build. -->
-    <MakeDir Directories="$(buildDir)" />
-    <MakeDir Directories="$(buildDir2)" />
-    <MakeDir Directories="$(buildDir)assets\" />
-    <MakeDir Directories="$(buildDir2)assets\" />
+    <!-- MSBuild Copy only creates a fresh destination when the path ends with a
+         separator, so make every folder explicitly. -->
+    <MakeDir Directories="$(buildDir)$(versionDir);$(buildDir)assets\" />
+    <MakeDir Directories="$(buildDir2)$(versionDir);$(buildDir2)assets\" />
     <MakeDir Directories="$(OutputPath)assets\" />
 
-    <!-- Steam Plugins folder: DLL flat next to the loader, all runtime assets
-         (bundle + media) under assets/. -->
-    <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir)" />
+    <!-- A DLL left flat in the mod root from the pre-B1692 layout is what the
+         game falls back to (and flags incompatible) when no B<n> folder fits. -->
+    <Delete Files="$(buildDir)$(AssemblyName).dll;$(buildDir2)$(AssemblyName).dll" />
+
+    <!-- Steam Plugins folder: Plugins\OpenWorldPracticeMod\B<build>\<dll>,
+         assets under Plugins\OpenWorldPracticeMod\assets\. -->
+    <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir)$(versionDir)" />
     <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(buildDir)assets" />
 
-    <!-- Repo-local mirror: same payload as Steam Plugins, useful for
-         packaging / committing a shipping copy alongside the source. -->
-    <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir2)" />
+    <!-- Repo-local mirror: same payload as Steam Plugins, for packaging /
+         committing a shipping copy alongside the source. -->
+    <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(buildDir2)$(versionDir)" />
     <Copy SourceFiles="@(ModAssets)" DestinationFolder="$(buildDir2)assets" />
 
     <!-- Project bin output: mirror under assets/ so a loader running from bin

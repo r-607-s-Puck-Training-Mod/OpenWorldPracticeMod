@@ -33,11 +33,13 @@ namespace MyPuckMod.Net
     {
         // PuckCollider InstanceID → owning Puck (for owner-lookup if we
         // ever change policy from stick-wielder to puck-owner).
-        private static readonly Dictionary<int, Puck> _puckColliders = new Dictionary<int, Puck>();
+        private static readonly Dictionary<EntityId, Puck> _puckColliders =
+            new Dictionary<EntityId, Puck>();
 
         // Stick collider (mesh blade / mesh shaft / mid-stick box) InstanceID
         // → owning Stick.  Used to find the wielder for preset lookup.
-        private static readonly Dictionary<int, Stick> _stickColliders = new Dictionary<int, Stick>();
+        private static readonly Dictionary<EntityId, Stick> _stickColliders =
+            new Dictionary<EntityId, Stick>();
 
         private static bool _subscribed;
 
@@ -62,10 +64,10 @@ namespace MyPuckMod.Net
         private static void RegisterExistingObjects()
         {
             int pucks = 0, sticks = 0;
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm != null)
             {
-                foreach (var puck in pm.GetPucks())
+                foreach (var puck in GameApi.GetPucks())
                 {
                     if (puck == null) continue;
                     RegisterPuckColliders(puck);
@@ -108,12 +110,12 @@ namespace MyPuckMod.Net
             if (sc != null)
             {
                 sc.hasModifiableContacts = true;
-                _puckColliders[sc.GetInstanceID()] = puck;
+                _puckColliders[sc.GetEntityId()] = puck;
             }
             if (ic != null)
             {
                 ic.hasModifiableContacts = true;
-                _puckColliders[ic.GetInstanceID()] = puck;
+                _puckColliders[ic.GetEntityId()] = puck;
             }
         }
 
@@ -123,7 +125,7 @@ namespace MyPuckMod.Net
             // Drop entries that point to this puck.  We iterate keys since
             // sc / ic colliders may already be destroyed by the time the
             // despawn event fires.
-            var stale = new List<int>();
+            var stale = new List<EntityId>();
             foreach (var kvp in _puckColliders)
                 if (kvp.Value == null || kvp.Value == puck) stale.Add(kvp.Key);
             foreach (var id in stale) _puckColliders.Remove(id);
@@ -148,14 +150,14 @@ namespace MyPuckMod.Net
             {
                 if (mc == null) continue;
                 mc.hasModifiableContacts = true;
-                _stickColliders[mc.GetInstanceID()] = stick;
+                _stickColliders[mc.GetEntityId()] = stick;
             }
         }
 
         public static void UnregisterStickColliders(Stick stick)
         {
             if (stick == null) return;
-            var stale = new List<int>();
+            var stale = new List<EntityId>();
             foreach (var kvp in _stickColliders)
                 if (kvp.Value == null || kvp.Value == stick) stale.Add(kvp.Key);
             foreach (var id in stale) _stickColliders.Remove(id);
@@ -176,10 +178,10 @@ namespace MyPuckMod.Net
             {
                 var pair = pairs[i];
 
-                bool aPuck  = _puckColliders.ContainsKey(pair.colliderInstanceID);
-                bool bPuck  = _puckColliders.ContainsKey(pair.otherColliderInstanceID);
-                bool aStick = _stickColliders.TryGetValue(pair.colliderInstanceID, out var stickA);
-                bool bStick = _stickColliders.TryGetValue(pair.otherColliderInstanceID, out var stickB);
+                bool aPuck  = _puckColliders.ContainsKey(pair.colliderEntityId);
+                bool bPuck  = _puckColliders.ContainsKey(pair.otherColliderEntityId);
+                bool aStick = _stickColliders.TryGetValue(pair.colliderEntityId, out var stickA);
+                bool bStick = _stickColliders.TryGetValue(pair.otherColliderEntityId, out var stickB);
 
                 // Only care about puck↔stick pairs.  Stick↔stick and
                 // puck↔puck pairs fall through with the default (1×) scale
@@ -196,7 +198,7 @@ namespace MyPuckMod.Net
                 // CurlingDuel released-stone rule) can read who-touched-
                 // me-where-when at scoring time.  Cheap: lazy GetComponent
                 // + four field writes per contact.
-                int  puckId = aPuck ? pair.colliderInstanceID : pair.otherColliderInstanceID;
+                EntityId puckId = aPuck ? pair.colliderEntityId : pair.otherColliderEntityId;
                 Puck puck   = _puckColliders.TryGetValue(puckId, out var pk) ? pk : null;
                 if (puck != null)
                 {

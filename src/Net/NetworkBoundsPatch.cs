@@ -1,147 +1,217 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection.Emit;
+using HarmonyLib;
 using UnityEngine;
 
 namespace MyPuckMod.Net
 {
     /// <summary>
-    /// Extends Puck's network position range so the open-world platform reaches arbitrary
-    /// distances from the rink without losing precision.
+    /// Re-bases synchronized-object positions around per-object chunk origins
+    /// before the signed-short compressor runs, then restores the world-space
+    /// offset after client decompression.
     ///
-    /// WHY THE OLD IMPLEMENTATION IS GONE
+    /// Encode: prefix on the <c>SynchronizedObjectData</c> constructor.
+    /// Decode: <see cref="DecodePosition"/> replaces the two client call sites
+    /// of <c>SynchronizedObjectData.GetPosition()</c>
+    /// (<c>SynchronizedObjectClientReceiver.BufferObjects</c> and
+    /// <c>ReceiveReliable</c>) through a transpiler.
     ///
-    /// This used to Harmony-prefix SynchronizedObjectManager.EncodeSynchronizedObject and
-    /// DecodeSynchronizedObjectData, returning false to replace vanilla's quantiser with a
-    /// chunked one (a per-object chunk offset applied either side of the 16-bit clamp).
-    /// B1231 DELETED BOTH METHODS. Verified with Cecil against the 898,560-byte Puck.dll:
-    /// neither name exists anywhere in the assembly. The entire chunk stack therefore had no
-    /// hook point left, and because AccessTools.Method simply returns null, it installed
-    /// nothing and said so only in a warning rather than failing loudly.
-    ///
-    /// WHAT REPLACES IT: WRAPPED POSITIONS
-    ///
-    /// Vanilla compresses each axis to an Int16 against a fixed window (X +/-25, Y/Z +/-50).
-    /// Rather than widening that window, which costs precision in linear proportion to how
-    /// far out you go, the position is WRAPPED into it:
-    ///
-    ///     local = world - round(world / P) * P        P = window WIDTH (X 50, Y/Z 100)
-    ///
-    /// local always lands inside the vanilla window, so it always quantises at the vanilla
-    /// step. The receiver recovers the true value with k = round((predicted - local) / P),
-    /// which is exact for as long as its predictor is within P/2. The predictor is the last
-    /// position it committed, refreshed by explicit seeds over a named message. A record is
-    /// flagged wrapped by bit 14 of ChangeMask, which vanilla cannot produce and which does
-    /// not change the record's serialized length.
-    ///
-    /// Net effect: vanilla 0.76 mm precision on X at ANY distance from the origin, where the
-    /// chunked scheme spent a byte per axis per object to achieve the same thing.
-    ///
-    /// This type stays as the facade so every existing call site keeps working, and
-    /// EnsurePatched / EnableOpenWorldPrecision / RestoreVanillaPrecision / Disable /
-    /// ChunksEnabled all still mean what they always meant.
-    ///
-    /// ON RANGE WIDENING: OpenWorld deliberately does not widen the wire window at all.
-    /// CompetitiveAdjustments keeps a widening path for its resized rinks, and consequently
-    /// has to keep both ends agreeing on which mode is live, which is an entire class of
-    /// desync bug. Here the window is always vanilla, so that disagreement cannot arise.
+    /// GetPosition itself must NOT be patched.  Harmony cannot detour an
+    /// instance method on a value type that returns a struct larger than a
+    /// machine word: the hidden return-buffer pointer and <c>this</c> end up
+    /// transposed, so the decoded Vector3 is written over the first 12 bytes
+    /// of the record (NetworkObjectId, ChangeMask, TickRateDivisor, X, Y, Z)
+    /// and the real return slot is never written.  The position then reads
+    /// exactly (0,0,0), and the overwritten ChangeMask loses
+    /// CHANGE_MASK_HIGH_PRECISION_ROTATION, so the rotation decodes as
+    /// DecompressQuaternion(0) = 180 degrees about X.  That was the "spawn
+    /// upside down with your head in the floor" bug on dedicated servers since
+    /// B1572.  Same diagnosis and fix as CompetitiveAdjustments 8c71307.
+    /// The constructor (void return) and the two call sites (instance methods
+    /// on a class, void return) are shapes Harmony detours correctly.
     /// </summary>
     public static class NetworkBoundsPatch
     {
-        /// <summary>True when wrapped positions are actually live on the wire.</summary>
-        public static bool ChunksEnabled => WrapSyncEncode.Armed;
+        public static bool ChunksEnabled => ChunkRegistry.ChunksActive;
+
+        private static Harmony _harmony;
+        private static bool _patched;
+
+
+        // ──────────────────────────────────────────────────────────────────
+        // Public API
+        // ──────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Set by EnableOpenWorldPrecision / RestoreVanillaPrecision: the "we are out in the
-        /// open world and need more than the vanilla box" signal. One of the conditions
-        /// WrapSyncEncode.Armed requires, so leaving the open world reverts the wire to plain
-        /// vanilla encoding without unpatching anything.
+        /// Install the shared encode/decode patches on both server and clients.
         /// </summary>
-        public static bool PrecisionWanted { get; private set; }
-
-        // Tracked SEPARATELY on purpose. These two halves install under different
-        // conditions and, on a listen host, at different times: decode can go in the moment
-        // the mod activates, but encode needs NetworkManager to already report IsServer.
-        // A single flag meant the first call latched "installed" off the decode result and
-        // the early return then guaranteed encode was never attempted again, so a host would
-        // quietly never wrap anything. Retrying the encode half costs one bool test.
-        private static bool _decodeInstalled;
-        private static bool _encodeInstalled;
-
-        /// <summary>
-        /// Install the hooks. Safe to call repeatedly and safe on both roles: decode is
-        /// resident on every peer and inert until a record arrives carrying the wrapped
-        /// marker, which vanilla cannot produce. Encode installs only where it can act.
-        /// </summary>
-        public static void EnsurePatched()
+        public static bool EnsurePatched()
         {
+            if (_patched) return true;
+
             try
             {
-                var nm = Unity.Netcode.NetworkManager.Singleton;
-                bool headless = Application.isBatchMode
-                                || SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null;
-                bool isServer = (nm != null && nm.IsServer) || headless;
+                if (_harmony == null)
+                    _harmony = new Harmony("openworldpractice.networkbounds");
 
-                bool first = !_decodeInstalled && !_encodeInstalled;
-
-                if (!_decodeInstalled)
-                    _decodeInstalled = WrapSyncDecode.Install();
-
-                // Retried until it takes. On a dedicated server headless is true from the
-                // start, but a listen host only becomes IsServer once it starts hosting,
-                // which can be after the mod activates.
-                if (isServer && !_encodeInstalled)
-                    _encodeInstalled = WrapSyncEncode.Install();
-
-                if (first || (isServer && _encodeInstalled))
+                var encode = AccessTools.Constructor(typeof(SynchronizedObjectData), new[]
                 {
-                    Debug.Log($"[OWP] NetworkBoundsPatch: wrapped positions "
-                              + $"(decode={_decodeInstalled} encode={_encodeInstalled} server={isServer}). "
-                              + $"Periods X={WrapSync.PeriodX} Y={WrapSync.PeriodY} Z={WrapSync.PeriodZ}, "
-                              + $"protocol fingerprint {WrapSyncSeed.Fingerprint():X8}.");
+                    typeof(ulong), typeof(Vector3), typeof(Quaternion), typeof(Vector3), typeof(Vector3)
+                });
+                var bufferObjects = AccessTools.Method(typeof(SynchronizedObjectClientReceiver), "BufferObjects");
+                var receiveReliable = AccessTools.Method(typeof(SynchronizedObjectClientReceiver), "ReceiveReliable");
+
+                if (encode == null || bufferObjects == null || receiveReliable == null)
+                {
+                    Debug.LogWarning("[OWP] Could not find the synchronized-object position codec — chunked sync disabled. "
+                                     + "ctor=" + (encode != null) + " BufferObjects=" + (bufferObjects != null)
+                                     + " ReceiveReliable=" + (receiveReliable != null));
+                    return false;
                 }
+
+                _decodeCallSitesRewritten = 0;
+                var callSites = new HarmonyMethod(typeof(NetworkBoundsPatch), nameof(DecodeCallSiteTranspiler));
+                _harmony.Patch(bufferObjects, transpiler: callSites);
+                _harmony.Patch(receiveReliable, transpiler: callSites);
+                if (_decodeCallSitesRewritten != 2)
+                {
+                    // Without both call sites the client would decode chunked
+                    // positions with no offset: refuse rather than half-work.
+                    Debug.LogWarning("[OWP] NetworkBoundsPatch rewrote " + _decodeCallSitesRewritten
+                                     + " of 2 GetPosition call sites — chunked sync disabled.");
+                    _harmony.UnpatchSelf();
+                    return false;
+                }
+
+                _harmony.Patch(encode,
+                    prefix: new HarmonyMethod(typeof(NetworkBoundsPatch), nameof(EncodePrefix)));
+
+                _patched = true;
+                Debug.Log("[OWP] NetworkBoundsPatch installed on the SynchronizedObjectData constructor (encode) "
+                          + "and the BufferObjects/ReceiveReliable GetPosition call sites (decode).");
+                return true;
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[OWP] NetworkBoundsPatch.EnsurePatched failed: " + ex.Message);
+                Debug.LogWarning("[OWP] Failed to apply network bounds patches: " + ex.Message);
+                try { _harmony?.UnpatchSelf(); } catch { }
+                return false;
             }
         }
 
-        /// <summary>Go wide: positions may now leave the vanilla box. Idempotent.</summary>
+        private static int _decodeCallSitesRewritten;
+
+        /// <summary>
+        /// Activate chunked sync mode and begin announcing per-object offsets.
+        /// </summary>
         public static void EnableOpenWorldPrecision()
         {
-            EnsurePatched();
-            if (PrecisionWanted) return;
-            PrecisionWanted = true;
-            Debug.Log("[OWP] Open-world position precision ACTIVE: positions are wrapped into the "
-                      + "vanilla wire window, so distance from the rink no longer costs precision.");
+            if (!EnsurePatched())
+            {
+                ChunkSyncServer.Disable();
+                ChunkSyncClient.Disable();
+                ChunkRegistry.ChunksActive = false;
+                Debug.LogWarning("[OWP] Open-world chunk sync remains disabled because the position codec patch could not be installed.");
+                return;
+            }
+
+            ChunkRegistry.ChunksActive = true;
+
+            ChunkSyncServer.Enable();
+            ChunkSyncClient.Enable();
+
+            Debug.Log("[OWP] Chunked network sync ACTIVE — synchronized-object positions use per-object offsets.");
+        }
+
+        /// <summary>Returns to vanilla position encoding when leaving the open world.</summary>
+        public static void RestoreVanillaPrecision()
+        {
+            ChunkSyncServer.Disable();
+            ChunkSyncClient.Disable();
+            ChunkRegistry.ChunksActive = false;
+            ChunkRegistry.Clear();
+            Debug.Log("[OWP] Network position offsets restored to vanilla.");
+        }
+
+        /// <summary>Full teardown — unpatches Harmony and clears all state.</summary>
+        public static void Disable()
+        {
+            ChunkSyncServer.Disable();
+            ChunkSyncClient.Disable();
+            ChunkRegistry.ChunksActive = false;
+            ChunkRegistry.Clear();
+
+            if (_harmony != null)
+            {
+                try { _harmony.UnpatchSelf(); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] UnpatchSelf failed: " + ex.Message); }
+                _harmony = null;
+            }
+
+            _patched = false;
+            Debug.Log("[OWP] NetworkBoundsPatch fully disabled.");
+        }
+
+        public static void EncodePrefix(ulong networkObjectId, ref Vector3 position)
+        {
+            if (!ChunkRegistry.ChunksActive || !NetworkRoles.IsServer)
+                return;
+
+            ushort id = (ushort)networkObjectId;
+            position.x -= ChunkRegistry.OffsetX(id, ChunkRegistry.CurrentEncodeTime);
+            position.z -= ChunkRegistry.OffsetZ(id, ChunkRegistry.CurrentEncodeTime);
         }
 
         /// <summary>
-        /// Back to plain vanilla encoding, used when leaving the open world. Anything outside
-        /// the vanilla box clamps again, which is correct: it is exactly what a peer without
-        /// this mod sees anyway.
+        /// Chunk-aware replacement for <c>SynchronizedObjectData.GetPosition()</c>
+        /// at the client call sites.  Takes the record by ref so the call
+        /// site's existing managed pointer is consumed directly: the
+        /// substitution is stack-neutral.
         /// </summary>
-        public static void RestoreVanillaPrecision()
+        public static Vector3 DecodePosition(ref SynchronizedObjectData data)
         {
-            if (!PrecisionWanted) return;
-            PrecisionWanted = false;
-            Debug.Log("[OWP] Open-world position precision restored to vanilla (absolute encoding).");
+            Vector3 position = data.GetPosition();
+            if (!ChunkRegistry.ChunksActive || NetworkRoles.IsServer)
+                return position;
+
+            ushort id = data.NetworkObjectId;
+            position.x += ChunkRegistry.OffsetX(id, ChunkRegistry.CurrentDecodeTime);
+            position.z += ChunkRegistry.OffsetZ(id, ChunkRegistry.CurrentDecodeTime);
+            return position;
         }
 
-        /// <summary>Full teardown. Idempotent.</summary>
-        public static void Disable()
+        /// <summary>
+        /// Redirects <c>call instance Vector3 SynchronizedObjectData::GetPosition()</c>
+        /// to <see cref="DecodePosition"/> in the caller.  Each patched method
+        /// has exactly one such call.
+        /// </summary>
+        public static IEnumerable<CodeInstruction> DecodeCallSiteTranspiler(IEnumerable<CodeInstruction> instructions)
         {
-            try
+            var codes = new List<CodeInstruction>(instructions);
+            var getPosition = AccessTools.Method(typeof(SynchronizedObjectData), "GetPosition");
+            var replacement = AccessTools.Method(typeof(NetworkBoundsPatch), nameof(DecodePosition));
+            int rewritten = 0;
+
+            if (getPosition != null && replacement != null)
             {
-                RestoreVanillaPrecision();
-                WrapSyncEncode.Uninstall();
-                _encodeInstalled = false;
-                _decodeInstalled = false;
-                Debug.Log("[OWP] NetworkBoundsPatch fully disabled.");
+                for (int i = 0; i < codes.Count; i++)
+                {
+                    if (codes[i].opcode != OpCodes.Call && codes[i].opcode != OpCodes.Callvirt) continue;
+                    if (!Equals(codes[i].operand, getPosition)) continue;
+
+                    codes[i] = new CodeInstruction(OpCodes.Call, replacement)
+                        .MoveLabelsFrom(codes[i]).MoveBlocksFrom(codes[i]);
+                    rewritten++;
+                }
             }
-            catch (Exception ex)
-            {
-                Debug.LogWarning("[OWP] NetworkBoundsPatch.Disable failed: " + ex.Message);
-            }
+
+            if (rewritten != 1)
+                Debug.LogWarning("[OWP] NetworkBoundsPatch call-site transpiler rewrote " + rewritten
+                                 + " GetPosition call(s), expected 1.");
+            else
+                _decodeCallSitesRewritten++;
+            return codes;
         }
     }
 }
