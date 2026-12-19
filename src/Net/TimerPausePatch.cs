@@ -58,7 +58,7 @@ namespace MyPuckMod.Net
                 {
                     if (NetworkManager.Singleton != null && NetworkManager.Singleton.IsServer)
                     {
-                        var gm = NetworkBehaviourSingleton<GameManager>.Instance;
+                        var gm = GameApi.Find<GameManager>();
                         if (gm != null) gm.Server_StopTicking();
                     }
                 }

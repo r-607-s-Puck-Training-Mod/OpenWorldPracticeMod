@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Netcode;
 using UnityEngine;
@@ -84,6 +85,7 @@ namespace MyPuckMod.Net
         // update or bulk snapshot).  Reliable; handled by ChunkSyncClient.
         // Routed here so all CMM handler registration lives in one place.
         private const string CMM_CHUNKS            = ChunkSyncServer.CmmName;
+
         // Server → single client: "you are (or are not) an admin on this
         // server".  Sent on connect right after Hello.  The client uses
         // this to decide whether admin-only commands are listed in the F1 UI.
@@ -144,6 +146,15 @@ namespace MyPuckMod.Net
         // the lobby side panel surface a "CANCEL RUNNING TRIAL" button
         // to anyone, not just participants.  Payload: single byte.
         private const string CMM_ACTIVE_ACTIVITY   = "OWPMOD/ActiveActivity";
+        // Server → all clients: Parkour racer roster (byte count + ulong
+        // clientIds) so every client can fade racers and stop collisions.
+        private const string CMM_PARKOUR_PARTICIPANTS = "OWPMOD/ParkourParticipants";
+        // Server → all clients: which League Race track (2-4) is showing,
+        // 0 = none.  Payload: single byte.
+        private const string CMM_LEAGUE_RACE_TRACK = "OWPMOD/LeagueRaceTrack";
+        // Server → one client: force (1) / release (0) the Vanilla preset
+        // override for a League Race.  Payload: single byte.
+        private const string CMM_LEAGUE_RACE_PRESET = "OWPMOD/LeagueRacePreset";
         // Server → all clients: rich per-running-activity detail for the
         // lobby panel's LIVE cards (participant names, mode byte, a short
         // standings line, elapsed seconds).  Broadcast on a ~1s cadence
@@ -163,6 +174,9 @@ namespace MyPuckMod.Net
         // line in the F1 tooltip stays current.  Payload: ushort length
         // + UTF-8 JSON bytes (LeaderboardSnapshot).
         private const string CMM_LEADERBOARD       = "OWPMOD/Leaderboard";
+        // Client → server: the owning player performed input. The server
+        // timestamps the event itself and applies the 15-minute idle limit.
+        private const string CMM_PLAYTIME_ACTIVITY = "OWPMOD/PlaytimeActivity";
         // Server → all clients: curling-stone visual (per-puck team
         // tint + scale).  CurlingDuel applies these server-side on
         // spawn but neither material.color nor transform.localScale
@@ -399,7 +413,7 @@ namespace MyPuckMod.Net
             // 2) Region code in the server name.  The name is null very early in
             //    boot — leave _offsetResolved false and retry until it lands.
             string name = null;
-            try { name = NetworkBehaviourSingleton<ServerManager>.Instance?.ServerConfig?.name; }
+            try { name = GameApi.Find<ServerManager>()?.ServerConfig?.name; }
             catch { }
             if (string.IsNullOrEmpty(name)) return;
 
@@ -577,6 +591,15 @@ namespace MyPuckMod.Net
         public static bool PendingClientEnter;
         public static bool PendingClientLeave;
 
+        // League Race track id received from the server; applied on the main
+        // thread by PuckAttackBehaviour.Update (ApplyPendingLeagueRaceTrack).
+        public static bool PendingLeagueRaceTrack;
+        public static byte PendingLeagueRaceNumber;
+        public static byte ActiveLeagueRaceNumber;
+
+        // Parkour rosters received from the server, drained on the main thread.
+        public static readonly Queue<ulong[]> PendingParkourParticipantsQueue = new Queue<ulong[]>();
+
         // Prop-spawn payloads received from CMM, drained on the main thread by
         // PuckAttackBehaviour.Update so we don't instantiate from a Netcode
         // callback (potentially off the main thread).  PendingPropClear is a
@@ -634,6 +657,10 @@ namespace MyPuckMod.Net
                 return;
             }
 
+            // Re-applies a free-blade player's widened clamp after a respawn hands
+            // out a fresh PlayerInput (server only; self-gates).
+            FreeBladeServer.TickReapply();
+
             var cmm = nm.CustomMessagingManager;
             if (cmm == null) return;
 
@@ -666,9 +693,13 @@ namespace MyPuckMod.Net
                     _cmm.RegisterNamedMessageHandler(CMM_LOBBY_ACTION,     OnLobbyActionMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_LOBBY_INVITE,     OnLobbyInviteMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_ACTIVE_ACTIVITY,  OnActiveActivityMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_PARKOUR_PARTICIPANTS, OnParkourParticipantsMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_LEAGUE_RACE_TRACK,  OnLeagueRaceTrackMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_LEAGUE_RACE_PRESET, OnLeagueRacePresetMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_RUNNING_ACTIVITY, OnRunningActivityMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PLAYER_RECORD,    OnPlayerRecordMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_LEADERBOARD,      OnLeaderboardMessage);
+                    _cmm.RegisterNamedMessageHandler(CMM_PLAYTIME_ACTIVITY, OnPlaytimeActivityMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_CURLING_STONE,    OnCurlingStoneMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_PUCK_LOCK,        OnPuckLockMessage);
                     _cmm.RegisterNamedMessageHandler(CMM_SERVER_TIME,      OnServerTimeMessage);
@@ -818,8 +849,13 @@ namespace MyPuckMod.Net
             _lastSeenLocalClientId = NO_LOCAL_CLIENT_ID;
             PendingClientEnter = false;
             PendingClientLeave = false;
+            PendingLeagueRaceTrack = false;
+            PendingLeagueRaceNumber = 0;
+            ActiveLeagueRaceNumber = 0;
             PendingConfigPresets.Clear();
             PendingTheatreSyncs.Clear();
+            PendingParkourParticipantsQueue.Clear();
+            ParkourMinigame.ResetClientVisuals();
             ServerOpenWorldActive = false;
             _showcaseEpochUnscaled = NO_SHOWCASE_EPOCH;
             _nextTheatreSyncBroadcast = 0f;
@@ -861,6 +897,12 @@ namespace MyPuckMod.Net
         /// </summary>
         public static void ResetClientLobbyAndActivityState()
         {
+            ActiveLeagueRaceNumber = 0;
+            PendingLeagueRaceNumber = 0;
+            PendingLeagueRaceTrack = false;
+            PendingParkourParticipantsQueue.Clear();
+            ParkourMinigame.ResetClientVisuals();
+            LeagueRaceTracks.ApplyActiveRace(0);
             if (ActiveActivityMask != ActiveActivityNone)
             {
                 ActiveActivityMask = ActiveActivityNone;
@@ -905,9 +947,13 @@ namespace MyPuckMod.Net
                 _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_ACTION);
                 _cmm.UnregisterNamedMessageHandler(CMM_LOBBY_INVITE);
                 _cmm.UnregisterNamedMessageHandler(CMM_ACTIVE_ACTIVITY);
+                _cmm.UnregisterNamedMessageHandler(CMM_PARKOUR_PARTICIPANTS);
+                _cmm.UnregisterNamedMessageHandler(CMM_LEAGUE_RACE_TRACK);
+                _cmm.UnregisterNamedMessageHandler(CMM_LEAGUE_RACE_PRESET);
                 _cmm.UnregisterNamedMessageHandler(CMM_RUNNING_ACTIVITY);
                 _cmm.UnregisterNamedMessageHandler(CMM_PLAYER_RECORD);
                 _cmm.UnregisterNamedMessageHandler(CMM_LEADERBOARD);
+                _cmm.UnregisterNamedMessageHandler(CMM_PLAYTIME_ACTIVITY);
                 _cmm.UnregisterNamedMessageHandler(CMM_SERVER_TIME);
             }
             catch { }
@@ -948,6 +994,10 @@ namespace MyPuckMod.Net
             // surviving player waiting for a vanished opponent's turn.
             if (nm.IsServer)
             {
+                try { FreeBladeServer.ForgetClient(clientId); } catch { }
+
+                try { PlayerRecords.OnClientDisconnected(clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.OnClientDisconnected failed: " + ex.Message); }
                 try { DartsDuel.OnClientDisconnect(clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] DartsDuel.OnClientDisconnect threw: " + ex.Message); }
                 try { TimeTrial.OnClientDisconnect(clientId); }
@@ -962,6 +1012,10 @@ namespace MyPuckMod.Net
                 // Player) and unplayable for everyone else.
                 try { CurlingDuel.OnClientDisconnect(clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] CurlingDuel.OnClientDisconnect threw: " + ex.Message); }
+                try { ParkourMinigame.OnClientDisconnect(clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] ParkourMinigame.OnClientDisconnect threw: " + ex.Message); }
+                try { PuckOff.OnClientDisconnect(clientId); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] PuckOff.OnClientDisconnect threw: " + ex.Message); }
                 try { MyPuckMod.Lobby.ActivityLobby.OnClientDisconnect(clientId); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] ActivityLobby.OnClientDisconnect threw: " + ex.Message); }
                 try { IdleSpawnPrompt.OnClientDisconnect(clientId); }
@@ -981,6 +1035,8 @@ namespace MyPuckMod.Net
         {
             var nm = NetworkManager.Singleton;
             if (nm == null || !nm.IsServer) return;
+            try { PlayerRecords.OnClientConnected(clientId); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.OnClientConnected failed: " + ex.Message); }
 
             // Always send Hello first — this is the signal pure clients use to
             // gate ModPresence.  Hosts skip self-send (no point) since the
@@ -1022,6 +1078,12 @@ namespace MyPuckMod.Net
             try { PlayerRecords.SyncToClientOnConnect(clientId); }
             catch (Exception ex) { Debug.LogWarning("[OWP] PlayerRecords.SyncToClientOnConnect failed: " + ex.Message); }
 
+            if (ParkourMinigame.IsActive)
+            {
+                try { SendParkourParticipantsToClient(clientId, ParkourMinigame.GetParticipantIds()); }
+                catch (Exception ex) { Debug.LogWarning("[OWP] Late-join Parkour roster send failed: " + ex.Message); }
+            }
+
             if (!ServerOpenWorldActive) return;
             // Host's own clientId doesn't need a CMM message — it already
             // spawned visuals locally when /openworld ran.
@@ -1029,6 +1091,7 @@ namespace MyPuckMod.Net
 
             SendEnterToClient(clientId);
             SendTheatreSyncToClient(clientId);
+            SendLeagueRaceTrackToClient(clientId);
 
             // Late-join: ship the current active-activity flag so a
             // joiner sees the "RUNNING — Cancel" row immediately,
@@ -1230,7 +1293,7 @@ namespace MyPuckMod.Net
                 return;
             }
             BroadcastConfigPreset(puckId, preset,
-                PerPlayerConfigManager.ResolvedPuckScale(ownerId, preset));
+                PerPlayerConfigManager.ResolvedPuckScaleVec(ownerId, preset));
         }
 
         // Sentinel for OwnerOfPuck "not found".  Distinct from
@@ -1238,7 +1301,7 @@ namespace MyPuckMod.Net
         // "the host owns this" from "no owner could be identified".
         private const ulong NOT_FOUND_OWNER = ulong.MaxValue;
 
-        private static void BroadcastConfigPreset(ushort puckId, ConfigPreset preset, float puckScale)
+        private static void BroadcastConfigPreset(ushort puckId, ConfigPreset preset, Vector3 puckScale)
         {
             if (!TryGetServerCmm(out var cmm, out var nm)) return;
             int remoteClients = nm.IsHost ? nm.ConnectedClientsIds.Count - 1 : nm.ConnectedClientsIds.Count;
@@ -1246,13 +1309,15 @@ namespace MyPuckMod.Net
 
             try
             {
-                // 2 (id) + 1 (preset byte) + 4 (puck scale) = 7 bytes.
-                var writer = new FastBufferWriter(16, Allocator.Temp, 32);
+                // 2 (id) + 1 (preset byte) + 12 (per-axis puck scale) = 15 bytes.
+                var writer = new FastBufferWriter(24, Allocator.Temp, 48);
                 try
                 {
                     writer.WriteValueSafe(puckId);
                     writer.WriteValueSafe((byte)preset);
-                    writer.WriteValueSafe(puckScale);
+                    writer.WriteValueSafe(puckScale.x);
+                    writer.WriteValueSafe(puckScale.y);
+                    writer.WriteValueSafe(puckScale.z);
                     cmm.SendNamedMessageToAll(CMM_CONFIG_PRESET, writer);
                 }
                 finally { writer.Dispose(); }
@@ -1277,15 +1342,17 @@ namespace MyPuckMod.Net
                 Debug.LogWarning("[OWP] SendConfigPresetToClient: owner not found for puckId=" + puckId + " — skipping.");
                 return;
             }
-            float puckScale = PerPlayerConfigManager.ResolvedPuckScale(ownerId, preset);
+            Vector3 puckScale = PerPlayerConfigManager.ResolvedPuckScaleVec(ownerId, preset);
             try
             {
-                var writer = new FastBufferWriter(16, Allocator.Temp, 32);
+                var writer = new FastBufferWriter(24, Allocator.Temp, 48);
                 try
                 {
                     writer.WriteValueSafe(puckId);
                     writer.WriteValueSafe((byte)preset);
-                    writer.WriteValueSafe(puckScale);
+                    writer.WriteValueSafe(puckScale.x);
+                    writer.WriteValueSafe(puckScale.y);
+                    writer.WriteValueSafe(puckScale.z);
                     cmm.SendNamedMessage(CMM_CONFIG_PRESET, clientId, writer);
                 }
                 finally { writer.Dispose(); }
@@ -1305,9 +1372,9 @@ namespace MyPuckMod.Net
         // custom values.
         private static ulong OwnerOfPuck(ushort puckId)
         {
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm == null) return NOT_FOUND_OWNER;
-            foreach (var puck in pm.GetPucks())
+            foreach (var puck in GameApi.GetPucks())
             {
                 if (puck == null) continue;
                 if ((ushort)puck.NetworkObjectId != puckId) continue;
@@ -2218,6 +2285,50 @@ namespace MyPuckMod.Net
             }
         }
 
+        /// <summary>Report an input event for the local player to the server.</summary>
+        public static void ReportLocalPlayerActivity()
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null) return;
+            if (nm.IsServer)
+            {
+                PlayerRecords.RecordPlayerInput(nm.LocalClientId);
+                return;
+            }
+            if (!nm.IsClient || !ModPresence.Active) return;
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+
+            try
+            {
+                var writer = new FastBufferWriter(1, Allocator.Temp, 1);
+                try
+                {
+                    writer.WriteValueSafe((byte)1);
+                    cmm.SendNamedMessage(CMM_PLAYTIME_ACTIVITY, NetworkManager.ServerClientId, writer);
+                }
+                finally { writer.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] ReportLocalPlayerActivity failed: " + ex.Message);
+            }
+        }
+
+        private static void OnPlaytimeActivityMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (!NetworkRoles.IsServer) return;
+            try
+            {
+                reader.ReadValueSafe(out byte version);
+                if (version == 1) PlayerRecords.RecordPlayerInput(senderId);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] OnPlaytimeActivityMessage decode failed: " + ex.Message);
+            }
+        }
+
         // ── Curling stone visual (server → all clients) ─────────────────
         // material.color + transform.localScale never replicate through
         // the Puck's NetworkObject sync, so dedicated-server clients
@@ -2793,13 +2904,15 @@ namespace MyPuckMod.Net
             {
                 reader.ReadValueSafe(out ushort puckId);
                 reader.ReadValueSafe(out byte presetByte);
-                reader.ReadValueSafe(out float puckScale);
+                reader.ReadValueSafe(out float sx);
+                reader.ReadValueSafe(out float sy);
+                reader.ReadValueSafe(out float sz);
                 // Drain on the main thread — Update calls PerPlayerConfigManager.ApplyClientConfigPreset.
                 PendingConfigPresets.Enqueue(new PendingConfigPreset
                 {
                     PuckId    = puckId,
                     Preset    = (ConfigPreset)presetByte,
-                    PuckScale = puckScale,
+                    PuckScale = new Vector3(sx, sy, sz),
                 });
             }
             catch (Exception ex)
@@ -2812,7 +2925,7 @@ namespace MyPuckMod.Net
         {
             public ushort       PuckId;
             public ConfigPreset Preset;
-            public float        PuckScale;
+            public Vector3      PuckScale;
         }
         public static readonly System.Collections.Generic.Queue<PendingConfigPreset> PendingConfigPresets
             = new System.Collections.Generic.Queue<PendingConfigPreset>();
@@ -3071,6 +3184,9 @@ namespace MyPuckMod.Net
             public int      ElapsedSec;    // seconds since the match went live
             public string   ScoreText;     // short standings line (may be empty)
             public string[] PlayerNames;   // participants
+            public ulong[]  PlayerIds;     // participant clientIds (Pucklympics only; empty otherwise)
+            public byte     PromptMode;    // Pucklympics TAB prompt (Pucklympics.Prompt*), 0 = hidden
+            public string   PromptText;    // Pucklympics TAB prompt text
             public ulong    HostId;        // launch host (drives the LIVE-card KICK button); NoHost if none
         }
         public static RunningActivitySnapshot[] RunningActivities
@@ -3390,6 +3506,13 @@ namespace MyPuckMod.Net
                 // Host (preserved from launch) or admin kicks targetId out of
                 // the running game they're in.
                 case 11: MyPuckMod.Lobby.ActivityLobby.KickFromRunningGame(senderId, targetId); break;
+                // Parkour racer who fell asks to go back to the start.
+                case 12: ParkourMinigame.Respawn(senderId); break;
+                // Pucklympics controls (host cancel / TAB prompt actions).
+                case 13: Pucklympics.Cancel(senderId); break;
+                case 14: Pucklympics.RequestSkip(senderId); break;
+                case 15: Pucklympics.VoteSkip(senderId); break;
+                case 16: Pucklympics.ReadyForNextEvent(senderId); break;
                 default:
                     Debug.LogWarning("[OWP] Unknown lobby action op: " + op);
                     break;
@@ -3470,6 +3593,174 @@ namespace MyPuckMod.Net
         public const byte ActiveActivityNone = 0;
         public static byte ActiveActivityMask = ActiveActivityNone;
         public static event System.Action OnActiveActivityChanged;
+
+        // ── Parkour roster ───────────────────────────────────────────
+
+        /// <summary>Server: tell every client who is racing Parkour (empty = race over).</summary>
+        public static void BroadcastParkourParticipants(IList<ulong> clientIds)
+        {
+            if (!NetworkRoles.IsServer) return;
+            var ids = clientIds != null ? new List<ulong>(clientIds) : new List<ulong>();
+            if (ids.Count > ParkourMinigame.MaxPlayers)
+            {
+                Debug.LogWarning("[OWP] Ignoring oversized Parkour participant roster.");
+                return;
+            }
+            ParkourMinigame.ApplyParticipantSnapshot(ids);
+            var nm = NetworkManager.Singleton;
+            if (nm == null || nm.ConnectedClientsIds == null) return;
+            foreach (ulong clientId in nm.ConnectedClientsIds)
+            {
+                if (nm.IsHost && clientId == nm.LocalClientId) continue;
+                SendParkourParticipantsToClient(clientId, ids);
+            }
+        }
+
+        private static void SendParkourParticipantsToClient(ulong clientId, IList<ulong> ids)
+        {
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+            int count = ids != null ? Math.Min(ids.Count, ParkourMinigame.MaxPlayers) : 0;
+            int size = 1 + count * sizeof(ulong);
+            try
+            {
+                using (var writer = new FastBufferWriter(size, Unity.Collections.Allocator.Temp, size))
+                {
+                    writer.WriteValueSafe((byte)count);
+                    for (int i = 0; i < count; i++) writer.WriteValueSafe(ids[i]);
+                    cmm.SendNamedMessage(CMM_PARKOUR_PARTICIPANTS, clientId, writer, NetworkDelivery.ReliableSequenced);
+                }
+            }
+            catch (Exception ex) { Debug.LogWarning("[OWP] SendParkourParticipantsToClient failed: " + ex.Message); }
+        }
+
+        private static void OnParkourParticipantsMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return;
+            try
+            {
+                reader.ReadValueSafe(out byte count);
+                if (count > ParkourMinigame.MaxPlayers)
+                {
+                    Debug.LogWarning("[OWP] Ignored oversized Parkour participant roster.");
+                    return;
+                }
+                var ids = new ulong[count];
+                for (int i = 0; i < count; i++) reader.ReadValueSafe(out ids[i]);
+                PendingParkourParticipantsQueue.Enqueue(ids);
+            }
+            catch (Exception ex) { Debug.LogWarning("[OWP] OnParkourParticipantsMessage decode failed: " + ex.Message); }
+        }
+
+        /// <summary>Main thread: apply Parkour rosters received from the server.</summary>
+        public static void DrainPendingParkourParticipants()
+        {
+            while (PendingParkourParticipantsQueue.Count > 0)
+                ParkourMinigame.ApplyParticipantSnapshot(PendingParkourParticipantsQueue.Dequeue());
+        }
+
+        // ── League Race track + preset override ──────────────────────
+
+        /// <summary>Server: show League Race track <paramref name="raceNumber"/> (2-4; 0 = none) everywhere.</summary>
+        public static void BroadcastLeagueRaceTrack(byte raceNumber)
+        {
+            if (!NetworkRoles.IsServer) return;
+            if (raceNumber > 4)
+            {
+                Debug.LogWarning("[OWP] Refused unsupported League Race track id " + raceNumber + ".");
+                return;
+            }
+            ActiveLeagueRaceNumber = raceNumber;
+            LeagueRaceTracks.ApplyActiveRace(raceNumber);
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsServer || nm.CustomMessagingManager == null) return;
+            foreach (ulong clientId in nm.ConnectedClientsIds)
+            {
+                if (nm.IsHost && clientId == nm.LocalClientId) continue;
+                SendLeagueRaceTrackToClient(clientId);
+            }
+        }
+
+        private static void SendLeagueRaceTrackToClient(ulong clientId)
+        {
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+            try
+            {
+                using (var writer = new FastBufferWriter(1, Unity.Collections.Allocator.Temp, 1))
+                {
+                    writer.WriteValueSafe(ActiveLeagueRaceNumber);
+                    cmm.SendNamedMessage(CMM_LEAGUE_RACE_TRACK, clientId, writer, NetworkDelivery.ReliableSequenced);
+                }
+            }
+            catch (Exception ex) { Debug.LogWarning("[OWP] SendLeagueRaceTrackToClient failed: " + ex.Message); }
+        }
+
+        private static void OnLeagueRaceTrackMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return;
+            try
+            {
+                reader.ReadValueSafe(out byte raceNumber);
+                if (raceNumber > 4)
+                {
+                    Debug.LogWarning("[OWP] Ignored invalid League Race track id " + raceNumber + ".");
+                    return;
+                }
+                PendingLeagueRaceNumber = raceNumber;
+                PendingLeagueRaceTrack = true;
+            }
+            catch (Exception ex) { Debug.LogWarning("[OWP] League Race track message decode failed: " + ex.Message); }
+        }
+
+        /// <summary>Main thread: show the League Race track the server last announced.</summary>
+        public static void ApplyPendingLeagueRaceTrack()
+        {
+            if (!PendingLeagueRaceTrack) return;
+            PendingLeagueRaceTrack = false;
+            ActiveLeagueRaceNumber = PendingLeagueRaceNumber;
+            LeagueRaceTracks.ApplyActiveRace(ActiveLeagueRaceNumber);
+        }
+
+        /// <summary>
+        /// Server: League Races run on the Vanilla preset.  Tell
+        /// <paramref name="clientId"/>'s UI to show (and not persist) Vanilla
+        /// while <paramref name="active"/>.
+        /// </summary>
+        public static void SetLeagueRacePresetOverrideForClient(ulong clientId, bool active)
+        {
+            if (!NetworkRoles.IsServer) return;
+            var nm = NetworkManager.Singleton;
+            if (nm != null && nm.IsHost && clientId == nm.LocalClientId)
+            {
+                MyPuckMod.UI.OWPKeybindManager.SetLeagueRacePresetOverride(active);
+                return;
+            }
+            if (!TryGetServerCmm(out var cmm, out _)) return;
+            try
+            {
+                using (var writer = new FastBufferWriter(1, Unity.Collections.Allocator.Temp))
+                {
+                    writer.WriteValueSafe((byte)(active ? 1 : 0));
+                    cmm.SendNamedMessage(CMM_LEAGUE_RACE_PRESET, clientId, writer, NetworkDelivery.ReliableSequenced);
+                }
+            }
+            catch (Exception ex) { Debug.LogWarning("[OWP] League Race preset override send failed: " + ex.Message); }
+        }
+
+        private static void OnLeagueRacePresetMessage(ulong senderId, FastBufferReader reader)
+        {
+            if (NetworkRoles.IsServer) return;
+            try
+            {
+                reader.ReadValueSafe(out byte flag);
+                if (flag > 1)
+                {
+                    Debug.LogWarning("[OWP] League Race preset override received invalid flag " + flag + ".");
+                    return;
+                }
+                MyPuckMod.UI.OWPKeybindManager.SetLeagueRacePresetOverride(flag != 0);
+            }
+            catch (Exception ex) { Debug.LogWarning("[OWP] League Race preset override decode failed: " + ex.Message); }
+        }
 
         public static byte ActivityBit(MyPuckMod.Lobby.LobbyKind kind) => (byte)(1 << (byte)kind);
         public static bool IsActivityActive(MyPuckMod.Lobby.LobbyKind kind)
@@ -3660,11 +3951,14 @@ namespace MyPuckMod.Net
         {
             using (var ms = new System.IO.MemoryStream())
             {
-                var rows = new System.Collections.Generic.List<RunningActivitySnapshot>(4);
+                var rows = new System.Collections.Generic.List<RunningActivitySnapshot>(7);
                 CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.DartsDuel,    rows);
                 CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.SkeeballDuel, rows);
                 CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.CurlingDuel,  rows);
                 CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.TimeTrial,    rows);
+                CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.Parkour,      rows);
+                CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.PuckOff,      rows);
+                CollectRunningSnapshot(MyPuckMod.Lobby.LobbyKind.Pucklympics,  rows);
 
                 ms.WriteByte((byte)Math.Min(rows.Count, 255));
                 foreach (var r in rows)
@@ -3679,6 +3973,11 @@ namespace MyPuckMod.Net
                     int nc = r.PlayerNames != null ? Math.Min(r.PlayerNames.Length, 255) : 0;
                     ms.WriteByte((byte)nc);
                     for (int i = 0; i < nc; i++) WriteShortString(ms, r.PlayerNames[i]);
+                    int ic = r.PlayerIds != null ? Math.Min(r.PlayerIds.Length, 255) : 0;
+                    ms.WriteByte((byte)ic);
+                    for (int i = 0; i < ic; i++) WriteUlong(ms, r.PlayerIds[i]);
+                    ms.WriteByte(r.PromptMode);
+                    WriteShortString(ms, r.PromptText);
                 }
                 return ms.ToArray();
             }
@@ -3694,6 +3993,7 @@ namespace MyPuckMod.Net
             {
                 bool got; byte mode = 0; int elapsed = 0;
                 System.Collections.Generic.List<string> names = null; string score = null;
+                ulong[] ids = null; byte promptMode = 0; string prompt = "";
                 switch (kind)
                 {
                     case MyPuckMod.Lobby.LobbyKind.DartsDuel:
@@ -3704,6 +4004,18 @@ namespace MyPuckMod.Net
                         got = CurlingDuel.TryGetRunningSnapshot(out mode, out elapsed, out names, out score); break;
                     case MyPuckMod.Lobby.LobbyKind.TimeTrial:
                         got = TimeTrial.TryGetRunningSnapshot(out mode, out elapsed, out names, out score); break;
+                    case MyPuckMod.Lobby.LobbyKind.Parkour:
+                        got = ParkourMinigame.TryGetRunningSnapshot(out mode, out elapsed, out names, out score); break;
+                    case MyPuckMod.Lobby.LobbyKind.PuckOff:
+                        got = PuckOff.TryGetRunningSnapshot(out mode, out elapsed, out names, out score); break;
+                    case MyPuckMod.Lobby.LobbyKind.Pucklympics:
+                        got = Pucklympics.TryGetRunningSnapshot(out mode, out elapsed, out names, out score);
+                        if (got)
+                        {
+                            ids = Pucklympics.GetParticipantIds();
+                            Pucklympics.GetPromptSnapshot(out promptMode, out prompt);
+                        }
+                        break;
                     default: got = false; break;
                 }
                 if (!got) return;
@@ -3714,6 +4026,9 @@ namespace MyPuckMod.Net
                     ElapsedSec  = elapsed,
                     ScoreText   = score ?? "",
                     PlayerNames = names != null ? names.ToArray() : System.Array.Empty<string>(),
+                    PlayerIds   = ids ?? System.Array.Empty<ulong>(),
+                    PromptMode  = promptMode,
+                    PromptText  = prompt ?? "",
                     HostId      = MyPuckMod.Lobby.ActivityLobby.GetRunningHost(kind),
                 });
             }
@@ -3770,6 +4085,13 @@ namespace MyPuckMod.Net
                         if (nc < 0) nc = 0;
                         snap.PlayerNames = new string[nc];
                         for (int j = 0; j < nc; j++) snap.PlayerNames[j] = ReadShortString(ms);
+                        int ic = ms.ReadByte();
+                        if (ic < 0) ic = 0;
+                        snap.PlayerIds = new ulong[ic];
+                        for (int j = 0; j < ic; j++) snap.PlayerIds[j] = ReadUlong(ms);
+                        int pm = ms.ReadByte();
+                        snap.PromptMode = pm < 0 ? (byte)0 : (byte)pm;
+                        snap.PromptText = ReadShortString(ms);
                         arr[i] = snap;
                     }
                     RunningActivities = arr;

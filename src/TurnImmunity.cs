@@ -64,7 +64,7 @@ namespace MyPuckMod
 
         private static void Build(HashSet<ulong> protectedIds)
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             var players = pm.GetPlayers();
             if (players == null) return;

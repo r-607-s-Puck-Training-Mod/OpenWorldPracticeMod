@@ -37,6 +37,9 @@ namespace MyPuckMod.Lobby
             public string HostName;
             public List<ulong>  Members     = new List<ulong>();
             public List<string> MemberNames = new List<string>();
+            // Players the host has invited and who haven't answered yet.
+            // Invite-only kinds (Pucklympics) only admit these.
+            public readonly HashSet<ulong> InvitedClientIds = new HashSet<ulong>();
             public bool IsOpen => HostId != NoHost;
             // Activity-specific game mode picked by the host at lobby
             // open.  Generic byte so the same field serves Darts (0/1/2
@@ -158,9 +161,11 @@ namespace MyPuckMod.Lobby
             s.Mode      = 0;   // default — kinds with a mode picker will set it via OpenWithMode
             s.ModeParam = 0;   // default — only set for kinds that carry a secondary param (Darts hi-score count)
             s.Members.Clear(); s.MemberNames.Clear();
+            s.InvitedClientIds.Clear();
             s.Members.Add(hostId); s.MemberNames.Add(name);
 
-            Feedback(hostId, kind.DisplayName() + " lobby opened. Invite players or wait for joins.");
+            Feedback(hostId, kind.DisplayName() + " lobby opened."
+                             + (kind.InviteOnly() ? " Invite players to join." : " Invite players or wait for joins."));
             Broadcast();
         }
 
@@ -243,11 +248,22 @@ namespace MyPuckMod.Lobby
                 case LobbyKind.SkeeballDuel: return SkeeballDuel.IsActive;
                 case LobbyKind.CurlingDuel:  return CurlingDuel.IsActive;
                 case LobbyKind.TimeTrial:    return TimeTrial.IsActive;
+                case LobbyKind.Parkour:      return ParkourMinigame.IsActive;
+                case LobbyKind.PuckOff:      return PuckOff.IsActive;
+                case LobbyKind.Pucklympics:  return Pucklympics.IsActive;
             }
             return false;
         }
 
-        public static void Join(LobbyKind kind, ulong clientId)
+        // Pucklympics drives the other minigames itself, so it waits until
+        // none of them is running.
+        private static bool IsAnyMinigameActive()
+            => DartsDuel.IsActive || SkeeballDuel.IsActive || CurlingDuel.IsActive
+            || TimeTrial.IsActive || ParkourMinigame.IsActive || PuckOff.IsActive;
+
+        public static void Join(LobbyKind kind, ulong clientId) => JoinInternal(kind, clientId, fromInvite: false);
+
+        private static void JoinInternal(LobbyKind kind, ulong clientId, bool fromInvite)
         {
             if (!NetworkRoles.IsServer) return;
             var s = Get(kind);
@@ -261,6 +277,11 @@ namespace MyPuckMod.Lobby
             if (s.Members.Contains(clientId))
             {
                 Feedback(clientId, "You're already in this lobby.");
+                return;
+            }
+            if (kind.InviteOnly() && !fromInvite)
+            {
+                Feedback(clientId, kind.DisplayName() + " is invite-only.");
                 return;
             }
             if (s.Members.Count >= kind.MaxMembers())
@@ -281,6 +302,7 @@ namespace MyPuckMod.Lobby
             LeaveAllExcept(clientId, kind);
             string name = ResolveName(clientId);
             s.Members.Add(clientId); s.MemberNames.Add(name);
+            s.InvitedClientIds.Remove(clientId);
 
             Announce(s, name + " joined the " + kind.DisplayName() + " lobby.");
             Broadcast();
@@ -312,7 +334,11 @@ namespace MyPuckMod.Lobby
                 return;
             }
 
-            try { OpenWorldNetworkSync.SendLobbyInviteToClient(targetId, true, kind, hostId, s.HostName); }
+            try
+            {
+                OpenWorldNetworkSync.SendLobbyInviteToClient(targetId, true, kind, hostId, s.HostName);
+                s.InvitedClientIds.Add(targetId);
+            }
             catch (System.Exception ex) { Debug.LogWarning("[OWP] Lobby invite send failed: " + ex.Message); }
 
             Feedback(hostId, "Invite sent to " + ResolveName(targetId) + ".");
@@ -342,7 +368,7 @@ namespace MyPuckMod.Lobby
                 Feedback(hostId, kind.DisplayName() + " lobby is already full.");
                 return;
             }
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
 
             int invited = 0;
@@ -356,6 +382,7 @@ namespace MyPuckMod.Lobby
                 try
                 {
                     OpenWorldNetworkSync.SendLobbyInviteToClient(id, true, kind, hostId, s.HostName);
+                    s.InvitedClientIds.Add(id);
                     Feedback(id, s.HostName + " invited you to " + kind.DisplayName() + ".  Open F1 or accept/decline.");
                     invited++;
                 }
@@ -377,6 +404,9 @@ namespace MyPuckMod.Lobby
             try { if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(id)) return true; } catch { }
             try { if (CurlingDuel.IsActive  && CurlingDuel.IsParticipant(id))  return true; } catch { }
             try { if (TimeTrial.IsActive    && TimeTrial.IsParticipant(id))    return true; } catch { }
+            try { if (ParkourMinigame.IsActive && ParkourMinigame.IsParticipant(id)) return true; } catch { }
+            try { if (PuckOff.IsActive      && PuckOff.IsParticipant(id))      return true; } catch { }
+            try { if (Pucklympics.IsParticipant(id))                           return true; } catch { }
             return false;
         }
 
@@ -394,7 +424,13 @@ namespace MyPuckMod.Lobby
                 Feedback(clientId, "Can't accept — finish your current activity first.");
                 return;
             }
-            Join(kind, clientId);
+            var s = Get(kind);
+            if (kind.InviteOnly() && (s == null || !s.InvitedClientIds.Contains(clientId)))
+            {
+                Feedback(clientId, "You don't have a valid " + kind.DisplayName() + " invite.");
+                return;
+            }
+            JoinInternal(kind, clientId, fromInvite: true);
         }
 
         /// <summary>
@@ -409,6 +445,9 @@ namespace MyPuckMod.Lobby
             try { if (CurlingDuel.IsParticipant(clientId))  return true; } catch { }
             try { if (SkeeballDuel.IsParticipant(clientId)) return true; } catch { }
             try { if (TimeTrial.IsParticipant(clientId))    return true; } catch { }
+            try { if (ParkourMinigame.IsParticipant(clientId)) return true; } catch { }
+            try { if (PuckOff.IsParticipant(clientId))      return true; } catch { }
+            try { if (Pucklympics.IsParticipant(clientId))  return true; } catch { }
             return false;
         }
 
@@ -419,6 +458,7 @@ namespace MyPuckMod.Lobby
             var s = Get(kind);
             if (s != null && s.IsOpen)
             {
+                s.InvitedClientIds.Remove(clientId);
                 Feedback(s.HostId, ResolveName(clientId) + " declined your " + kind.DisplayName() + " invite.");
             }
         }
@@ -465,6 +505,7 @@ namespace MyPuckMod.Lobby
             }
 
             string name = s.MemberNames[idx];
+            s.InvitedClientIds.Remove(targetId);
             s.Members.RemoveAt(idx);
             s.MemberNames.RemoveAt(idx);
             Announce(s, name + " was kicked from the " + kind.DisplayName() + " lobby.");
@@ -494,10 +535,15 @@ namespace MyPuckMod.Lobby
             // explicit unlock is needed here.)
             try { PerPlayerConfigManager.UnblockSpawnFor(clientId); } catch { }
 
+            // Leaving the current event also leaves the Pucklympics series.
+            if (Pucklympics.IsParticipant(clientId)) Pucklympics.OnClientDisconnect(clientId);
+
             try { if (DartsDuel.IsActive    && DartsDuel.IsParticipant(clientId))    { DartsDuel.OnClientDisconnect(clientId, voluntary: true);    return; } } catch { }
             try { if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(clientId)) { SkeeballDuel.OnClientDisconnect(clientId, voluntary: true); return; } } catch { }
             try { if (CurlingDuel.IsActive  && CurlingDuel.IsParticipant(clientId))  { CurlingDuel.OnClientDisconnect(clientId, voluntary: true);  return; } } catch { }
             try { if (TimeTrial.IsActive    && TimeTrial.IsParticipant(clientId))    { TimeTrial.OnClientDisconnect(clientId, voluntary: true);    return; } } catch { }
+            try { if (ParkourMinigame.IsActive && ParkourMinigame.IsParticipant(clientId)) { ParkourMinigame.OnClientDisconnect(clientId, voluntary: true); return; } } catch { }
+            try { if (PuckOff.IsActive      && PuckOff.IsParticipant(clientId))      { PuckOff.OnClientDisconnect(clientId, voluntary: true);      return; } } catch { }
         }
 
         /// <summary>
@@ -522,6 +568,9 @@ namespace MyPuckMod.Lobby
             else if (SkeeballDuel.IsActive && SkeeballDuel.IsParticipant(targetId)) kind = LobbyKind.SkeeballDuel;
             else if (CurlingDuel.IsActive  && CurlingDuel.IsParticipant(targetId))  kind = LobbyKind.CurlingDuel;
             else if (TimeTrial.IsActive    && TimeTrial.IsParticipant(targetId))    kind = LobbyKind.TimeTrial;
+            else if (ParkourMinigame.IsActive && ParkourMinigame.IsParticipant(targetId)) kind = LobbyKind.Parkour;
+            else if (PuckOff.IsActive      && PuckOff.IsParticipant(targetId))      kind = LobbyKind.PuckOff;
+            else if (Pucklympics.IsParticipant(targetId))                           kind = LobbyKind.Pucklympics;
             else { Feedback(callerId, "That player isn't in a running game."); return; }
 
             // Authority: the game's preserved host, or any admin.
@@ -533,6 +582,9 @@ namespace MyPuckMod.Lobby
                 Feedback(callerId, "Only the game's host or an admin can kick.");
                 return;
             }
+
+            // Kicked from the current event = out of the Pucklympics series too.
+            if (Pucklympics.IsParticipant(targetId)) Pucklympics.OnClientDisconnect(targetId);
 
             string name = ResolveName(targetId);
             // Release the kicked player's per-participant spawn block first
@@ -547,6 +599,9 @@ namespace MyPuckMod.Lobby
                     case LobbyKind.SkeeballDuel: SkeeballDuel.OnClientDisconnect(targetId, voluntary: true); break;
                     case LobbyKind.CurlingDuel:  CurlingDuel.OnClientDisconnect(targetId, voluntary: true);  break;
                     case LobbyKind.TimeTrial:    TimeTrial.OnClientDisconnect(targetId, voluntary: true);    break;
+                    case LobbyKind.Parkour:      ParkourMinigame.OnClientDisconnect(targetId, voluntary: true); break;
+                    case LobbyKind.PuckOff:      PuckOff.OnClientDisconnect(targetId, voluntary: true);      break;
+                    case LobbyKind.Pucklympics:  break;   // already removed from the series above
                 }
             }
             catch (System.Exception ex)
@@ -603,13 +658,28 @@ namespace MyPuckMod.Lobby
                 Feedback(callerId, "Need at least " + min + " players to launch " + kind.DisplayName() + ".");
                 return;
             }
+            if (kind == LobbyKind.Pucklympics && !Pucklympics.IsValidPlayerCount(s.Members))
+            {
+                Feedback(callerId, "Pucklympics requires 2, 4, or 8 players; the developer account may also start solo.");
+                return;
+            }
+            if (Pucklympics.IsActive && kind != LobbyKind.Pucklympics)
+            {
+                Feedback(callerId, "Another activity can't launch while Pucklympics is running.");
+                return;
+            }
+            if (kind == LobbyKind.PuckOff && s.Members.Count != 2 && s.Members.Count != 4)
+            {
+                Feedback(callerId, "Puck Off can only start with exactly 2 or 4 players.");
+                return;
+            }
             // Belt-and-suspenders: never launch if a member is somehow already
             // in another running game (Join/Open gate this, but a host could
             // have entered a game by another route) — a launch must never drop
             // a player into a second activity.
             foreach (var id in s.Members)
             {
-                if (IsClientInAnyActiveActivity(id))
+                if (kind != LobbyKind.Pucklympics && IsClientInAnyActiveActivity(id))
                 {
                     Feedback(callerId, "Can't launch — " + ResolveName(id)
                                        + " is still in another activity.");
@@ -620,6 +690,13 @@ namespace MyPuckMod.Lobby
             // Same-kind activity already running — hold this lobby in
             // line.  Its turn comes when the running activity ends and
             // the match-ready countdown elapses.
+            if (kind == LobbyKind.Pucklympics && IsAnyMinigameActive())
+            {
+                s.IsQueued = true;
+                Announce(s, "Waiting for the current minigame to end before Pucklympics can start.");
+                Broadcast();
+                return;
+            }
             if (IsKindActive(kind))
             {
                 s.IsQueued = true;
@@ -647,11 +724,47 @@ namespace MyPuckMod.Lobby
         /// is tracked.  Surfaced over the LIVE-card detail so the host's
         /// client can show the KICK affordance.</summary>
         public static ulong GetRunningHost(LobbyKind kind)
-            => _runningHost.TryGetValue(kind, out var h) ? h : State.NoHost;
+        {
+            // During Pucklympics the series host owns every event it runs.
+            if (kind != LobbyKind.Pucklympics && Pucklympics.IsActive
+                && _runningHost.TryGetValue(LobbyKind.Pucklympics, out var series))
+                return series;
+            return _runningHost.TryGetValue(kind, out var h) ? h : State.NoHost;
+        }
+
+        // Kind-specific launch preconditions.  On failure a queued lobby is
+        // un-queued with an announce; an immediate launch tells the host.
+        private static bool CanLaunch(State s)
+        {
+            string reason = null;
+            if (s.Kind == LobbyKind.Pucklympics && !Pucklympics.IsValidPlayerCount(s.Members))
+                reason = "Pucklympics requires 2, 4, or 8 players; the developer account may also start solo.";
+            else if (s.Kind == LobbyKind.PuckOff && s.Members.Count != 2 && s.Members.Count != 4)
+                reason = "Puck Off can only start with exactly 2 or 4 players.";
+            else if (s.Kind == LobbyKind.PuckOff && !PuckOff.ArePlatformsAvailable())
+                reason = "Puck Off can't start because a team platform is missing.";
+            else if (s.Kind == LobbyKind.Parkour && !ParkourMinigame.IsFinishAvailable)
+                reason = "Parkour can't start because the PFinish object isn't available.";
+            if (reason == null) return true;
+
+            if (s.IsQueued || s.MatchReadyAtAbs > 0f)
+            {
+                s.IsQueued = false;
+                s.MatchReadyAtAbs = 0f;
+                Announce(s, "Auto-launch cancelled — " + reason);
+                Broadcast();
+            }
+            else
+            {
+                Feedback(s.HostId, reason);
+            }
+            return false;
+        }
 
         private static void LaunchInternal(State s)
         {
             LobbyKind kind = s.Kind;
+            if (!CanLaunch(s)) return;
             var snapshot = new List<ulong>(s.Members);
             byte modeByte  = s.Mode;
             byte modeParam = s.ModeParam;
@@ -673,7 +786,18 @@ namespace MyPuckMod.Lobby
                     CurlingDuel.Start(snapshot);
                     break;
                 case LobbyKind.TimeTrial:
-                    TimeTrial.Start(snapshot, (TimeTrialMode)modeByte);
+                    // ModeParam 1-4 picks the course; 2-4 are League Races.
+                    bool leagueRace = modeParam >= 1 && modeParam <= 4;
+                    TimeTrial.Start(snapshot, (TimeTrialMode)modeByte, leagueRace ? modeParam : 1, leagueRace);
+                    break;
+                case LobbyKind.Parkour:
+                    ParkourMinigame.Start(snapshot);
+                    break;
+                case LobbyKind.PuckOff:
+                    PuckOff.Start(snapshot);
+                    break;
+                case LobbyKind.Pucklympics:
+                    Pucklympics.Start(snapshot);
                     break;
             }
         }
@@ -691,6 +815,9 @@ namespace MyPuckMod.Lobby
             // so a stale id can't authorise a kick into the NEXT match.  Done
             // before the queue early-returns below so it always runs.
             _runningHost.Remove(kind);
+            // Pucklympics events end one after another; queued lobbies keep
+            // waiting until the whole series is over.
+            if (kind != LobbyKind.Pucklympics && Pucklympics.IsActive) return;
             var s = Get(kind);
             if (s == null || !s.IsOpen || !s.IsQueued) return;
             if (s.MatchReadyAtAbs > 0f) return; // already counting down
@@ -715,7 +842,26 @@ namespace MyPuckMod.Lobby
             foreach (var s in _lobbies)
             {
                 if (s == null || !s.IsOpen) continue;
+
+                // A queued Pucklympics lobby starts counting down once no
+                // minigame is running.
+                if (s.Kind == LobbyKind.Pucklympics && s.IsQueued && s.MatchReadyAtAbs <= 0f)
+                {
+                    anyCountdownActive = true;
+                    if (IsAnyMinigameActive()) continue;
+                    s.MatchReadyAtAbs = now + MatchReadyCountdownSec;
+                    Announce(s, "Current minigame ended — Pucklympics starts in "
+                                + Mathf.CeilToInt(MatchReadyCountdownSec) + " seconds.");
+                    Broadcast();
+                    continue;
+                }
                 if (s.MatchReadyAtAbs <= 0f) continue;
+                // Other lobbies hold their countdown while Pucklympics runs.
+                if (Pucklympics.IsActive && s.Kind != LobbyKind.Pucklympics)
+                {
+                    anyCountdownActive = true;
+                    continue;
+                }
 
                 if (now >= s.MatchReadyAtAbs)
                 {
@@ -753,6 +899,7 @@ namespace MyPuckMod.Lobby
         public static void OnClientDisconnect(ulong clientId)
         {
             if (!NetworkRoles.IsServer) return;
+            Pucklympics.OnClientDisconnect(clientId);
             bool any = false;
             foreach (var s in _lobbies)
             {
@@ -778,7 +925,7 @@ namespace MyPuckMod.Lobby
             int highScoreDarts = modeParam > 0 ? modeParam : DartsDuel.ThrowsPerTurn;
             Debug.Log("[OWP] LaunchDartsDuel members=" + (members?.Count ?? 0)
                       + " mode=" + mode + " hiScoreDarts=" + highScoreDarts);
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (members == null || members.Count == 0) return;
 
             var participants = new List<(ulong, string)>(members.Count);
@@ -786,7 +933,7 @@ namespace MyPuckMod.Lobby
             {
                 var p = pm?.GetPlayerByClientId(id);
                 string pname = (p != null && p.Username != null)
-                    ? p.Username.Value.ToString()
+                    ? p.Username.ToString()
                     : "Player";
                 participants.Add((id, pname));
             }
@@ -833,6 +980,7 @@ namespace MyPuckMod.Lobby
 
             string name = s.MemberNames[idx];
             bool wasHost = s.HostId == clientId;
+            s.InvitedClientIds.Remove(clientId);
             s.Members.RemoveAt(idx);
             s.MemberNames.RemoveAt(idx);
 
@@ -863,6 +1011,7 @@ namespace MyPuckMod.Lobby
             s.HostName = null;
             s.Members.Clear();
             s.MemberNames.Clear();
+            s.InvitedClientIds.Clear();
             s.IsQueued        = false;
             s.MatchReadyAtAbs = 0f;
         }
@@ -875,10 +1024,10 @@ namespace MyPuckMod.Lobby
 
         private static string ResolveName(ulong clientId)
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             var p  = pm?.GetPlayerByClientId(clientId);
             if (p == null || p.Username == null) return "Player";
-            return p.Username.Value.ToString();
+            return p.Username.ToString();
         }
 
         private static void Feedback(ulong clientId, string msg)

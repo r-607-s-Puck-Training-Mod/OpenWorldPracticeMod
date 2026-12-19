@@ -100,7 +100,7 @@ namespace MyPuckMod
         {
             if (!NetworkRoles.IsServer || clientIds == null) return;
             if (kind == LobbyKind.TimeTrial) return;
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             foreach (var id in clientIds)
             {
@@ -128,9 +128,9 @@ namespace MyPuckMod
         {
             if (!NetworkRoles.IsServer) return;
             byte target = (byte)((byte)kind + 1);
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm == null) return;
-            foreach (var puck in pm.GetPucks())
+            foreach (var puck in GameApi.GetPucks())
             {
                 if (puck == null) continue;
                 var extras = puck.GetComponent<PuckExtras>();
@@ -184,7 +184,7 @@ namespace MyPuckMod
         private static void RestoreCollisionsForAllPlayers(Puck puck)
         {
             if (puck == null) return;
-            var pmPlayers = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pmPlayers = GameApi.Players;
             if (pmPlayers == null) return;
             var puckCols = ResolvePuckColliders(puck);
             if (puckCols == null || puckCols.Length == 0) return;
@@ -205,14 +205,14 @@ namespace MyPuckMod
         public static void Tick()
         {
             if (!NetworkRoles.IsServer) return;
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm == null) return;
 
             // Drop Unity-null entries from the locked set so a long-
             // running server doesn't accumulate destroyed-puck refs.
             _locked.RemoveWhere(p => p == null);
 
-            foreach (var puck in pm.GetPucks())
+            foreach (var puck in GameApi.GetPucks())
             {
                 if (puck == null) continue;
                 var extras = puck.GetComponent<PuckExtras>();
@@ -313,7 +313,7 @@ namespace MyPuckMod
         private static void ApplyIgnoreCollisionForAllPlayers(Puck puck)
         {
             if (puck == null) return;
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             var puckCols = ResolvePuckColliders(puck);
             if (puckCols == null || puckCols.Length == 0) return;
@@ -385,7 +385,7 @@ namespace MyPuckMod
             // apply.  Missing ids (puck despawned without an unlock
             // message) are silently dropped.
             if (_clientLockedIds.Count == 0) return;
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm == null) return;
             foreach (var id in _clientLockedIds)
             {
@@ -421,7 +421,7 @@ namespace MyPuckMod
             }
 
             if (_clientLockedIds.Count == 0) return;
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm == null) return;
             foreach (var id in _clientLockedIds)
             {
@@ -456,7 +456,7 @@ namespace MyPuckMod
             // waiting for its Puck to appear locally.  Cheap walk —
             // usually empty.
             if (_clientLockedIds.Count == _clientApplied.Count) return;
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm == null) return;
             foreach (var id in _clientLockedIds)
             {
@@ -470,7 +470,7 @@ namespace MyPuckMod
 
         private static void ApplyClientLock(ushort puckId, bool locked)
         {
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm == null) return;
             if (!locked)
             {
@@ -504,7 +504,7 @@ namespace MyPuckMod
 
         private static Puck FindPuckById(PuckManager pm, ushort puckId)
         {
-            foreach (var puck in pm.GetPucks())
+            foreach (var puck in GameApi.GetPucks())
             {
                 if (puck == null) continue;
                 if ((ushort)puck.NetworkObjectId == puckId) return puck;

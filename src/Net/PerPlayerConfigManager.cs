@@ -32,6 +32,7 @@ namespace MyPuckMod
         // Per-player saved spawn point (CTRL+Tab → CTRL+Caps equivalent).
         private static readonly Dictionary<ulong, Vector3>   _savedPos = new Dictionary<ulong, Vector3>();
         private static readonly Dictionary<ulong, Quaternion> _savedRot = new Dictionary<ulong, Quaternion>();
+        internal static readonly Vector3 OpenWorldSpawnPosition = new Vector3(0f, 1.5f, 0f);
 
         // Per-player config preset.  Sourced from each client's
         // OWPKeybindConfig.Preset, sent server-side via /owp_config.
@@ -56,14 +57,14 @@ namespace MyPuckMod
         // We store the scale directly (not the preset enum) because for
         // Custom presets the scale is per-owner and can't be derived
         // remotely from the enum alone — the server sends the scale inline.
-        private static readonly Dictionary<ushort, float> _pendingClientScales = new Dictionary<ushort, float>();
+        private static readonly Dictionary<ushort, Vector3> _pendingClientScales = new Dictionary<ushort, Vector3>();
 
-        private static Action<Dictionary<string, object>> _onPuckSpawned;
-        private static Action<Dictionary<string, object>> _onPlayerBodySpawned;
-        private static Action<Dictionary<string, object>> _onPlayerBodyDespawned;
-        private static Action<Dictionary<string, object>> _onPlayerRemoved;
-        private static Action<Dictionary<string, object>> _onSceneLoaded;
-        private static Action<Dictionary<string, object>> _onStickSpawned;
+        private static Action<PuckSpawned> _onPuckSpawned;
+        private static Action<PlayerBodySpawned> _onPlayerBodySpawned;
+        private static Action<PlayerBodyDespawned> _onPlayerBodyDespawned;
+        private static Action<PlayerDespawned> _onPlayerRemoved;
+        private static Action<SceneLoaded> _onSceneLoaded;
+        private static Action<StickSpawned> _onStickSpawned;
         private static bool _hooked;
 
         // ── Lifecycle ──────────────────────────────────────────────────
@@ -83,12 +84,12 @@ namespace MyPuckMod
             _onSceneLoaded         = OnSceneLoaded;
             _onPuckSpawned         = OnPuckSpawnedEverywhere;
             _onStickSpawned        = OnStickSpawnedEverywhere;
-            EventManager.AddEventListener("Event_Everyone_OnPlayerBodySpawned",   _onPlayerBodySpawned);
-            EventManager.AddEventListener("Event_Everyone_OnPlayerBodyDespawned", _onPlayerBodyDespawned);
-            EventManager.AddEventListener("Event_Everyone_OnPlayerRemoved",       _onPlayerRemoved);
-            EventManager.AddEventListener("Event_OnSceneLoaded",                  _onSceneLoaded);
-            EventManager.AddEventListener("Event_Everyone_OnPuckSpawned",         _onPuckSpawned);
-            EventManager.AddEventListener("Event_Everyone_OnStickSpawned",        _onStickSpawned);
+            EventManager.Subscribe(_onPlayerBodySpawned);
+            EventManager.Subscribe(_onPlayerBodyDespawned);
+            EventManager.Subscribe(_onPlayerRemoved);
+            EventManager.Subscribe(_onSceneLoaded);
+            EventManager.Subscribe(_onPuckSpawned);
+            EventManager.Subscribe(_onStickSpawned);
             _hooked = true;
 
             // Bootstrap: if the mod is enabled MID-SESSION (player already
@@ -97,13 +98,13 @@ namespace MyPuckMod
             // so existing players also get their puck.
             if (NetworkRoles.IsServer)
             {
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 if (pm != null)
                 {
                     foreach (var p in pm.GetPlayers())
                     {
                         if (p == null) continue;
-                        if (p.IsReplay != null && p.IsReplay.Value) continue;
+                        if (p.IsReplay) continue;
                         if (p.PlayerBody != null && p.IsCharacterSpawned)
                             EnsurePuckFor(p);
                     }
@@ -116,12 +117,12 @@ namespace MyPuckMod
         public static void Shutdown()
         {
             if (!_hooked) return;
-            try { EventManager.RemoveEventListener("Event_Everyone_OnPlayerBodySpawned",   _onPlayerBodySpawned); }   catch { }
-            try { EventManager.RemoveEventListener("Event_Everyone_OnPlayerBodyDespawned", _onPlayerBodyDespawned); } catch { }
-            try { EventManager.RemoveEventListener("Event_Everyone_OnPlayerRemoved",       _onPlayerRemoved); }       catch { }
-            try { EventManager.RemoveEventListener("Event_OnSceneLoaded",                  _onSceneLoaded); }         catch { }
-            try { EventManager.RemoveEventListener("Event_Everyone_OnPuckSpawned",         _onPuckSpawned); }         catch { }
-            try { EventManager.RemoveEventListener("Event_Everyone_OnStickSpawned",        _onStickSpawned); }        catch { }
+            EventManager.Unsubscribe(_onPlayerBodySpawned);
+            EventManager.Unsubscribe(_onPlayerBodyDespawned);
+            EventManager.Unsubscribe(_onPlayerRemoved);
+            EventManager.Unsubscribe(_onSceneLoaded);
+            EventManager.Unsubscribe(_onPuckSpawned);
+            EventManager.Unsubscribe(_onStickSpawned);
             _hooked = false;
 
             // Server: despawn every tracked puck.  TryDespawn fetches its
@@ -161,10 +162,9 @@ namespace MyPuckMod
         /// solver place the body on the actual ground, so the spawn-pos
         /// math reads the right Y.
         /// </summary>
-        private static void OnPlayerBodySpawned(Dictionary<string, object> msg)
+        private static void OnPlayerBodySpawned(PlayerBodySpawned message)
         {
-            if (msg == null || !msg.ContainsKey("playerBody")) return;
-            var body = msg["playerBody"] as PlayerBody;
+            var body = message.PlayerBody;
             if (body == null) return;
 
             // Puck-vs-player collision lock — applied on BOTH server
@@ -213,8 +213,11 @@ namespace MyPuckMod
             // it in PlayerBody.OnNetworkSpawn before broadcasting the event).
             Player player = body.Player;
             if (player == null) return;
-            if (player.IsReplay != null && player.IsReplay.Value) return;
+            if (player.IsReplay) return;
 
+            // The body is already at the open-world spawn: OpenWorldSpawnPatch
+            // rewrites the pose passed to Player.Server_SpawnCharacter, so
+            // nothing here moves it.
             var pab = PuckAttackBehaviour.Instance;
             if (pab != null && pab.isActiveAndEnabled)
                 pab.StartCoroutine(EnsurePuckForAfterSettle(player));
@@ -228,19 +231,16 @@ namespace MyPuckMod
 
         private static IEnumerator EnsurePuckForAfterSettle(Player player)
         {
-            // ~5 frames at 60 Hz ≈ 80 ms.  Enough for the physics solver to
-            // resolve the body's collision with the platform and seat it on
-            // the walkable surface.  Long enough to fix the puck-below-floor
-            // bug, short enough that the player can't press /owp_spawn
-            // before the auto-spawned puck appears.
-            for (int i = 0; i < 5; i++)
+            // Let the game finish assembling the character (stick, camera)
+            // and give physics a few frames to settle the body on the
+            // platform before spawning its puck.  The body is NOT moved here:
+            // OpenWorldSpawnPatch already spawned it at the open-world spawn.
+            for (int i = 0; i < 4; i++)
                 yield return null;
 
             if (player == null) yield break;
-            if (player.IsReplay != null && player.IsReplay.Value) yield break;
+            if (player.IsReplay) yield break;
             if (!NetworkRoles.IsServer) yield break;
-            // Player might have switched teams / disconnected during the
-            // settle window — sanity check the body is still alive.
             if (player.PlayerBody == null) yield break;
 
             EnsurePuckFor(player);
@@ -253,11 +253,10 @@ namespace MyPuckMod
         /// celebration, or a hard disconnect.  Spawn point is preserved so a
         /// re-join puts them back where they were.
         /// </summary>
-        private static void OnPlayerBodyDespawned(Dictionary<string, object> msg)
+        private static void OnPlayerBodyDespawned(PlayerBodyDespawned message)
         {
             if (!NetworkRoles.IsServer) return;
-            if (msg == null || !msg.ContainsKey("playerBody")) return;
-            var body = msg["playerBody"] as PlayerBody;
+            var body = message.PlayerBody;
             if (body == null) return;
 
             // OwnerClientId on the PlayerBody NetworkBehaviour survives even
@@ -270,7 +269,7 @@ namespace MyPuckMod
                 // the signal that this client's avatar (and its puck) is
                 // going away.  Done before TryDespawn so the puck pointer
                 // is still valid for the GetInstanceID call.
-                try { PlayerConfigPatches.DropPuckSnapshot(puck.GetInstanceID()); }
+                try { PlayerConfigPatches.DropPuckSnapshot(puck.GetEntityId()); }
                 catch { }
                 TryDespawn(puck);
             }
@@ -282,13 +281,13 @@ namespace MyPuckMod
             // long session.  Safe to call even if entries don't exist.
             try
             {
-                int bodyId = body.GetInstanceID();
+                EntityId bodyId = body.GetEntityId();
                 PlayerConfigPatches.DropBodySnapshot(bodyId);
                 PlayerBody_FixedUpdate_Patch.DropSnapshot(bodyId);
                 if (body.Movement != null)
-                    Movement_FixedUpdate_Patch.DropSnapshot(body.Movement.GetInstanceID());
+                    Movement_FixedUpdate_Patch.DropSnapshot(body.Movement.GetEntityId());
                 if (body.VelocityLean != null)
-                    VelocityLean_FixedUpdate_Patch.DropSnapshot(body.VelocityLean.GetInstanceID());
+                    VelocityLean_FixedUpdate_Patch.DropSnapshot(body.VelocityLean.GetEntityId());
 
                 // Stick + StickPositioner live on the Player object — body
                 // despawn is followed shortly by stick despawn, so we can
@@ -299,9 +298,9 @@ namespace MyPuckMod
                 if (player != null)
                 {
                     if (player.Stick != null)
-                        PlayerConfigPatches.DropStickSnapshot(player.Stick.GetInstanceID());
+                        PlayerConfigPatches.DropStickSnapshot(player.Stick.GetEntityId());
                     if (player.StickPositioner != null)
-                        StickPositioner_FixedUpdate_Patch.DropSnapshot(player.StickPositioner.GetInstanceID());
+                        StickPositioner_FixedUpdate_Patch.DropSnapshot(player.StickPositioner.GetEntityId());
                 }
             }
             catch (Exception ex)
@@ -317,7 +316,7 @@ namespace MyPuckMod
         // table reflects reality.  Saved spawn points are *not* cleared:
         // PlayerPosition transforms live in the next scene's hierarchy and
         // SetSpawnPoint captures positions in world space — survivable.
-        private static void OnSceneLoaded(Dictionary<string, object> msg)
+        private static void OnSceneLoaded(SceneLoaded message)
         {
             // Pending client-side scales are keyed by puck NetworkObjectId,
             // which doesn't survive a scene reload — any entry parked here
@@ -342,12 +341,10 @@ namespace MyPuckMod
                 Debug.Log("[OWP] PerPlayerConfigManager: dropped " + dropped + " stale puck entries on scene load.");
         }
 
-        private static void OnPlayerRemoved(Dictionary<string, object> msg)
+        private static void OnPlayerRemoved(PlayerDespawned message)
         {
             if (!NetworkRoles.IsServer) return;
-            if (msg == null || !msg.ContainsKey("player")) return;
-
-            Player player = msg["player"] as Player;
+            Player player = message.Player;
             if (player == null) return;
 
             ulong id = player.OwnerClientId;
@@ -407,7 +404,7 @@ namespace MyPuckMod
             if (_pucks.TryGetValue(id, out var existing) && existing != null)
                 return existing;
 
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm == null)
             {
                 Debug.LogWarning("[OWP] PuckManager not available — cannot spawn per-player puck.");
@@ -422,7 +419,7 @@ namespace MyPuckMod
             // position.  Same result, no popping.
             Vector3 spawnPos = ComputeSpawnInFrontPosition(player);
 
-            Puck puck = pm.Server_SpawnPuck(spawnPos, Quaternion.identity, false);
+            Puck puck = GameApi.SpawnPuck(spawnPos, Quaternion.identity, false);
             if (puck == null) return null;
 
             if (puck.Rigidbody != null)
@@ -475,7 +472,7 @@ namespace MyPuckMod
 
             if (preset != ConfigPreset.Vanilla)
             {
-                ApplyPuckScale(puck, ResolvedPuckScale(id, preset));
+                ApplyPuckScale(puck, ResolvedPuckScaleVec(id, preset));
                 try { Net.OpenWorldNetworkSync.BroadcastConfigPreset((ushort)puck.NetworkObjectId, preset); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] BroadcastConfigPreset on spawn failed: " + ex.Message); }
             }
@@ -523,7 +520,7 @@ namespace MyPuckMod
         /// </summary>
         private static void ReapplyForClient(ulong clientId, ConfigPreset preset)
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             var player = pm?.GetPlayerByClientId(clientId);
             if (player != null)
             {
@@ -537,7 +534,7 @@ namespace MyPuckMod
             {
                 try { Net.PlayerConfigPatches.ApplyPuckOneShot(puck); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] ApplyPuckOneShot reapply failed: " + ex.Message); }
-                ApplyPuckScale(puck, ResolvedPuckScale(clientId, preset));
+                ApplyPuckScale(puck, ResolvedPuckScaleVec(clientId, preset));
                 try { Net.OpenWorldNetworkSync.BroadcastConfigPreset((ushort)puck.NetworkObjectId, preset); }
                 catch (Exception ex) { Debug.LogWarning("[OWP] BroadcastConfigPreset reapply failed: " + ex.Message); }
             }
@@ -549,14 +546,13 @@ namespace MyPuckMod
         /// stored user values (falling back to 1.0× if the user hasn't
         /// pushed any yet).
         /// </summary>
-        internal static float ResolvedPuckScale(ulong clientId, ConfigPreset preset)
+        internal static Vector3 ResolvedPuckScaleVec(ulong clientId, ConfigPreset preset)
         {
-            if (preset == ConfigPreset.Custom)
-            {
-                var custom = GetCustomValuesFor(clientId);
-                return custom != null ? custom.PuckScale : 1f;
-            }
-            return ConfigPresets.GetPuckScale(preset);
+            PresetValues v = preset == ConfigPreset.Custom
+                ? GetCustomValuesFor(clientId)
+                : ConfigPresets.Get(preset);
+            // null (Vanilla / no custom values yet) → (1,1,1).
+            return ConfigPresets.ComposePuckScale(v);
         }
 
         /// <summary>
@@ -612,10 +608,10 @@ namespace MyPuckMod
             }
         }
 
-        private static void ApplyPuckScale(Puck puck, float scale)
+        private static void ApplyPuckScale(Puck puck, Vector3 scale)
         {
             if (puck == null) return;
-            puck.transform.localScale = Vector3.one * scale;
+            puck.transform.localScale = scale;
         }
 
         /// <summary>
@@ -636,16 +632,16 @@ namespace MyPuckMod
         /// (logged); the authoritative scale comes from the wire — for
         /// Custom presets remote clients can't derive scale from the enum.
         /// </summary>
-        public static void ApplyClientConfigPreset(ushort puckId, ConfigPreset preset, float scale)
+        public static void ApplyClientConfigPreset(ushort puckId, ConfigPreset preset, Vector3 scale)
         {
-            var pm = MonoBehaviourSingleton<PuckManager>.Instance;
+            var pm = GameApi.Find<PuckManager>();
             if (pm != null)
             {
-                foreach (var puck in pm.GetPucks())
+                foreach (var puck in GameApi.GetPucks())
                 {
                     if (puck == null) continue;
                     if ((ushort)puck.NetworkObjectId != puckId) continue;
-                    puck.transform.localScale = Vector3.one * scale;
+                    puck.transform.localScale = scale;
                     _pendingClientScales.Remove(puckId);
                     return;
                 }
@@ -662,15 +658,14 @@ namespace MyPuckMod
         /// for that puck's id — covers the CMM-arrives-before-puck race
         /// in <see cref="ApplyClientConfigPreset"/>.
         /// </summary>
-        private static void OnPuckSpawnedEverywhere(Dictionary<string, object> msg)
+        private static void OnPuckSpawnedEverywhere(PuckSpawned message)
         {
-            if (msg == null || !msg.ContainsKey("puck")) return;
-            var puck = msg["puck"] as Puck;
+            var puck = message.Puck;
             if (puck == null) return;
             ushort puckId = (ushort)puck.NetworkObjectId;
             if (_pendingClientScales.TryGetValue(puckId, out var scale))
             {
-                puck.transform.localScale = Vector3.one * scale;
+                puck.transform.localScale = scale;
                 _pendingClientScales.Remove(puckId);
                 Debug.Log("[OWP] Applied pending puck scale " + scale.ToString("0.00")
                           + " to puck " + puckId + " on spawn (race fix).");
@@ -687,10 +682,9 @@ namespace MyPuckMod
         /// mid-curling could body-bump released stones with their
         /// new stick.
         /// </summary>
-        private static void OnStickSpawnedEverywhere(Dictionary<string, object> msg)
+        private static void OnStickSpawnedEverywhere(StickSpawned message)
         {
-            if (msg == null || !msg.ContainsKey("stick")) return;
-            var stick = msg["stick"] as Stick;
+            var stick = message.Stick;
             if (stick == null) return;
             try { PuckPlayerCollisionLock.ApplyToNewStick(stick); }
             catch (Exception ex)
@@ -714,7 +708,7 @@ namespace MyPuckMod
             if (!NetworkRoles.IsServer) return;
             if (_pucks.TryGetValue(clientId, out var puck) && puck != null)
             {
-                try { PlayerConfigPatches.DropPuckSnapshot(puck.GetInstanceID()); } catch { }
+                try { PlayerConfigPatches.DropPuckSnapshot(puck.GetEntityId()); } catch { }
                 TryDespawn(puck);
             }
             _pucks.Remove(clientId);
@@ -724,8 +718,8 @@ namespace MyPuckMod
         {
             try
             {
-                var pm = MonoBehaviourSingleton<PuckManager>.Instance;
-                if (pm != null) { pm.Server_DespawnPuck(puck); return; }
+                var pm = GameApi.Find<PuckManager>();
+                if (pm != null) { GameApi.DespawnPuck(puck); return; }
             }
             catch { }
             try
@@ -902,6 +896,9 @@ namespace MyPuckMod
         public static bool SpawnInFront(Player player, bool overStick = false)
         {
             if (!NetworkRoles.IsServer || player == null || player.PlayerBody == null) return false;
+            // Puck Off owns its racers' pucks: respawns land on their own platform.
+            if (PuckOff.IsParticipant(player.OwnerClientId))
+                return PuckOff.SpawnPuckForParticipant(player, overStick);
             if (BlockedFeedback(player, "spawn a puck")) return false;
 
             // MaxPractice-style: drop 0.5 m directly over the stick blade,
@@ -963,6 +960,8 @@ namespace MyPuckMod
         {
             if (player == null || player.PlayerBody == null)
                 return new Vector3(0f, -5f, 0f);
+            if (PuckOff.IsParticipant(player.OwnerClientId))
+                return PuckOff.GetPuckSpawnPosition(player);
 
             var pb = player.PlayerBody.transform;
             Vector3 forward = pb.forward; forward.y = 0f; forward.Normalize();
@@ -1169,31 +1168,9 @@ namespace MyPuckMod
             if (!_savedPos.TryGetValue(id, out var pos)) return false;
             Quaternion rot = _savedRot.TryGetValue(id, out var r) ? r : Quaternion.identity;
 
-            // PlayerBody.Server_Teleport exists and handles stick + velocity
-            // zeroing (see Puck.decompiled.cs:3104).  Calling via reflection
-            // keeps this resilient to minor signature churn across patches.
-            try
-            {
-                var mi = player.PlayerBody.GetType().GetMethod(
-                    "Server_Teleport",
-                    new[] { typeof(Vector3), typeof(Quaternion) });
-                if (mi != null)
-                {
-                    mi.Invoke(player.PlayerBody, new object[] { pos + Vector3.up * 1f, Quaternion.Euler(0f, rot.eulerAngles.y, 0f) });
-                    return true;
-                }
-            }
-            catch { }
-
-            // Fallback: write directly.
-            Rigidbody rb = player.PlayerBody.GetComponent<Rigidbody>();
-            if (rb != null)
-            {
-                rb.position = pos + Vector3.up * 1f;
-                rb.rotation = Quaternion.Euler(0f, rot.eulerAngles.y, 0f);
-                rb.linearVelocity = Vector3.zero;
-                rb.angularVelocity = Vector3.zero;
-            }
+            // Body + stick + velocity zeroing (B1692 removed Server_Teleport;
+            // GameApi mirrors what it did).
+            GameApi.TeleportPlayerBody(player.PlayerBody, pos + Vector3.up * 1f, Quaternion.Euler(0f, rot.eulerAngles.y, 0f));
             return true;
         }
 
@@ -1218,7 +1195,7 @@ namespace MyPuckMod
             }
             if (ownerId == ulong.MaxValue) return null;
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             return pm != null ? pm.GetPlayerByClientId(ownerId) : null;
         }
 
@@ -1259,7 +1236,7 @@ namespace MyPuckMod
         public static void TeleportAllToPlayerPosition()
         {
             if (!NetworkRoles.IsServer) return;
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             foreach (var p in pm.GetPlayers())
             {
@@ -1281,6 +1258,17 @@ namespace MyPuckMod
             TeleportPlayerBody(player, pos, rot);
         }
 
+        /// <summary>Move a player above the open-world platform using the server-authoritative teleport.</summary>
+        public static bool TeleportToOpenWorldSpawn(Player player)
+        {
+            if (!NetworkRoles.IsServer || !OpenWorldNetworkSync.ServerOpenWorldActive
+                || player == null || player.PlayerBody == null)
+                return false;
+
+            TeleportPlayerBody(player, OpenWorldSpawnPosition, Quaternion.identity);
+            return true;
+        }
+
         /// <summary>
         /// Shared teleport helper — prefers PlayerBody.Server_Teleport via
         /// reflection (resilient to signature churn) and falls back to a
@@ -1288,27 +1276,8 @@ namespace MyPuckMod
         /// </summary>
         private static void TeleportPlayerBody(Player player, Vector3 pos, Quaternion rot)
         {
-            try
-            {
-                var mi = player.PlayerBody.GetType().GetMethod(
-                    "Server_Teleport",
-                    new[] { typeof(Vector3), typeof(Quaternion) });
-                if (mi != null)
-                {
-                    mi.Invoke(player.PlayerBody, new object[] { pos, rot });
-                    return;
-                }
-            }
-            catch { }
-
-            Rigidbody rb = player.PlayerBody.GetComponent<Rigidbody>();
-            if (rb != null)
-            {
-                rb.position = pos;
-                rb.rotation = rot;
-                rb.linearVelocity = Vector3.zero;
-                rb.angularVelocity = Vector3.zero;
-            }
+            if (player == null) return;
+            GameApi.TeleportPlayerBody(player.PlayerBody, pos, rot);
         }
     }
 }

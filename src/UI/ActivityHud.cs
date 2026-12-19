@@ -230,6 +230,9 @@ namespace MyPuckMod.UI
             _countdownEndsAt = 0f;
             _scoreMode       = false;
             _scoreTimeText   = null;
+            // Score mode lets the time slot wrap (multi-line scoreboards);
+            // put it back to single-line for timer activities.
+            if (_timeLabel != null) _timeLabel.style.whiteSpace = StyleKeyword.Null;
             _participantKind = -1;
             // Clear any warning overlay too — if the activity itself
             // ends (target expired, server-side teardown) the warning
@@ -383,6 +386,7 @@ namespace MyPuckMod.UI
                 _timeLabel.style.display  = DisplayStyle.Flex;
                 _phaseLabel.text = _activeLabel;
                 _timeLabel.text  = _scoreTimeText ?? "";
+                _timeLabel.style.whiteSpace = WhiteSpace.Normal;
                 return;
             }
 
@@ -569,7 +573,7 @@ namespace MyPuckMod.UI
         {
             var nm = Unity.Netcode.NetworkManager.Singleton;
             if (nm == null) return null;
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return null;
             return pm.GetPlayerByClientId(nm.LocalClientId);
         }

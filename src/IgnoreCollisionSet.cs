@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -23,7 +24,7 @@ namespace MyPuckMod
     /// entered (ignore=true) or left (ignore=false) the set.  In the common
     /// steady state (same throwers, same stones) that's ZERO physics calls.
     ///
-    /// Pairs are keyed by their two collider InstanceIDs in canonical order, so
+    /// Pairs are keyed by their two collider entity IDs in canonical order, so
     /// (a,b) and (b,a) collapse to one entry and an iteration-order flip between
     /// frames doesn't read as a spurious remove+add.
     ///
@@ -39,6 +40,27 @@ namespace MyPuckMod
     /// </summary>
     internal sealed class IgnoreCollisionSet
     {
+        private struct PairKey : IEquatable<PairKey>
+        {
+            public EntityId First;
+            public EntityId Second;
+
+            public bool Equals(PairKey other)
+            {
+                return First == other.First && Second == other.Second;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is PairKey && Equals((PairKey)obj);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked { return (First.GetHashCode() * 397) ^ Second.GetHashCode(); }
+            }
+        }
+
         private struct Entry
         {
             public Collider A;
@@ -47,23 +69,23 @@ namespace MyPuckMod
         }
 
         // Pairs currently ignored in the physics scene.
-        private readonly Dictionary<long, Entry> _applied;
+        private readonly Dictionary<PairKey, Entry> _applied;
         // Pairs requested for the in-progress frame (cleared each BeginFrame).
-        private readonly Dictionary<long, Entry> _desired;
+        private readonly Dictionary<PairKey, Entry> _desired;
         // Reused scratch for the keys to remove (can't mutate a dict mid-enumeration).
-        private readonly List<long> _removeScratch = new List<long>(64);
+        private readonly List<PairKey> _removeScratch = new List<PairKey>(64);
 
         public IgnoreCollisionSet(int capacity = 128)
         {
-            _applied = new Dictionary<long, Entry>(capacity);
-            _desired = new Dictionary<long, Entry>(capacity);
+            _applied = new Dictionary<PairKey, Entry>(capacity);
+            _desired = new Dictionary<PairKey, Entry>(capacity);
         }
 
-        private static long Key(int idA, int idB)
+        private static PairKey Key(EntityId idA, EntityId idB)
         {
-            int lo = idA < idB ? idA : idB;
-            int hi = idA < idB ? idB : idA;
-            return ((long)lo << 32) | (uint)hi;
+            return idA < idB
+                ? new PairKey { First = idA, Second = idB }
+                : new PairKey { First = idB, Second = idA };
         }
 
         /// <summary>Start building this frame's desired set.</summary>
@@ -77,7 +99,7 @@ namespace MyPuckMod
         public void Want(Collider a, Collider b, Puck guard = null)
         {
             if (a == null || b == null) return;
-            long k = Key(a.GetInstanceID(), b.GetInstanceID());
+            PairKey k = Key(a.GetEntityId(), b.GetEntityId());
             // First writer wins; an unguarded request never gets a guard bolted
             // on, and we never generate the same pair twice with different
             // guards in practice (body and puck colliders are distinct).
@@ -88,15 +110,16 @@ namespace MyPuckMod
         /// <summary>Apply the diff against the previously-applied set.</summary>
         public void EndFrame()
         {
-            // Newly desired → start ignoring.
+            // Desired → ignore.  Re-assert pairs that are already applied too:
+            // Unity drops an ignore when either collider is disabled and
+            // re-enabled, so a one-shot call can silently lapse.
             foreach (var kv in _desired)
             {
-                if (_applied.ContainsKey(kv.Key)) continue;
                 var e = kv.Value;
                 if (e.A == null || e.B == null) continue;
                 try { Physics.IgnoreCollision(e.A, e.B, true); }
                 catch { continue; }
-                _applied[kv.Key] = e;
+                if (!_applied.ContainsKey(kv.Key)) _applied[kv.Key] = e;
             }
 
             // Applied but no longer desired → restore (subject to guard).
@@ -107,7 +130,7 @@ namespace MyPuckMod
 
             for (int i = 0; i < _removeScratch.Count; i++)
             {
-                long k = _removeScratch[i];
+                PairKey k = _removeScratch[i];
                 Entry e = _applied[k];
                 _applied.Remove(k);
                 Restore(e);

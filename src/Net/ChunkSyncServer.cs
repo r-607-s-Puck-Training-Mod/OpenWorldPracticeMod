@@ -17,8 +17,8 @@ namespace MyPuckMod.Net
     /// Lifecycle:
     ///   - <see cref="Enable"/> is called by <see cref="NetworkBoundsPatch.EnableOpenWorldPrecision"/>
     ///     once chunks are the active mode.  Harmony prefixes are installed
-    ///     on <c>Server_GatherSynchronizedObjectData</c> (the hysteresis
-    ///     sweep + tick-id stash) and on <c>Server_ForceSynchronizeClientId</c>
+    ///     on <c>Server_Tick</c> (the hysteresis sweep + server-time stash)
+    ///     and on <c>Server_ForceSynchronizeClientId</c>
     ///     (late-join bulk snapshot).  We also subscribe to the existing
     ///     SynchronizedObject spawn/despawn events so the tracked list stays
     ///     current.
@@ -30,10 +30,10 @@ namespace MyPuckMod.Net
     ///     Chunk size is 32 m so chunk-center is 16 m from any wall — there's
     ///     an 8 m deadband (12 m..20 m on either side) where neither chunk
     ///     triggers a flip.  No oscillation under realistic skate motion.
-    ///   - <see cref="DeferTicks"/> = 50 ticks (~500 ms @ 100 Hz).  Gives the
-    ///     reliable announce that much time to land before the first packet
-    ///     encoded with the new chunk goes out.  Server keeps encoding with
-    ///     the OLD chunk for those 50 ticks, so the object's distance from
+    ///   - <see cref="DeferTicks"/> = 50 server ticks. Gives the reliable
+    ///     announce time to land before the first packet encoded with the new
+    ///     chunk goes out. Server keeps encoding with the OLD chunk for those
+    ///     ticks, so the object's distance from
     ///     the old chunk center can grow to 20 m (at trip) + 5 m (skate
     ///     speed × 500 ms) ≈ 25 m, still well inside the ±50 m wire range.
     /// </summary>
@@ -50,21 +50,16 @@ namespace MyPuckMod.Net
         // and no flapping.
         private const float FlipOutMeters = 20f;
 
-        // Defer the actual switch by this many server ticks.  Long enough
-        // for the reliable announce to traverse normal network latency.
+        // Defer the actual switch by this many server ticks, scaled by the
+        // manager's TickInterval when calculating the switch server time.
         // Server keeps encoding with OLD chunk during the defer window;
         // the wire range (±50 m) easily contains the further drift.
         private const int DeferTicks = 50;
 
-        // Distance from the slot's active chunk centre at which we abandon
-        // the deferred-switch path and snap with an instant-apply announce.
-        // Wire range at vanilla precision is 32767/655 ≈ 50 m, so anything
-        // past ~48 m on either axis is one tick away from short overflow.
-        // Below this threshold the normal hysteresis + defer path handles
-        // the transition with no encode wrap (sprint drift during a 500 ms
-        // defer is ~7-15 m, well inside the buffer between 20 m hysteresis
-        // trip and this 48 m teleport snap).
-        private const float TeleportSnapMeters = 48f;
+        // The current position codec has a narrower X range than Z. Snap
+        // immediately before a deferred transition can exceed either range.
+        private const float TeleportSnapX = 23f;
+        private const float TeleportSnapZ = 48f;
 
         private const string HarmonyId = "openworldpractice.chunksync.server";
 
@@ -72,9 +67,9 @@ namespace MyPuckMod.Net
         private static bool _enabled;
         private static readonly List<SynchronizedObject> _tracked = new List<SynchronizedObject>();
 
-        // Reflection — read the manager's current tick id without inventing
-        // our own counter.  Same source the existing RPC uses.
-        private static FieldInfo _serverTickIdField;
+        // Reflection — read the manager's server time without inventing our
+        // own counter.
+        private static FieldInfo _serverTickTimeField;
 
         // ──────────────────────────────────────────────────────────────────
         // Lifecycle
@@ -91,19 +86,19 @@ namespace MyPuckMod.Net
 
             _enabled = true;
 
-            EventManager.AddEventListener("Event_Everyone_OnSynchronizedObjectSpawned", OnSpawnedEvent);
-            EventManager.AddEventListener("Event_Everyone_OnSynchronizedObjectDespawned", OnDespawnedEvent);
+            EventManager.Subscribe<SynchronizedObjectSpawned>(OnSpawnedEvent);
+            EventManager.Subscribe<SynchronizedObjectDespawned>(OnDespawnedEvent);
 
-            // Catch already-spawned synchronized objects.  Use the manager's
-            // private list via reflection — much simpler than re-deriving it.
-            var mgr = NetworkBehaviourSingleton<SynchronizedObjectManager>.Instance;
+            // Catch already-spawned synchronized objects from the current registry.
+            var mgr = GameApi.Find<SynchronizedObjectManager>();
             if (mgr != null)
             {
-                var listField = AccessTools.Field(typeof(SynchronizedObjectManager), "synchronizedObjects");
-                if (listField?.GetValue(mgr) is System.Collections.IEnumerable list)
+                var registryField = AccessTools.Field(typeof(SynchronizedObjectManager), "synchronizedObjectRegistry");
+                var registry = registryField?.GetValue(mgr) as SynchronizedObjectRegistry;
+                if (registry != null)
                 {
-                    foreach (var item in list)
-                        if (item is SynchronizedObject so && !_tracked.Contains(so))
+                    foreach (SynchronizedObject so in registry.Objects)
+                        if (so != null && !_tracked.Contains(so))
                         {
                             _tracked.Add(so);
                             InitializeSlotFor(so);
@@ -111,17 +106,17 @@ namespace MyPuckMod.Net
                 }
             }
 
-            _serverTickIdField = AccessTools.Field(typeof(SynchronizedObjectManager), "serverLastSentTickId");
+            _serverTickTimeField = AccessTools.Field(typeof(SynchronizedObjectManager), "serverTickTime");
 
             try
             {
                 if (_harmony == null) _harmony = new Harmony(HarmonyId);
 
-                var gather = AccessTools.Method(typeof(SynchronizedObjectManager), "Server_GatherSynchronizedObjectData");
-                if (gather != null)
-                    _harmony.Patch(gather, prefix: new HarmonyMethod(typeof(ChunkSyncServer), nameof(GatherPrefix)));
+                var serverTick = AccessTools.Method(typeof(SynchronizedObjectManager), "Server_Tick");
+                if (serverTick != null)
+                    _harmony.Patch(serverTick, prefix: new HarmonyMethod(typeof(ChunkSyncServer), nameof(ServerTickPrefix)));
                 else
-                    Debug.LogWarning("[OWP] ChunkSyncServer: Server_GatherSynchronizedObjectData not found — hysteresis sweep disabled.");
+                    Debug.LogWarning("[OWP] ChunkSyncServer: Server_Tick not found — hysteresis sweep disabled.");
 
                 var forceSync = AccessTools.Method(typeof(SynchronizedObjectManager), "Server_ForceSynchronizeClientId");
                 if (forceSync != null)
@@ -142,9 +137,10 @@ namespace MyPuckMod.Net
             if (!_enabled) return;
             _enabled = false;
 
-            EventManager.RemoveEventListener("Event_Everyone_OnSynchronizedObjectSpawned", OnSpawnedEvent);
-            EventManager.RemoveEventListener("Event_Everyone_OnSynchronizedObjectDespawned", OnDespawnedEvent);
+            EventManager.Unsubscribe<SynchronizedObjectSpawned>(OnSpawnedEvent);
+            EventManager.Unsubscribe<SynchronizedObjectDespawned>(OnDespawnedEvent);
             _tracked.Clear();
+            _lastBulkRequest.Clear();
 
             if (_harmony != null)
             {
@@ -158,27 +154,27 @@ namespace MyPuckMod.Net
         // Spawn / despawn — keep the tracked list in sync with the game.
         // ──────────────────────────────────────────────────────────────────
 
-        private static void OnSpawnedEvent(Dictionary<string, object> msg)
+        private static void OnSpawnedEvent(SynchronizedObjectSpawned message)
         {
             if (!_enabled) return;
-            if (!(msg["synchronizedObject"] is SynchronizedObject obj)) return;
+            SynchronizedObject obj = message.SynchronizedObject;
+            if (obj == null) return;
             if (_tracked.Contains(obj)) return;
             _tracked.Add(obj);
             InitializeSlotFor(obj);
         }
 
-        private static void OnDespawnedEvent(Dictionary<string, object> msg)
+        private static void OnDespawnedEvent(SynchronizedObjectDespawned message)
         {
             if (!_enabled) return;
-            if (!(msg["synchronizedObject"] is SynchronizedObject obj)) return;
+            SynchronizedObject obj = message.SynchronizedObject;
+            if (obj == null) return;
             _tracked.Remove(obj);
             ChunkRegistry.Remove((ushort)obj.NetworkObjectId);
         }
 
-        // internal so SyncObjectChunkPatches can defensively initialize a
-        // missing slot during the encode loop (covers a one-frame window
-        // where vanilla's synchronizedObjects list contains a SO but our
-        // _tracked list hasn't picked it up via the spawn event yet).
+        // Initialize a missing slot if the registry exposes an object before
+        // its spawn event has updated our tracked list.
         internal static void InitializeSlotFor(SynchronizedObject obj)
         {
             if (!_enabled || obj == null) return;
@@ -189,31 +185,24 @@ namespace MyPuckMod.Net
             // remote clients with the same instant-set marker so they likewise
             // initialize.  Host's own client side updates from the same
             // ApplyAnnounce here — CMM does NOT loop back to the sender.
-            ChunkRegistry.ApplyAnnounce(id, chunk, ChunkRegistry.NoSwitchTickId);
+            ChunkRegistry.ApplyAnnounce(id, chunk, ChunkRegistry.ImmediateSwitchTime);
             BroadcastInstant(id, chunk);
         }
 
         // ──────────────────────────────────────────────────────────────────
-        // Per-tick hysteresis sweep — Harmony prefix on Server_GatherSynchronizedObjectData.
-        //
-        // Runs AFTER Server_ServerTick incremented serverLastSentTickId, but
-        // BEFORE the gather encodes any object.  We:
-        //   1. Stash the current tick id for encode helpers to read.
-        //   2. For each tracked object, check hysteresis vs. its slot's
-        //      resolved chunk at the current tick id.  A pending switch
-        //      whose tick has arrived has already self-promoted inside
-        //      ResolveAt — no extra book-keeping needed.
-        //   3. If hysteresis trips, schedule a new pending switch and
-        //      broadcast the announce.
+        // Per-tick hysteresis sweep — runs before Server_Tick captures its snapshot.
         // ──────────────────────────────────────────────────────────────────
 
         // ReSharper disable once UnusedMember.Global
-        public static void GatherPrefix()
+        public static void ServerTickPrefix(SynchronizedObjectManager __instance, float deltaTime)
         {
-            if (!_enabled) return;
+            if (!_enabled || __instance == null) return;
+            if (_serverTickTimeField == null)
+                throw new MissingFieldException(typeof(SynchronizedObjectManager).FullName, "serverTickTime");
 
-            ushort tick = GetCurrentTickId();
-            ChunkRegistry.CurrentEncodeTickId = tick;
+            double serverTime = (double)_serverTickTimeField.GetValue(__instance) + deltaTime;
+            ChunkRegistry.CurrentEncodeTime = serverTime;
+            double switchServerTime = serverTime + DeferTicks * __instance.TickInterval;
 
             for (int i = _tracked.Count - 1; i >= 0; i--)
             {
@@ -236,7 +225,7 @@ namespace MyPuckMod.Net
                     continue;
                 }
 
-                ChunkCoord active = slot.ResolveAt(tick);
+                ChunkCoord active = slot.ResolveAt(serverTime);
 
                 // Teleport detector — hysteresis only steps ±1 chunk per
                 // announce, so a hard position write (TeleportPuck for
@@ -250,23 +239,21 @@ namespace MyPuckMod.Net
                 // value), and the visual snaps by ~32 m every 500 ms
                 // until the slot catches up.
                 //
-                // When the object is past TeleportSnapMeters from the
-                // resolved chunk centre on either axis, the very next
-                // encode is one tick away from short overflow — snap
-                // directly with an instant-apply announce so encoding is
-                // back inside the safe ±50 m wire range immediately.
-                // Normal hysteresis territory (20-48 m past centre) stays
+                // When the object nears the compressed range limit on either
+                // axis, snap to its nearest chunk immediately so encoding
+                // remains inside the signed-short range.
+                // Normal hysteresis territory (20-23 m on X) stays
                 // on the deferred-switch path below; we only divert when
                 // the deferred path can no longer absorb the drift.
                 float teleDx = worldPos.x - active.X * ChunkRegistry.ChunkSizeMeters;
                 float teleDz = worldPos.z - active.Z * ChunkRegistry.ChunkSizeMeters;
-                if (Mathf.Abs(teleDx) > TeleportSnapMeters
-                 || Mathf.Abs(teleDz) > TeleportSnapMeters)
+                if (Mathf.Abs(teleDx) > TeleportSnapX
+                 || Mathf.Abs(teleDz) > TeleportSnapZ)
                 {
                     ChunkCoord nearest = WorldToChunk(worldPos);
                     if (nearest != active)
                     {
-                        ChunkRegistry.ApplyAnnounce(id, nearest, ChunkRegistry.NoSwitchTickId);
+                        ChunkRegistry.ApplyAnnounce(id, nearest, ChunkRegistry.ImmediateSwitchTime);
                         BroadcastInstant(id, nearest);
                         continue;
                     }
@@ -276,13 +263,14 @@ namespace MyPuckMod.Net
 
                 if (target == active) continue;
                 // Already pending toward this target?  Don't re-announce.
-                if (slot.HasPending && slot.Pending == target && !TickGE(tick, slot.PendingTickId)) continue;
+                if (slot.HasPending && slot.Pending == target
+                    && serverTime < slot.PendingServerTime) continue;
 
-                ushort switchTick = (ushort)((tick + DeferTicks) % ushort.MaxValue);
+                double switchTime = switchServerTime;
                 // Apply locally first so OUR encoder agrees with what we
                 // just told everyone else; CMM doesn't loop back on the host.
-                ChunkRegistry.ApplyAnnounce(id, target, switchTick);
-                BroadcastSwitch(id, target, switchTick);
+                ChunkRegistry.ApplyAnnounce(id, target, switchTime);
+                BroadcastSwitch(id, target, switchTime);
             }
         }
 
@@ -299,6 +287,30 @@ namespace MyPuckMod.Net
         // ReSharper disable once UnusedMember.Global
         public static void ForceSyncPrefix(ulong clientId)
         {
+            SendBulkSnapshotTo(clientId);
+        }
+
+        // Clients ask for the table themselves once their CMM handler is up
+        // (ChunkSyncClient.Enable).  Workshop mods load on join, so the
+        // scene-sync-complete push above can land before the client has
+        // registered OWPMOD/Chunks, and NGO drops unhandled named messages
+        // silently.  Without a slot the client filter pins an object to its
+        // last transform, so pre-existing objects would freeze.
+        private const float BulkRequestMinIntervalSec = 1f;
+        private static readonly Dictionary<ulong, float> _lastBulkRequest = new Dictionary<ulong, float>();
+
+        public static void OnBulkRequest(ulong senderId)
+        {
+            if (!_enabled) return;
+            float now = Time.realtimeSinceStartup;
+            if (_lastBulkRequest.TryGetValue(senderId, out float last) && now - last < BulkRequestMinIntervalSec)
+                return;
+            _lastBulkRequest[senderId] = now;
+            SendBulkSnapshotTo(senderId);
+        }
+
+        public static void SendBulkSnapshotTo(ulong clientId)
+        {
             if (!_enabled) return;
             if (ChunkRegistry.Count == 0) return;
 
@@ -312,20 +324,20 @@ namespace MyPuckMod.Net
 
             try
             {
-                // Header (1 byte type + 2 bytes count) + up to N * 2 * 6 per
-                // entry (slots with a future pending switch take two entries).
+                // Header (1 byte type + 2 bytes count) + up to 2 entries
+                // per slot, each containing a 64-bit server time.
                 int est = 3 + ChunkRegistry.Count * 12 + 64;
                 var writer = new FastBufferWriter(est, Allocator.Temp, est * 4);
                 try
                 {
-                    // Snapshot the server's tick once so every slot resolves
-                    // against the same moment — the same tick the next
-                    // outgoing position packet will be encoded under.
-                    ushort tickNow = GetCurrentTickId();
+                    // Resolve all pending chunks against the same server time
+                    // used by the reliable synchronization snapshot.
+                    double serverTime = GetCurrentServerTime();
+                    ChunkRegistry.CurrentEncodeTime = serverTime;
 
                     // Count entries first so the wire-format count is exact.
-                    // Slots whose Pending tick is still in the future at
-                    // tickNow need TWO entries: an instant-apply for Current
+                    // Slots whose Pending time is still in the future need
+                    // TWO entries: an instant-apply for Current
                     // and a regular switch announce for Pending.  Without the
                     // second entry the late joiner only ever installs Current;
                     // when the server flips its encode offset at the pending
@@ -337,7 +349,8 @@ namespace MyPuckMod.Net
                     foreach (var kvp in ChunkRegistry.Snapshot())
                     {
                         var slot = kvp.Value;
-                        bool futurePending = slot.HasPending && !TickGE(tickNow, slot.PendingTickId);
+                        bool futurePending = slot.HasPending
+                            && serverTime < slot.PendingServerTime;
                         entryCount += (ushort)(futurePending ? 2 : 1);
                     }
 
@@ -347,39 +360,40 @@ namespace MyPuckMod.Net
                     foreach (var kvp in ChunkRegistry.Snapshot())
                     {
                         var slot = kvp.Value;
-                        bool futurePending = slot.HasPending && !TickGE(tickNow, slot.PendingTickId);
+                        bool futurePending = slot.HasPending
+                            && serverTime < slot.PendingServerTime;
 
                         if (futurePending)
                         {
                             // Instant Current first — the slot is brand new
                             // on the joiner, so this just seeds it.  Then a
-                            // switch announce with the real PendingTickId
-                            // installs Pending so the joiner's decode flips
-                            // at the same tick as the server's encode.
+                            // switch announce with the scheduled server time
+                            // installs Pending so its decoder flips at the
+                            // same server time as the encoder.
                             writer.WriteValueSafe(kvp.Key);
                             writer.WriteValueSafe(slot.Current.X);
                             writer.WriteValueSafe(slot.Current.Z);
-                            writer.WriteValueSafe(ChunkRegistry.NoSwitchTickId);
+                            writer.WriteValueSafe(ChunkRegistry.ImmediateSwitchTime);
 
                             writer.WriteValueSafe(kvp.Key);
                             writer.WriteValueSafe(slot.Pending.X);
                             writer.WriteValueSafe(slot.Pending.Z);
-                            writer.WriteValueSafe(slot.PendingTickId);
+                            writer.WriteValueSafe(slot.PendingServerTime);
                         }
                         else
                         {
-                            // No pending, or pending tick has already elapsed:
+                            // No pending, or pending time has elapsed:
                             // ResolveAt returns the chunk the server's encoder
                             // is using right now.  Sending Current in the
                             // already-elapsed case would install the wrong
                             // offset on the joiner and produce a persistent
                             // 1-chunk visual offset until the next hysteresis
                             // trip on that id.
-                            ChunkCoord resolved = slot.ResolveAt(tickNow);
+                            ChunkCoord resolved = slot.ResolveAt(serverTime);
                             writer.WriteValueSafe(kvp.Key);
                             writer.WriteValueSafe(resolved.X);
                             writer.WriteValueSafe(resolved.Z);
-                            writer.WriteValueSafe(ChunkRegistry.NoSwitchTickId);
+                            writer.WriteValueSafe(ChunkRegistry.ImmediateSwitchTime);
                         }
                     }
                     cmm.SendNamedMessage(CmmName, clientId, writer, NetworkDelivery.Reliable);
@@ -400,17 +414,17 @@ namespace MyPuckMod.Net
 
         private static void BroadcastInstant(ushort id, ChunkCoord chunk)
         {
-            // type 0 = single update, switchTick = NoSwitchTickId means
+            // type 0 = single update, negative switch time means
             // "apply immediately" on the receiver.
-            BroadcastSingle(id, chunk, ChunkRegistry.NoSwitchTickId);
+            BroadcastSingle(id, chunk, ChunkRegistry.ImmediateSwitchTime);
         }
 
-        private static void BroadcastSwitch(ushort id, ChunkCoord chunk, ushort switchTickId)
+        private static void BroadcastSwitch(ushort id, ChunkCoord chunk, double switchServerTime)
         {
-            BroadcastSingle(id, chunk, switchTickId);
+            BroadcastSingle(id, chunk, switchServerTime);
         }
 
-        private static void BroadcastSingle(ushort id, ChunkCoord chunk, ushort switchTickId)
+        private static void BroadcastSingle(ushort id, ChunkCoord chunk, double switchServerTime)
         {
             var nm = NetworkManager.Singleton;
             if (nm == null || !nm.IsServer) return;
@@ -424,15 +438,15 @@ namespace MyPuckMod.Net
 
             try
             {
-                // 1 (type) + 2 (id) + 1 (X) + 1 (Z) + 2 (switchTick) = 7 bytes.
-                var writer = new FastBufferWriter(8, Allocator.Temp, 32);
+                // 1 (type) + 2 (id) + 1 (X) + 1 (Z) + 8 (server time) = 13 bytes.
+                var writer = new FastBufferWriter(16, Allocator.Temp, 64);
                 try
                 {
                     writer.WriteValueSafe((byte)0); // single
                     writer.WriteValueSafe(id);
                     writer.WriteValueSafe(chunk.X);
                     writer.WriteValueSafe(chunk.Z);
-                    writer.WriteValueSafe(switchTickId);
+                    writer.WriteValueSafe(switchServerTime);
                     cmm.SendNamedMessageToAll(CmmName, writer, NetworkDelivery.Reliable);
                 }
                 finally { writer.Dispose(); }
@@ -474,14 +488,11 @@ namespace MyPuckMod.Net
             return new ChunkCoord((sbyte)nx, (sbyte)nz);
         }
 
-        private static ushort GetCurrentTickId()
+        private static double GetCurrentServerTime()
         {
-            var mgr = NetworkBehaviourSingleton<SynchronizedObjectManager>.Instance;
-            if (mgr == null || _serverTickIdField == null) return 0;
-            try { return (ushort)_serverTickIdField.GetValue(mgr); }
-            catch { return 0; }
+            var mgr = GameApi.Find<SynchronizedObjectManager>();
+            if (mgr == null || _serverTickTimeField == null) return 0d;
+            return (double)_serverTickTimeField.GetValue(mgr);
         }
-
-        private static bool TickGE(ushort a, ushort b) => (ushort)(a - b) < 32768;
     }
 }

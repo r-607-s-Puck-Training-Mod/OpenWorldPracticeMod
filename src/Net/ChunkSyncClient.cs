@@ -11,20 +11,20 @@ namespace MyPuckMod.Net
     ///
     /// Responsibilities:
     ///   1. Receive OWPMOD/Chunks reliable messages and apply them to the
-    ///      <see cref="ChunkRegistry"/>.  Single updates carry a future
-    ///      switch tickId so the offset doesn't take effect mid-handoff;
+    ///      <see cref="ChunkRegistry"/>. Single updates carry a future
+    ///      server time so the offset doesn't take effect mid-handoff;
     ///      bulk snapshots (sent on late join) carry the instant-apply
     ///      sentinel and overwrite Current directly.
-    ///   2. Stash the incoming RPC's tickId on <see cref="ChunkRegistry.CurrentDecodeTickId"/>
-    ///      before the original RPC body runs the decode loop.  Decode
-    ///      helpers read from there to resolve each slot's chunk for the
-    ///      packet's tickId.
+    ///   2. Stash the incoming tick header's server time before the receiver
+    ///      decodes position data. The position decoder uses it to resolve
+    ///      each slot's chunk for that packet.
     ///   3. Reject-filter incoming positions whose decoded delta from the
     ///      last-known position exceeds the chunk size.  This is the safety
     ///      net for the rare cross-channel race where an unreliable position
     ///      packet beats its reliable chunk announce to the client.  At most
-    ///      <see cref="MaxConsecutiveDrops"/> packets are dropped before we
-    ///      accept anyway, so legitimate teleports recover within ~50 ms.
+    ///      <see cref="MaxConsecutiveDrops"/> consecutive updates are dropped
+    ///      before we accept anyway, so legitimate teleports cannot freeze
+    ///      indefinitely.
     ///
     /// CMM handler registration is owned by <see cref="OpenWorldNetworkSync"/>
     /// so all CMM handler registration lives in one place.  We just publish
@@ -34,23 +34,17 @@ namespace MyPuckMod.Net
     public static class ChunkSyncClient
     {
         // Reject if the absolute delta on x OR z exceeds this many metres.
-        // chunkSize/2 = 16 m, so 16 m comfortably catches a 32 m chunk-mismatch
-        // glitch while letting normal motion through (skate speed × tick =
-        // ~0.15 m).  Also catches the "uninitialized slot decodes wrong by
+        // chunkSize/2 = 16 m, so this catches a 32 m chunk-mismatch while
+        // letting normal motion through (skate speed per update is small).
+        // Also catches the "uninitialized slot decodes wrong by
         // a full chunk" case during the spawn-vs-announce race.
         private const float RejectThresholdMeters = 16f;
 
-        // Stop dropping after this many in a row so a real teleport (or a
-        // dropped announce that never recovers) doesn't freeze an object
-        // forever.  Was 5 (~50 ms @ 100 Hz) but that wasn't enough headroom
-        // on dedicated-server connections with ~100-200 ms RTT plus jitter:
-        // the cross-channel race window between an unreliable position
-        // packet beating its reliable chunk announce regularly exceeded
-        // 50 ms, the filter accepted the wrong-chunk decode, and the
-        // visual snapped by 32 m until the next correct packet.  20 ticks
-        // (~200 ms) covers typical dedicated-server RTT + a couple
-        // retransmits while still being well under the human-noticeable
-        // freeze window on a legitimate teleport.
+        // Stop dropping after this many consecutive updates so a real
+        // teleport or a delayed announce cannot freeze an object forever.
+        // This bounds the cross-channel race where an unreliable position
+        // packet arrives before its reliable chunk announce without assuming
+        // a particular server tick rate or connection latency.
         private const int MaxConsecutiveDrops = 20;
 
         private const string HarmonyId = "openworldpractice.chunksync.client";
@@ -58,8 +52,7 @@ namespace MyPuckMod.Net
         private static Harmony _harmony;
         private static bool _enabled;
 
-        // Per-object reject-filter state.  Keyed on the ushort NetworkObjectId
-        // that the encode/decode methods already use.
+        // Per-object reject-filter state keyed by the synchronized-object id.
         private struct FilterState
         {
             public Vector3 LastDecoded;
@@ -83,34 +76,34 @@ namespace MyPuckMod.Net
             {
                 if (_harmony == null) _harmony = new Harmony(HarmonyId);
 
-                // Prefix on the RPC method captures tickId for decode helpers.
-                // The RPC method runs in both send and execute stages — the
-                // value we stash is harmless in the send branch (nobody reads
-                // it before execute overwrites) and correct in the execute
-                // branch (where decoding actually happens).
-                var rpc = AccessTools.Method(typeof(SynchronizedObjectManager), "Server_SynchronizeObjectsRpc");
-                if (rpc != null)
-                    _harmony.Patch(rpc, prefix: new HarmonyMethod(typeof(ChunkSyncClient), nameof(RpcPrefix)));
+                var receiveTick = AccessTools.Method(typeof(SynchronizedObjectClientReceiver), "ReceiveTick");
+                if (receiveTick != null)
+                    _harmony.Patch(receiveTick, prefix: new HarmonyMethod(typeof(ChunkSyncClient), nameof(ReceiveTickPrefix)));
                 else
-                    Debug.LogWarning("[OWP] ChunkSyncClient: Server_SynchronizeObjectsRpc not found — tickId stash disabled.");
+                    Debug.LogWarning("[OWP] ChunkSyncClient: ReceiveTick not found — decode time tracking disabled.");
+                var receiveReliable = AccessTools.Method(typeof(SynchronizedObjectClientReceiver), "ReceiveReliable");
+                if (receiveReliable != null)
+                    _harmony.Patch(receiveReliable, prefix: new HarmonyMethod(typeof(ChunkSyncClient), nameof(ReceiveReliablePrefix)));
 
-                // Prefix on OnClientTick / OnClientSmoothTick: filter the
+                // Prefix on the current synchronized-object apply methods: filter the
                 // incoming position.  We modify position by ref so the
                 // original method writes whatever we leave there — replacing
                 // bad packets with the last good position effectively pauses
                 // the object until the next valid packet.
-                var tick   = AccessTools.Method(typeof(SynchronizedObject), "OnClientTick");
-                var smooth = AccessTools.Method(typeof(SynchronizedObject), "OnClientSmoothTick");
-                if (tick != null)
-                    _harmony.Patch(tick,   prefix: new HarmonyMethod(typeof(ChunkSyncClient), nameof(OnClientTickPrefix)));
-                if (smooth != null)
-                    _harmony.Patch(smooth, prefix: new HarmonyMethod(typeof(ChunkSyncClient), nameof(OnClientSmoothTickPrefix)));
+                var buffer = AccessTools.Method(typeof(SynchronizedObject), "Client_BufferSynchronizedObjectData");
+                if (buffer != null)
+                    _harmony.Patch(buffer, prefix: new HarmonyMethod(typeof(ChunkSyncClient), nameof(OnClientBufferPrefix)));
+                var reliable = AccessTools.Method(typeof(SynchronizedObject), "Client_ApplyReliableSynchronizedObjectData");
+                if (reliable != null)
+                    _harmony.Patch(reliable, prefix: new HarmonyMethod(typeof(ChunkSyncClient), nameof(OnClientReliablePrefix)));
 
                 // Track despawns to drop filter state for vanished ids.
-                EventManager.AddEventListener("Event_Everyone_OnSynchronizedObjectDespawned", OnDespawnedEvent);
+                EventManager.Subscribe<SynchronizedObjectDespawned>(OnDespawnedEvent);
 
                 Debug.Log("[OWP] ChunkSyncClient enabled (filter threshold " + RejectThresholdMeters
                           + " m, max " + MaxConsecutiveDrops + " consecutive drops).");
+
+                RequestBulkSnapshot();
             }
             catch (Exception ex)
             {
@@ -124,7 +117,7 @@ namespace MyPuckMod.Net
             _enabled = false;
             _filter.Clear();
 
-            EventManager.RemoveEventListener("Event_Everyone_OnSynchronizedObjectDespawned", OnDespawnedEvent);
+            EventManager.Unsubscribe<SynchronizedObjectDespawned>(OnDespawnedEvent);
 
             if (_harmony != null)
             {
@@ -134,9 +127,10 @@ namespace MyPuckMod.Net
             }
         }
 
-        private static void OnDespawnedEvent(Dictionary<string, object> msg)
+        private static void OnDespawnedEvent(SynchronizedObjectDespawned message)
         {
-            if (!(msg["synchronizedObject"] is SynchronizedObject obj)) return;
+            SynchronizedObject obj = message.SynchronizedObject;
+            if (obj == null) return;
             ushort id = (ushort)obj.NetworkObjectId;
             _filter.Remove(id);
             // Mirror ChunkSyncServer's despawn cleanup so a recycled
@@ -153,19 +147,30 @@ namespace MyPuckMod.Net
         // CMM message handler — registered by OpenWorldNetworkSync.
         // Wire format:
         //   byte type    (0 = single, 1 = bulk)
-        //   single:  ushort id, sbyte cx, sbyte cz, ushort switchTickId
-        //   bulk:    ushort count, then count × { ushort id, sbyte cx, sbyte cz, ushort switchTickId }
-        // switchTickId == ChunkRegistry.NoSwitchTickId (0xFFFF) means
-        // "apply immediately", used by the late-join bulk and the spawn
+        //   single:  ushort id, sbyte cx, sbyte cz, double switchServerTime
+        //   bulk:    ushort count, then count × { ushort id, sbyte cx, sbyte cz, double switchServerTime }
+        // A negative switch time means "apply immediately", used by the late-join bulk and the spawn
         // initial-state broadcast.
         // ──────────────────────────────────────────────────────────────────
 
         public static void OnChunkMessage(ulong senderId, FastBufferReader reader)
         {
-            // Host doesn't receive its own CMM broadcasts — server-side code
-            // (ChunkSyncServer) already updates the registry for us.  This
-            // guard is mostly belt-and-braces.
-            if (NetworkRoles.IsServer) return;
+            // On the server the only valid message is a client's bulk request
+            // (type 2).  Host doesn't receive its own CMM broadcasts —
+            // server-side code (ChunkSyncServer) already updates the registry.
+            if (NetworkRoles.IsServer)
+            {
+                try
+                {
+                    reader.ReadValueSafe(out byte requestType);
+                    if (requestType == BulkRequestType) ChunkSyncServer.OnBulkRequest(senderId);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[OWP] ChunkSyncServer: bad OWPMOD/Chunks request from " + senderId + ": " + ex.Message);
+                }
+                return;
+            }
 
             try
             {
@@ -192,29 +197,55 @@ namespace MyPuckMod.Net
             }
         }
 
+        private const byte BulkRequestType = 2;
+
+        // Ask the server for its whole chunk table.  See
+        // ChunkSyncServer.OnBulkRequest for why the join-time push alone
+        // isn't enough.
+        private static void RequestBulkSnapshot()
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null || nm.IsServer || !nm.IsConnectedClient) return;
+            var cmm = nm.CustomMessagingManager;
+            if (cmm == null) return;
+            try
+            {
+                var writer = new FastBufferWriter(1, Unity.Collections.Allocator.Temp);
+                try
+                {
+                    writer.WriteValueSafe(BulkRequestType);
+                    cmm.SendNamedMessage(ChunkSyncServer.CmmName, NetworkManager.ServerClientId, writer, NetworkDelivery.Reliable);
+                }
+                finally { writer.Dispose(); }
+                Debug.Log("[OWP] ChunkSyncClient: requested chunk table from server.");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] ChunkSyncClient: chunk table request failed: " + ex.Message);
+            }
+        }
+
         private static void ReadSingle(FastBufferReader reader)
         {
             reader.ReadValueSafe(out ushort id);
             reader.ReadValueSafe(out sbyte  cx);
             reader.ReadValueSafe(out sbyte  cz);
-            reader.ReadValueSafe(out ushort switchTick);
+            reader.ReadValueSafe(out double switchServerTime);
             var chunk = new ChunkCoord(cx, cz);
-            ChunkRegistry.ApplyAnnounce(id, chunk, switchTick);
-            // Pre-seed the filter's baseline to the chunk centre so the very
-            // next position packet — which will decode to somewhere inside
-            // this chunk's wire range — is accepted instead of being treated
-            // as a teleport from (0,0,0).  Only seeds if filter is still
-            // uninitialised (don't clobber an already-running baseline).
+            ChunkRegistry.ApplyAnnounce(id, chunk, switchServerTime);
             SeedFilterBaseline(id, chunk);
         }
 
-        private static void SeedFilterBaseline(ushort id, ChunkCoord chunk)
+        private static void SeedFilterBaseline(ushort id, ChunkCoord announcedChunk)
         {
             if (_filter.TryGetValue(id, out var s) && s.Initialized) return;
+            ChunkCoord activeChunk = announcedChunk;
+            if (ChunkRegistry.TryGet(id, out var slot))
+                activeChunk = slot.ResolveAt(ChunkRegistry.CurrentDecodeTime);
             s.LastDecoded = new Vector3(
-                chunk.X * ChunkRegistry.ChunkSizeMeters,
+                activeChunk.X * ChunkRegistry.ChunkSizeMeters,
                 0f,
-                chunk.Z * ChunkRegistry.ChunkSizeMeters);
+                activeChunk.Z * ChunkRegistry.ChunkSizeMeters);
             s.Initialized = true;
             s.ConsecutiveDrops = 0;
             _filter[id] = s;
@@ -225,13 +256,20 @@ namespace MyPuckMod.Net
         // ──────────────────────────────────────────────────────────────────
 
         // ReSharper disable once UnusedMember.Global
-        public static void RpcPrefix(ushort tickId)
+        public static void ReceiveTickPrefix(SynchronizedObjectTickHeader tickHeader)
         {
-            ChunkRegistry.CurrentDecodeTickId = tickId;
+            ChunkRegistry.CurrentDecodeTime = tickHeader.ServerTime;
+        }
+
+        public static void ReceiveReliablePrefix(SynchronizedObjectTickHeader tickHeader)
+        {
+            ChunkRegistry.CurrentDecodeTime = tickHeader.ServerTime;
         }
 
         // ReSharper disable once UnusedMember.Global
-        public static void OnClientTickPrefix(SynchronizedObject __instance, ref Vector3 position)
+        public static void OnClientBufferPrefix(
+            SynchronizedObject __instance,
+            ref Vector3 position)
         {
             if (!_enabled || __instance == null) return;
             // Server / host: vanilla snap path doesn't need filtering.
@@ -241,7 +279,9 @@ namespace MyPuckMod.Net
         }
 
         // ReSharper disable once UnusedMember.Global
-        public static void OnClientSmoothTickPrefix(SynchronizedObject __instance, ref Vector3 position)
+        public static void OnClientReliablePrefix(
+            SynchronizedObject __instance,
+            ref Vector3 position)
         {
             if (!_enabled || __instance == null) return;
             if (NetworkManager.Singleton != null && NetworkManager.Singleton.IsServer) return;
@@ -252,7 +292,7 @@ namespace MyPuckMod.Net
         // Replaces `position` with a safe substitute when:
         //   1. Chunks are active but no slot has arrived yet for this id —
         //      we can't trust the decode, so pin to the current transform
-        //      position (OnClientTick will write transform.position to
+        //      position (the apply methods will write transform.position to
         //      transform.position; a one-tick no-op).
         //   2. The decoded delta from the last good value exceeds chunkSize/2
         //      on either X or Z, capped at MaxConsecutiveDrops in a row.
@@ -260,14 +300,37 @@ namespace MyPuckMod.Net
         //      where an unreliable position packet beats a reliable chunk
         //      announce.  After the cap, we accept anyway so legitimate
         //      teleports (or a missing announce) eventually land.
+        // Diagnostics: how often the filter overrides a decoded position.
+        // Logged every StatsIntervalSec while nonzero, so a "positions look
+        // wrong" report comes with evidence of whether this filter is the
+        // cause (pinnedNoSlot = objects frozen for lack of a chunk slot,
+        // dropped = updates rejected as >16 m jumps).
+        private const float StatsIntervalSec = 15f;
+        private static long _statAccepted, _statPinnedNoSlot, _statDropped;
+        private static float _nextStatsAt;
+
+        private static void MaybeLogStats()
+        {
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextStatsAt) return;
+            _nextStatsAt = now + StatsIntervalSec;
+            if (_statPinnedNoSlot == 0 && _statDropped == 0) { _statAccepted = 0; return; }
+            Debug.Log("[OWP] ChunkSyncClient filter (last " + StatsIntervalSec + " s): accepted=" + _statAccepted
+                      + " pinnedNoSlot=" + _statPinnedNoSlot + " dropped=" + _statDropped
+                      + " slots=" + ChunkRegistry.Count + ".");
+            _statAccepted = _statPinnedNoSlot = _statDropped = 0;
+        }
+
         private static void FilterAndPossiblyReplace(SynchronizedObject obj, ref Vector3 position)
         {
+            MaybeLogStats();
             ushort id = (ushort)obj.NetworkObjectId;
 
             // Case 1: chunks active but no slot — refuse to update.
             if (ChunkRegistry.ChunksActive && !ChunkRegistry.TryGet(id, out _))
             {
                 position = obj.transform.position;
+                _statPinnedNoSlot++;
                 return;
             }
 
@@ -296,9 +359,11 @@ namespace MyPuckMod.Net
                 position = s.LastDecoded;
                 s.ConsecutiveDrops++;
                 _filter[id] = s;
+                _statDropped++;
                 return;
             }
 
+            _statAccepted++;
             // Accept.  Reset the drop counter and roll the baseline forward.
             s.LastDecoded = position;
             s.ConsecutiveDrops = 0;

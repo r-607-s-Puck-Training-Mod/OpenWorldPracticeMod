@@ -156,6 +156,14 @@ namespace MyPuckMod.UI
         // (0) to a thick blizzard (1).  Only meaningful while SnowEnabled.
         // Defaults to a light 25%.  JsonUtility persists a plain float.
         public float SnowIntensity = 0.25f;
+
+        // ── Free blade (client-side / input) ─────────────────────────────
+        // When true, the local player's stick blade-angle clamp is widened from
+        // the vanilla ±4 steps (±50°) to the full sbyte range, letting the blade
+        // angle freely for toe-drag / deking practice.  Off by default; per-
+        // player and client-side (see FreeBlade), applied only while the mod is
+        // active.  JsonUtility persists the plain bool.
+        public bool FreeBlade = false;
     }
 
     /// <summary>
@@ -226,6 +234,37 @@ namespace MyPuckMod.UI
     public static class OWPKeybindManager
     {
         public static OWPKeybindConfig Config { get; private set; } = new OWPKeybindConfig();
+
+        // League Races 2-4 are run on Vanilla physics.  While a race is live
+        // the server tells each racer to force Vanilla locally; the player's
+        // own choice is remembered here and is what gets written to disk, so
+        // a crash mid-race never persists the forced preset.
+        private static bool _leagueRacePresetOverrideActive;
+        private static ConfigPreset _leagueRaceOriginalPreset;
+
+        public static bool LeagueRacePresetOverrideActive => _leagueRacePresetOverrideActive;
+
+        public static void SetLeagueRacePresetOverride(bool active)
+        {
+            if (active)
+            {
+                if (!_leagueRacePresetOverrideActive)
+                {
+                    LoadConfig();
+                    _leagueRaceOriginalPreset = Config.Preset;
+                    _leagueRacePresetOverrideActive = true;
+                }
+                Config.Preset = ConfigPreset.Vanilla;
+            }
+            else
+            {
+                if (!_leagueRacePresetOverrideActive) return;
+                _leagueRacePresetOverrideActive = false;
+                LoadConfig();
+                Config.Preset = _leagueRaceOriginalPreset;
+            }
+            OWPUI.Instance?.RefreshPresetSettings();
+        }
 
         /// <summary>
         /// Lazily-seed and return the user's Custom preset values.  Seeded
@@ -437,6 +476,9 @@ namespace MyPuckMod.UI
                 // gain so any already-attached AudioSources pick it up.  New
                 // attaches read MasterVolume during Setup, so this also covers
                 // the first-attach path when LoadConfig runs before OWP spawn.
+                if (_leagueRacePresetOverrideActive)
+                    Config.Preset = ConfigPreset.Vanilla;
+
                 TheatreVideoScreen.MasterVolume = Mathf.Clamp01(Config.ShowcaseVolume);
             }
             catch (Exception e)
@@ -450,6 +492,10 @@ namespace MyPuckMod.UI
         {
             try
             {
+                // Persist the player's own preset, never the race-forced Vanilla.
+                if (_leagueRacePresetOverrideActive)
+                    Config.Preset = _leagueRaceOriginalPreset;
+
                 // Seed the live Custom bundle when the player is on Custom so
                 // their selection always persists with real values (not empty).
                 if (Config.Preset == ConfigPreset.Custom && Config.CustomValues == null)
@@ -482,6 +528,11 @@ namespace MyPuckMod.UI
                 RebuildLookups();
             }
             catch (Exception e) { Debug.LogException(e); }
+            finally
+            {
+                if (_leagueRacePresetOverrideActive && Config != null)
+                    Config.Preset = ConfigPreset.Vanilla;
+            }
         }
 
         private static void AtomicWrite(string path, string content)

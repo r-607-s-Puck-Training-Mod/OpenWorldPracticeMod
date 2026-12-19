@@ -52,6 +52,10 @@ namespace MyPuckMod
         // time (the MM:SS they actually see), not raw wall-clock — so
         // accrued penalties bring the timeout forward.  3 minutes.
         public const float DNFTimeoutSeconds  = 180f;
+        // League Races 2-4 are longer courses with their own caps.
+        public const float LeagueRace2DNFTimeoutSeconds = 360f;
+        public const float LeagueRace3DNFTimeoutSeconds = 240f;
+        public const float LeagueRace4DNFTimeoutSeconds = 300f;
         // Countdown is 5 numbers (5, 4, ..., 1) at 1 sec each.  The
         // "GO!" text is shown AFTER the transition to Running for
         // GoDisplaySeconds so it coincides EXACTLY with the unfreeze /
@@ -84,6 +88,20 @@ namespace MyPuckMod
         // as a steady warning while the puck stays out of range, then
         // clears back to the normal objective once it's recovered.
         private const float PenaltyFlashSec      = 2.5f;
+        // Anti-shortcut (loop course): a checkpoint crossing's heading is only
+        // trusted above this body speed (m²/s², i.e. 0.5 m/s), and a later
+        // crossing counts as a turn-around when its heading dots the recorded
+        // forward below CheckpointBackwardDot (clearly backward, not a glancing
+        // near-perpendicular pass).
+        private const float CheckpointMinDirSpeedSq = 0.25f;
+        private const float CheckpointBackwardDot   = -0.25f;
+        // Net forward distance (m, along the entry heading) the body must gain
+        // from entering the checkpoint to fully leaving it for the crossing to
+        // count as a real through-pass.  Backing out the same side nets ≤0.
+        private const float CheckpointMinThroughDist = 0.1f;
+        // How long the red "WRONG WAY" HUD banner stays up after a bad
+        // checkpoint crossing (matched to the head-pop lifetime).
+        private const float WrongWayFlashSec = 2.5f;
         // How long the green "FINISHED 00:48" / DNF results screen sticks
         // around on each participant's HUD after a natural completion,
         // before the trial actually tears down.  Cancel / ForceCancel skip
@@ -110,13 +128,12 @@ namespace MyPuckMod
         // out-of-area auto-cancel check.  Keep in sync with the
         // AreaIndicators prefab's child name.
         private const string TimeTrialAreaName   = "TIME TRIAL";
-        // Spawn facing for time-trial slots, derived from a body→blade
-        // sample taken at slot B (Body (-126.201, 0.054, -76.223) →
-        // Blade (-128.879, 1.480, -77.445)).  All slots line up with
-        // the same first checkpoint, so the one rotation works for
-        // everyone.
-        private static readonly Quaternion TimeTrialFacingRot =
-            Quaternion.LookRotation(new Vector3(-2.678f, 0f, -1.222f));
+        // Spawn facing for the start slots of each course.  All slots of a
+        // course share one rotation (they line up on the same first gate).
+        private static readonly Quaternion TimeTrialFacingRot   = Quaternion.Euler(0f, 285f, 0f);
+        private static readonly Quaternion LeagueRace2FacingRot = Quaternion.Euler(0f, 180f, 0f);
+        private static readonly Quaternion LeagueRace3FacingRot = Quaternion.Euler(0f, 0f, 0f);
+        private static readonly Quaternion LeagueRace4FacingRot = Quaternion.Euler(0f, 15f, 0f);
         // HUD broadcast cadence — pushing per-frame floods CMM and
         // makes the time label tear-y on remote clients.  Once every
         // ~250 ms still feels live without spamming.
@@ -128,6 +145,12 @@ namespace MyPuckMod
         // spawning via PerPlayerConfigManager.SpawnBlocked for the
         // duration; cleared in FinalizeTrial.
         private static TimeTrialMode _mode = TimeTrialMode.Normal;
+        // 1 = the classic Time Trial course; 2-4 = League Races.
+        private static int _raceNumber = 1;
+        // League Race MMR only moves on a full 4-player race.
+        private static bool _leagueRaceMmrEligible;
+        // Each racer's own preset, restored after a League Race forces Vanilla.
+        private static readonly Dictionary<ulong, ConfigPreset> _leagueRaceOriginalPresets = new Dictionary<ulong, ConfigPreset>();
 
         private enum PlayerState
         {
@@ -143,18 +166,43 @@ namespace MyPuckMod
             public ulong  ClientId;
             public string Name;
             public PlayerState State;
+            // Gates this course has before the finish (1 for race 1).
+            public int CheckpointCount = 1;
             public float StartTimeAbs;   // Time.time when they crossed QueueArea
             public float FinishTimeAbs;  // Time.time when they crossed FinishLine
             public string DNFReason;
 
-            // Per-gate, per-body crossings.  Completion now requires
-            // BOTH the player body AND their puck to cross each gate
-            // (checkpoint + finish).  Losing the puck is no longer a
-            // DNF — you just can't finish until the puck makes it too.
-            public bool BodyCrossedCheckpoint;
-            public bool PuckCrossedCheckpoint;
+            // Per-gate, per-body crossings.  Completion requires BOTH the
+            // player body AND their puck to cross each gate (checkpoints +
+            // finish).  Losing the puck is no longer a DNF — you just can't
+            // finish until the puck makes it too.  Checkpoint K is bit K-1;
+            // race 1 only uses bit 0.
+            public uint BodyCheckpointMask;
+            public uint PuckCheckpointMask;
             public bool BodyCrossedFinish;
             public bool PuckCrossedFinish;
+
+            // Anti-shortcut (the course is a loop).  The direction the body
+            // first crossed the checkpoint, horizontal + normalized.  A legit
+            // run crosses the checkpoint once moving this way; the "go through
+            // then turn around" cheat re-crosses it BACKWARD on the way back to
+            // the finish.  A backward through-crossing revokes the checkpoint
+            // (see OnCheckpointTrigger), so the shortcut finish fails the
+            // CheckpointPassed gate and the racer has to skate the full loop.
+            public Vector3 CheckpointForward;
+            public bool    CheckpointForwardSet;
+            // Through-crossing tracking for the checkpoint gate.  The body is
+            // only credited once it ENTERS one side and LEAVES the far side —
+            // turning around while still inside the trigger and backing out the
+            // same side nets ~zero forward progress and doesn't count.  The gate
+            // can be several colliders, so reference-count the body's presence
+            // and judge the crossing once it has fully left.
+            public int     CpBodyInside;
+            public Vector3 CpEnterPos;
+            public Vector3 CpEnterVel;
+            // While in the future, the HUD objective shows a red "WRONG WAY"
+            // banner (set by EmitWrongWay when a checkpoint crossing is bad).
+            public float   WrongWayFlashUntilAbs;
 
             // Wall-clock the last puck-too-far penalty fired, to space
             // the +5s penalties to one per PenaltyCooldownSec while the
@@ -174,7 +222,11 @@ namespace MyPuckMod
             // respawner reads the plain "penalty!" cost.
             public bool LastPenaltyPuckFar;
 
-            public bool CheckpointPassed => BodyCrossedCheckpoint && PuckCrossedCheckpoint;
+            public uint AllCheckpointsMask => (uint)((1 << CheckpointCount) - 1);
+            public bool CheckpointPassed
+                => (BodyCheckpointMask & AllCheckpointsMask) == AllCheckpointsMask
+                && (PuckCheckpointMask & AllCheckpointsMask) == AllCheckpointsMask;
+            public bool BodyCrossedCheckpoint => (BodyCheckpointMask & 1u) != 0;
             // Finish requires BOTH the body AND the puck across the line
             // — same as the checkpoint.  You can't skip the puck-handling
             // by smashing the puck away and sending the body alone; the
@@ -217,6 +269,8 @@ namespace MyPuckMod
         private static bool  _leaderLabelActive;
 
         public static bool IsActive       => _state != GlobalState.Idle;
+        public static int  ActiveRaceNumber => _raceNumber;
+        public static bool IsRaceActive(int raceNumber) => _state != GlobalState.Idle && _raceNumber == raceNumber;
         public static bool IsParticipant(ulong clientId) => _players.ContainsKey(clientId);
 
         /// <summary>
@@ -285,12 +339,19 @@ namespace MyPuckMod
         /// (1–4 players).  Refuses if a trial is already in flight, no
         /// participants, or the QueueArea isn't spawned.
         /// </summary>
-        public static void Start(IList<ulong> participantIds, TimeTrialMode mode = TimeTrialMode.Normal)
+        public static void Start(IList<ulong> participantIds, TimeTrialMode mode = TimeTrialMode.Normal,
+                                 int raceNumber = 1, bool isLeagueRace = false)
         {
             if (!NetworkRoles.IsServer) return;
+            if (raceNumber < 1 || raceNumber > 4)
+            {
+                Debug.LogWarning("[OWP] TimeTrial.Start rejected unsupported race " + raceNumber + ".");
+                return;
+            }
             _mode = mode;
             Debug.Log("[OWP] TimeTrial.Start — participants=" + (participantIds?.Count ?? 0)
                       + " state=" + _state
+                      + " race=" + raceNumber
                       + " queueGate=" + (PuckAttackBehaviour.QueueAreaServerObj != null)
                       + " checkpointGate=" + (PuckAttackBehaviour.CheckPointServerObj != null)
                       + " finishGate=" + (PuckAttackBehaviour.FinishLineServerObj != null));
@@ -309,7 +370,11 @@ namespace MyPuckMod
             // Identify which gate is missing so the player can act on it
             // (typical fix: /worldreturn to respawn the open world).
             string missing = null;
-            if (PuckAttackBehaviour.QueueAreaServerObj  == null) missing = "Start Lobby";
+            if (raceNumber >= 2)
+            {
+                if (!LeagueRaceTracks.IsRaceReady(raceNumber)) missing = "Race " + raceNumber + " route gates";
+            }
+            else if (PuckAttackBehaviour.QueueAreaServerObj  == null) missing = "Start Lobby";
             else if (PuckAttackBehaviour.CheckPointServerObj == null) missing = "Checkpoint";
             else if (PuckAttackBehaviour.FinishLineServerObj == null) missing = "Finish Line";
             if (missing != null)
@@ -323,7 +388,7 @@ namespace MyPuckMod
             // Build participant entries.  Cap at MaxPlayers; ignore
             // duplicates + unresolvable ids.
             _players.Clear();
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             foreach (var id in participantIds)
             {
                 if (_players.ContainsKey(id)) continue;
@@ -337,8 +402,9 @@ namespace MyPuckMod
                 _players[id] = new Entry
                 {
                     ClientId = id,
-                    Name = p.Username != null ? p.Username.Value.ToString() : "Player",
+                    Name = p.Username != null ? p.Username.ToString() : "Player",
                     State = PlayerState.NotStarted,
+                    CheckpointCount = raceNumber >= 2 ? LeagueRaceTracks.GetCheckpointCount(raceNumber) : 1,
                 };
             }
             if (_players.Count == 0)
@@ -349,6 +415,26 @@ namespace MyPuckMod
                                  + participantIds.Count + " ids.");
                 return;
             }
+
+            PlayerRecords.CacheIdentities(_players.Keys);
+            _raceNumber = raceNumber;
+            _leagueRaceMmrEligible = isLeagueRace && _players.Count == MaxPlayers;
+            _leagueRaceOriginalPresets.Clear();
+            if (isLeagueRace)
+            {
+                foreach (var e in _players.Values)
+                {
+                    ConfigPreset preset = PerPlayerConfigManager.GetPresetFor(e.ClientId);
+                    _leagueRaceOriginalPresets[e.ClientId] = preset;
+                    if (preset != ConfigPreset.Vanilla)
+                    {
+                        PerPlayerConfigManager.SetPreset(e.ClientId, ConfigPreset.Vanilla);
+                        Feedback(e.ClientId, "League Races use the Vanilla config. Your previous preset will be restored when the race ends.");
+                    }
+                    OpenWorldNetworkSync.SetLeagueRacePresetOverrideForClient(e.ClientId, active: true);
+                }
+            }
+            OpenWorldNetworkSync.BroadcastLeagueRaceTrack((byte)raceNumber);
 
             // Teleport each participant to their start slot and spawn
             // them a fresh puck.  Puck spawning stays UNBLOCKED for the
@@ -528,7 +614,22 @@ namespace MyPuckMod
                 EmitPenaltyPop(entry.ClientId, player.PlayerBody.transform.position, SpawnPenaltySeconds);
         }
 
-        public static void OnTrigger_CheckPoint(ulong clientId, TriggerBodyKind kind)
+        /// <summary>
+        /// Checkpoint gate handler — fires on BOTH enter and exit (the body
+        /// path needs the exit to confirm a real through-crossing).
+        ///
+        /// Anti-shortcut (the course is a loop): the body is credited only when
+        /// it enters one side of the gate and fully leaves the FAR side.
+        /// Turning around while still inside and backing out the same side nets
+        /// ~zero forward progress and is ignored — that was the "turn around
+        /// without leaving the trigger" exploit.  A genuine BACKWARD through-
+        /// crossing (a full U-turn re-cross) revokes the checkpoint so the
+        /// shortcut finish fails the CheckpointPassed gate.  Players may run the
+        /// loop either direction; only reversing through the checkpoint is
+        /// caught.  The puck just latches on entry — the body's through-gate is
+        /// what blocks the cheat (both are required to pass).
+        /// </summary>
+        public static void OnCheckpointTrigger(ulong clientId, TriggerBodyKind kind, bool entering)
         {
             if (_state != GlobalState.Running) return;
             if (!_players.TryGetValue(clientId, out var entry)) return;
@@ -536,13 +637,132 @@ namespace MyPuckMod
             // Pre-start crossings are ignored — must skate out of queue first.
             if (entry.State == PlayerState.NotStarted) return;
 
-            bool wasPassed = entry.CheckpointPassed;
-            if (kind == TriggerBodyKind.Player) entry.BodyCrossedCheckpoint = true;
-            else                                 entry.PuckCrossedCheckpoint = true;
-
-            if (!wasPassed && entry.CheckpointPassed)
+            if (kind == TriggerBodyKind.Puck)
             {
-                entry.State = PlayerState.HitCheckpoint;
+                if (!entering) return;
+                bool wasPassedP = entry.CheckpointPassed;
+                entry.PuckCheckpointMask |= 1u;
+                if (!wasPassedP && entry.CheckpointPassed) entry.State = PlayerState.HitCheckpoint;
+                return;
+            }
+
+            // Body enter: record where + how fast it entered (first contact of
+            // a possibly multi-collider gate).
+            if (entering)
+            {
+                if (entry.CpBodyInside == 0)
+                {
+                    entry.CpEnterPos = GetBodyPos(clientId);
+                    entry.CpEnterVel = GetBodyHorizVel(clientId);
+                }
+                entry.CpBodyInside++;
+                return;
+            }
+
+            // Body exit — only judge once it has fully left the whole gate.
+            if (entry.CpBodyInside > 0) entry.CpBodyInside--;
+            if (entry.CpBodyInside > 0) return;
+
+            Vector3 enterVel = entry.CpEnterVel; enterVel.y = 0f;
+            if (enterVel.sqrMagnitude < CheckpointMinDirSpeedSq) return; // too slow to judge
+            Vector3 enterDir = enterVel.normalized;
+
+            Vector3 through = GetBodyPos(clientId) - entry.CpEnterPos; through.y = 0f;
+            float net = Vector3.Dot(through, enterDir);
+            if (net < CheckpointMinThroughDist)
+            {
+                // Entered the checkpoint but backed out the same side without
+                // passing through (the "turn around without leaving the
+                // trigger" trick).  Warn them they haven't cleared it — but
+                // only if they hadn't already passed it legitimately.
+                if (!entry.BodyCrossedCheckpoint) EmitWrongWay(entry);
+                return;
+            }
+
+            if (!entry.CheckpointForwardSet)
+            {
+                entry.CheckpointForward = enterDir;
+                entry.CheckpointForwardSet = true;
+                MarkBodyCheckpoint(entry);
+            }
+            else if (Vector3.Dot(enterDir, entry.CheckpointForward) < CheckpointBackwardDot)
+            {
+                // Backward through-crossing = turned around → revoke checkpoint.
+                if (entry.BodyCheckpointMask != 0 || entry.PuckCheckpointMask != 0)
+                {
+                    entry.BodyCheckpointMask = 0;
+                    entry.PuckCheckpointMask = 0;
+                    if (entry.State == PlayerState.HitCheckpoint)
+                        entry.State = PlayerState.InProgress;
+                }
+                EmitWrongWay(entry);
+            }
+            else
+            {
+                MarkBodyCheckpoint(entry);
+            }
+        }
+
+        private static void MarkBodyCheckpoint(Entry entry)
+        {
+            bool wasPassed = entry.CheckpointPassed;
+            entry.BodyCheckpointMask |= 1u;
+            if (!wasPassed && entry.CheckpointPassed) entry.State = PlayerState.HitCheckpoint;
+        }
+
+        // League Races 2-4 have no trigger volumes: Update_Server polls
+        // which overhead gate each racer is under (LeagueRaceTracks) and
+        // credits body + puck together.  Gates must be cleared in order.
+        private static void OnLeagueRacePlayerAboveCheckpoint(Entry entry, int checkpointIndex)
+        {
+            if (entry == null || entry.IsDone || entry.State == PlayerState.NotStarted) return;
+            if (checkpointIndex < 1 || checkpointIndex > entry.CheckpointCount) return;
+            uint earlier = (uint)((1 << (checkpointIndex - 1)) - 1);
+            if ((entry.BodyCheckpointMask & earlier) != earlier) return;
+            uint bit = 1u << (checkpointIndex - 1);
+            entry.BodyCheckpointMask |= bit;
+            entry.PuckCheckpointMask |= bit;
+            if (entry.CheckpointPassed) entry.State = PlayerState.HitCheckpoint;
+        }
+
+        private static void OnLeagueRacePlayerAboveFinish(Entry entry)
+        {
+            if (entry == null || entry.IsDone || entry.State == PlayerState.NotStarted) return;
+            if (!entry.CheckpointPassed) return;
+            entry.BodyCrossedFinish = true;
+            entry.PuckCrossedFinish = true;
+            entry.State = PlayerState.Finished;
+            entry.FinishTimeAbs = Time.time;
+            // League Race times are not Time Trial times — no TT PB write here.
+            Announce(entry.Name + " finished in " + FormatTime(entry.Elapsed(Time.time)) + ".");
+            CheckAllDone();
+        }
+
+        private static void PollLeagueRaceGates()
+        {
+            var pm = GameApi.Players;
+            if (pm == null) return;
+            foreach (var entry in _players.Values)
+            {
+                if (entry.IsDone || entry.State == PlayerState.NotStarted) continue;
+                Player p = pm.GetPlayerByClientId(entry.ClientId);
+                if (p == null || p.PlayerBody == null) continue;
+                byte above = LeagueRaceTracks.GetRaceGatesAboveMask(p, _raceNumber);
+                for (int i = 1; i <= entry.CheckpointCount; i++)
+                    if ((above & (1 << (i - 1))) != 0) OnLeagueRacePlayerAboveCheckpoint(entry, i);
+                if ((above & 0x80) != 0) OnLeagueRacePlayerAboveFinish(entry);
+                if (_state != GlobalState.Running) return;   // the last finisher ended the race
+            }
+        }
+
+        private static float CurrentTimeoutSeconds()
+        {
+            switch (_raceNumber)
+            {
+                case 2:  return LeagueRace2DNFTimeoutSeconds;
+                case 3:  return LeagueRace3DNFTimeoutSeconds;
+                case 4:  return LeagueRace4DNFTimeoutSeconds;
+                default: return DNFTimeoutSeconds;
             }
         }
 
@@ -627,6 +847,12 @@ namespace MyPuckMod
 
             if (_state == GlobalState.Running)
             {
+                if (_raceNumber >= 2)
+                {
+                    PollLeagueRaceGates();
+                    if (_state != GlobalState.Running) return;
+                }
+
                 // Out-of-area auto-cancel.  If every still-racing
                 // participant has wandered outside the AreaRegistry
                 // "TIME TRIAL" area, start the grace timer; reset the
@@ -638,8 +864,9 @@ namespace MyPuckMod
                 // the start slots are outside the TIME TRIAL area, so
                 // without this every trial would arm the cancel timer
                 // the instant GO! fires.
+                // Race 1 only: the League Race courses aren't AreaRegistry areas.
                 bool inStartupGrace = now - _runningStartedAtAbs < StartupGracePeriod;
-                if (!inStartupGrace && AllRacersOutOfArea())
+                if (_raceNumber == 1 && !inStartupGrace && AllRacersOutOfArea())
                 {
                     if (_outOfAreaCancelAtAbs <= 0f)
                     {
@@ -690,14 +917,16 @@ namespace MyPuckMod
                 // wall-clock — even for an entry whose Elapsed can't reach
                 // it (e.g. a pre-start state that would otherwise read 0
                 // and hang the trial forever).
-                bool hardCap = now - _runningStartedAtAbs >= DNFTimeoutSeconds;
+                float timeout = CurrentTimeoutSeconds();
+                int timeoutMin = Mathf.RoundToInt(timeout / 60f);
+                bool hardCap = now - _runningStartedAtAbs >= timeout;
                 foreach (var entry in _players.Values)
                 {
                     if (entry.IsDone) continue;
-                    if (!hardCap && entry.Elapsed(now) < DNFTimeoutSeconds) continue;
+                    if (!hardCap && entry.Elapsed(now) < timeout) continue;
                     entry.State     = PlayerState.DNF;
-                    entry.DNFReason = "3-minute timeout";
-                    Announce(entry.Name + " timed out (3:00).");
+                    entry.DNFReason = timeoutMin + "-minute timeout";
+                    Announce(entry.Name + " timed out (" + timeoutMin + ":00).");
                 }
 
                 CheckAllDone();
@@ -719,16 +948,34 @@ namespace MyPuckMod
 
         private static void TeleportParticipantsToStart()
         {
-            // Four authored start spots — cap is 4 players, one per slot.
-            var slotBases = new[]
+            // Four authored start spots per course — cap is 4 players, one per slot.
+            Vector3[] slotBases;
+            Quaternion facing;
+            switch (_raceNumber)
             {
-                ActivityTeleports.TimeTrialsA_Body,
-                ActivityTeleports.TimeTrialsB_Body,
-                ActivityTeleports.TimeTrialsC_Body,
-                ActivityTeleports.TimeTrialsD_Body,
-            };
+                case 2:
+                    slotBases = new[] { ActivityTeleports.LeagueRace2A_Body, ActivityTeleports.LeagueRace2B_Body,
+                                        ActivityTeleports.LeagueRace2C_Body, ActivityTeleports.LeagueRace2D_Body };
+                    facing = LeagueRace2FacingRot;
+                    break;
+                case 3:
+                    slotBases = new[] { ActivityTeleports.LeagueRace3A_Body, ActivityTeleports.LeagueRace3B_Body,
+                                        ActivityTeleports.LeagueRace3C_Body, ActivityTeleports.LeagueRace3D_Body };
+                    facing = LeagueRace3FacingRot;
+                    break;
+                case 4:
+                    slotBases = new[] { ActivityTeleports.LeagueRace4A_Body, ActivityTeleports.LeagueRace4B_Body,
+                                        ActivityTeleports.LeagueRace4C_Body, ActivityTeleports.LeagueRace4D_Body };
+                    facing = LeagueRace4FacingRot;
+                    break;
+                default:
+                    slotBases = new[] { ActivityTeleports.TimeTrialsA_Body, ActivityTeleports.TimeTrialsB_Body,
+                                        ActivityTeleports.TimeTrialsC_Body, ActivityTeleports.TimeTrialsD_Body };
+                    facing = TimeTrialFacingRot;
+                    break;
+            }
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             int idx = 0;
             foreach (var entry in _players.Values)
             {
@@ -736,9 +983,7 @@ namespace MyPuckMod
                 if (p == null) { idx++; continue; }
                 int slotIdx = Mathf.Min(idx, slotBases.Length - 1);
                 Vector3 spot = slotBases[slotIdx];
-                // All slots share the same facing — derived from the
-                // body→blade sample at slot B.
-                TeleportPlayer(p, spot, TimeTrialFacingRot);
+                TeleportPlayer(p, spot, facing);
                 // Fresh puck — initial spawn happens while _state is
                 // still Idle (we're between TeleportParticipantsToStart
                 // and the assignment to Countdown).  OnParticipantPuckSpawn
@@ -768,7 +1013,7 @@ namespace MyPuckMod
         /// </summary>
         private static void FreezeParticipantsForCountdown()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             foreach (var entry in _players.Values)
             {
@@ -780,7 +1025,7 @@ namespace MyPuckMod
 
         private static void UnfreezeParticipants()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             foreach (var entry in _players.Values)
             {
@@ -831,7 +1076,7 @@ namespace MyPuckMod
         /// </summary>
         private static void ApplyPuckPenalties(float now)
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             foreach (var entry in _players.Values)
             {
@@ -875,7 +1120,7 @@ namespace MyPuckMod
         // the cancel timer.
         private static bool AllRacersOutOfArea()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return false;
             int resolvable = 0;
             foreach (var entry in _players.Values)
@@ -914,22 +1159,7 @@ namespace MyPuckMod
         {
             if (player == null || player.PlayerBody == null) return;
             Vector3 lifted = pos + Vector3.up * 1f;
-            try
-            {
-                var mi = player.PlayerBody.GetType().GetMethod(
-                    "Server_Teleport",
-                    new[] { typeof(Vector3), typeof(Quaternion) });
-                if (mi != null) { mi.Invoke(player.PlayerBody, new object[] { lifted, rot }); return; }
-            }
-            catch { }
-            var rb = player.PlayerBody.GetComponent<Rigidbody>();
-            if (rb != null)
-            {
-                rb.position = lifted;
-                rb.rotation = rot;
-                rb.linearVelocity  = Vector3.zero;
-                rb.angularVelocity = Vector3.zero;
-            }
+            GameApi.TeleportPlayerBody(player.PlayerBody, lifted, rot);
         }
 
         private static void CheckAllDone()
@@ -961,14 +1191,38 @@ namespace MyPuckMod
             }
             finished.Sort((a, b) => a.Elapsed(now).CompareTo(b.Elapsed(now)));
 
-            Announce("─── Time Trial Results ───");
+            Announce(_raceNumber >= 2 ? "─── League Race " + _raceNumber + " Results ───" : "─── Time Trial Results ───");
+            // Placement groups for MMR: finishers within 0.01s tie; all DNFs share last.
+            var placements = new List<ulong[]>();
+            var group = new List<ulong>();
+            float groupTime = float.NaN;
             for (int i = 0; i < finished.Count; i++)
             {
-                Announce((i + 1) + ". " + finished[i].Name + ": " + FormatTime(finished[i].Elapsed(now)));
+                float t = finished[i].Elapsed(now);
+                Announce((i + 1) + ". " + finished[i].Name + ": " + FormatTime(t));
+                if (group.Count > 0 && Mathf.Abs(t - groupTime) >= 0.01f)
+                {
+                    placements.Add(group.ToArray());
+                    group.Clear();
+                }
+                group.Add(finished[i].ClientId);
+                groupTime = t;
             }
+            if (group.Count > 0) placements.Add(group.ToArray());
             foreach (var e in dnfs)
             {
                 Announce("DNF: " + e.Name + ", " + (e.DNFReason ?? "incomplete"));
+            }
+            if (dnfs.Count > 0)
+            {
+                var dnfIds = new ulong[dnfs.Count];
+                for (int i = 0; i < dnfs.Count; i++) dnfIds[i] = dnfs[i].ClientId;
+                placements.Add(dnfIds);
+            }
+            if (_leagueRaceMmrEligible && _players.Count == MaxPlayers)
+            {
+                foreach (string line in PlayerRecords.ApplyMmrPlacements(MmrCategory.LeagueRace, placements))
+                    Announce(line);
             }
 
             // Unfreeze immediately so the player can move around during
@@ -990,6 +1244,18 @@ namespace MyPuckMod
         private static void FinalizeTrial()
         {
             if (_state == GlobalState.Idle) return;
+
+            // Natural completion (results linger over) → report to Pucklympics.
+            // Cancels skip this; Pucklympics handles its own cancel path.
+            if (_state == GlobalState.Ending)
+            {
+                float t = Time.time;
+                foreach (var e in _players.Values)
+                {
+                    double value = e.State == PlayerState.Finished ? e.Elapsed(t) : double.PositiveInfinity;
+                    Pucklympics.RecordEventResult(MyPuckMod.Lobby.LobbyKind.TimeTrial, e.ClientId, value);
+                }
+            }
 
             // Belt-and-braces unfreeze — Cancel mid-countdown would
             // otherwise leave the participants stuck unable to skate.
@@ -1013,6 +1279,17 @@ namespace MyPuckMod
             // Normal mode.
             PerPlayerConfigManager.ClearSpawnBlockFor(MyPuckMod.Lobby.LobbyKind.TimeTrial);
 
+            // Hide the League Race route and give racers their own preset back.
+            OpenWorldNetworkSync.BroadcastLeagueRaceTrack(0);
+            var pmRestore = GameApi.Players;
+            foreach (var kv in _leagueRaceOriginalPresets)
+            {
+                if (pmRestore?.GetPlayerByClientId(kv.Key) == null) continue;
+                PerPlayerConfigManager.SetPreset(kv.Key, kv.Value);
+                OpenWorldNetworkSync.SetLeagueRacePresetOverrideForClient(kv.Key, active: false);
+            }
+            _leagueRaceOriginalPresets.Clear();
+
             // Drop the floating "Leader" head-label (if one was shown).
             if (_leaderLabelActive)
             {
@@ -1024,6 +1301,8 @@ namespace MyPuckMod
             _players.Clear();
             _state                = GlobalState.Idle;
             _mode                 = TimeTrialMode.Normal;
+            _raceNumber           = 1;
+            _leagueRaceMmrEligible = false;
             _resultsEndAbs        = 0f;
             _outOfAreaCancelAtAbs = 0f;
             _runningStartedAtAbs  = 0f;
@@ -1159,7 +1438,7 @@ namespace MyPuckMod
 
             if (_leaderLabelActive && _leaderLabelClientId == leader.ClientId) return;
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             Player p = pm != null ? pm.GetPlayerByClientId(leader.ClientId) : null;
             Vector3 headPos = (p != null && p.PlayerBody != null)
                 ? p.PlayerBody.transform.position : Vector3.zero;
@@ -1177,6 +1456,46 @@ namespace MyPuckMod
         }
 
         // Transient "+Ns" penalty pop over a racer's head (orange-red).
+        // Body horizontal velocity (Y zeroed — the loop is in the XZ plane),
+        // used by the checkpoint anti-shortcut to read crossing direction.
+        private static Vector3 GetBodyHorizVel(ulong clientId)
+        {
+            var pm = GameApi.Players;
+            var p = pm != null ? pm.GetPlayerByClientId(clientId) : null;
+            if (p == null || p.PlayerBody == null) return Vector3.zero;
+            var rb = p.PlayerBody.GetComponent<Rigidbody>();
+            if (rb == null) return Vector3.zero;
+            Vector3 v = rb.linearVelocity; v.y = 0f; return v;
+        }
+
+        private static Vector3 GetBodyPos(ulong clientId)
+        {
+            var pm = GameApi.Players;
+            var p = pm != null ? pm.GetPlayerByClientId(clientId) : null;
+            return p != null && p.PlayerBody != null ? p.PlayerBody.transform.position : Vector3.zero;
+        }
+
+        // Warn a racer they didn't clear the checkpoint the right way: a red
+        // "WRONG WAY" pop over their head AND a HUD objective-text flash (the
+        // pop sits above their own head, which is easy to miss in first person,
+        // so the HUD banner is what they'll actually read).  Fires when they
+        // back out of the checkpoint without passing through, or cross it
+        // backward (turn-around).
+        private static void EmitWrongWay(Entry entry)
+        {
+            entry.WrongWayFlashUntilAbs = Time.time + WrongWayFlashSec;
+            try
+            {
+                var pm = GameApi.Players;
+                var p = pm != null ? pm.GetPlayerByClientId(entry.ClientId) : null;
+                Vector3 pos = p != null && p.PlayerBody != null
+                    ? p.PlayerBody.transform.position : Vector3.zero;
+                OpenWorldNetworkSync.PopOverHead(entry.ClientId, pos, "WRONG WAY", new Color(1f, 0.30f, 0.30f), 2.5f);
+            }
+            catch (System.Exception ex)
+            { Debug.LogWarning("[OWP] TimeTrial wrong-way pop failed: " + ex.Message); }
+        }
+
         private static void EmitPenaltyPop(ulong clientId, Vector3 bodyPos, float seconds)
         {
             try
@@ -1213,6 +1532,12 @@ namespace MyPuckMod
                 return "<color=#FF5252>RETURN TO COURSE · " + secs + "s</color>";
             }
 
+            // Wrong-way banner — they backed out of / reversed through the
+            // checkpoint, so it didn't count.  Loud red so they turn back and
+            // actually skate through it.
+            if (!self.IsDone && now < self.WrongWayFlashUntilAbs)
+                return "<color=#FF3030>WRONG WAY - TURN AROUND</color>";
+
             // Penalty flash takes priority — it just happened, and the
             // MM:SS field jumping back by itself isn't obvious.  Skip
             // for already-done players so a late penalty doesn't overwrite
@@ -1236,6 +1561,18 @@ namespace MyPuckMod
                 return "<color=#33FF66>FINISHED " + FormatTime(self.Elapsed(now)) + "</color>";
 
             string objective;
+            if (!self.IsDone && _raceNumber >= 2)
+            {
+                if (self.CheckpointPassed) objective = "Skate over Finish!";
+                else
+                {
+                    int next = 1;
+                    while (next <= self.CheckpointCount && (self.BodyCheckpointMask & (1u << (next - 1))) != 0) next++;
+                    objective = "Skate over Checkpoint " + next + "!";
+                }
+                if (!multi || leader == null || leader == self) return objective;
+                return objective + " · LEADER " + leader.Name + " " + FormatTime(leader.Elapsed(now));
+            }
             switch (self.State)
             {
                 case PlayerState.NotStarted:    objective = "Puck to Checkpoint!"; break;

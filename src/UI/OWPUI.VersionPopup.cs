@@ -164,15 +164,8 @@ namespace MyPuckMod.UI
 
         private UITK.VisualElement ResolveUIRoot()
         {
-            if (_doc != null && _doc.rootVisualElement != null) return _doc.rootVisualElement;
-            try
-            {
-                var uiMgr = FindFirstObjectByType<UIManager>(FindObjectsInactive.Include);
-                _doc = uiMgr != null ? uiMgr.UIDocument
-                                     : FindFirstObjectByType<UITK.UIDocument>(FindObjectsInactive.Include);
-            }
-            catch { }
-            return _doc != null ? _doc.rootVisualElement : null;
+            try { return GameApi.UIRoot; }
+            catch { return null; }
         }
 
         private void DismissVersionPopup()

@@ -50,7 +50,14 @@ namespace MyPuckMod.Net
             TimerPausePatch.Enable();
             VotingDisablePatch.Enable();
             ChatBypassPatch.Enable();
+            DeveloperTagPatch.Enable();
             UnlimitedSpawnsPatch.Enable();
+            OpenWorldSpawnPatch.Enable();
+            // Theatre camera aid — steers the resting camera toward the screen
+            // when you're near it.  Self-gates on config + proximity + a
+            // spawned screen, so installing it here (whenever the mod is
+            // presence-active) is a no-op until you actually walk up.
+            TheatreAutoLook.Enable();
 
             // Push the local player's saved config preset up to the server
             // (or apply locally on a host) so the server knows which preset
@@ -89,6 +96,13 @@ namespace MyPuckMod.Net
             if (!Active) return;
             Active = false;
             Debug.Log("[OWP] ModPresence: INACTIVE (vanilla server or disconnected).");
+
+            // Leaving mid League Race: give the player their own preset back.
+            try { MyPuckMod.UI.OWPKeybindManager.SetLeagueRacePresetOverride(false); }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[OWP] ModPresence.Deactivate: League Race preset restore failed: " + ex.Message);
+            }
 
             // Tear down any lingering open-world visuals on this client.
             // Without this, leaving an OWP server (which fired Enter and
@@ -157,11 +171,12 @@ namespace MyPuckMod.Net
             TimerPausePatch.Disable();
             VotingDisablePatch.Disable();
             ChatBypassPatch.Disable();
+            DeveloperTagPatch.Disable();
             UnlimitedSpawnsPatch.Disable();
-            // Belt + braces: even if the IL patch lingers, force ActivePrecision
-            // back to vanilla so the local encode/decode matches a vanilla
-            // server's encode/decode if we just disconnected from a modded one.
-            // Disable() then removes the patch entirely.
+            OpenWorldSpawnPatch.Disable();
+            TheatreAutoLook.Disable();
+            // Clear chunk offsets and remove the codec patches so the local
+            // encode/decode path is vanilla after disconnect.
             NetworkBoundsPatch.Disable();
         }
     }

@@ -287,7 +287,7 @@ namespace MyPuckMod
                 obj.transform.position -= new Vector3(0f, bottomOffset, 0f);
             }
 
-            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.Zigzag, obj.transform.position, rotation, 1f);
+            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), Net.PropType.Zigzag, obj.transform.position, rotation, 1f);
             Debug.Log("Zigzag spawned + broadcast.");
         }
 
@@ -315,7 +315,7 @@ namespace MyPuckMod
             spawnedObjects.Add(obj);
             RelightRuntimePropVisual(obj);   // host renders the server instance — light it
 
-            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.GridReference, spawnPos, rotation, 1f);
+            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), Net.PropType.GridReference, spawnPos, rotation, 1f);
             Debug.Log("GridReference spawned + broadcast.");
         }
 
@@ -358,7 +358,7 @@ namespace MyPuckMod
             spawnedObjects.Add(obj);
             RelightRuntimePropVisual(obj);   // host renders the server instance — light it
 
-            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.Preset1, spawnPos, rotation, 1f);
+            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), Net.PropType.Preset1, spawnPos, rotation, 1f);
             Debug.Log("ncPreset1 spawned at center + broadcast.");
         }
 
@@ -392,7 +392,7 @@ namespace MyPuckMod
             if (puckBody != null)
                 puckBody.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
 
-            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.Preset1C, spawnPos, Quaternion.identity, 1f);
+            OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), Net.PropType.Preset1C, spawnPos, Quaternion.identity, 1f);
             Debug.Log("cPreset1 spawned + broadcast.");
         }
 
@@ -545,7 +545,7 @@ namespace MyPuckMod
             target.playerBody     = callerRb;
             target.mod            = this;
             target.ownerClientId  = caller.OwnerClientId;
-            target.ownerUsername  = caller.Username != null ? caller.Username.Value.ToString() : "?";
+            target.ownerUsername  = caller.Username != null ? caller.Username.ToString() : "?";
             target.variantLabel   = variantLabel;
             target.durationSeconds = 300f;  // 5 minutes
             ushort targetId = AllocPropId();
@@ -565,7 +565,7 @@ namespace MyPuckMod
             // Owner flows in the wire payload so each remote client can
             // colour the target based on whether they own it.
             OpenWorldNetworkSync.BroadcastPropSpawn(
-                targetId, PropType.Target, spawnPos, Quaternion.identity, scale,
+                targetId, Net.PropType.Target, spawnPos, Quaternion.identity, scale,
                 caller.OwnerClientId);
             Debug.Log("[OWP] " + variantLabel + " spawned for client " + caller.OwnerClientId
                       + " (scale=" + scale + ", id=" + targetId + ").");
@@ -669,8 +669,8 @@ namespace MyPuckMod
                     rb.useGravity = false;
                 }
 
-                OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.CGate,  spawnPos, rot, 1f);
-                OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), PropType.NCGate, spawnPos, rot, 1f);
+                OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), Net.PropType.CGate,  spawnPos, rot, 1f);
+                OpenWorldNetworkSync.BroadcastPropSpawn(AllocPropId(), Net.PropType.NCGate, spawnPos, rot, 1f);
             }
 
             Debug.Log("Spawned " + placedPositions.Count + " random gates (+ broadcast).");
@@ -869,7 +869,7 @@ namespace MyPuckMod
         // visible neutral colour rather than rendering pure white default.
         private static PlayerTeam ResolveTeamForClient(ulong clientId)
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             Player p = pm != null ? pm.GetPlayerByClientId(clientId) : null;
             return p != null ? p.Team : PlayerTeam.None;
         }

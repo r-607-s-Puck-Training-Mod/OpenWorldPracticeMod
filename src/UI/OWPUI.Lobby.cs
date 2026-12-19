@@ -52,6 +52,25 @@ namespace MyPuckMod.UI
         // forces a rebuild (see RefreshRunningActivityDetail) instead of the
         // button silently never appearing for the whole match.
         private readonly Dictionary<LobbyKind, bool> _runningCardCanKick = new Dictionary<LobbyKind, bool>();
+        // Same idea for the Pucklympics host's SKIP button.
+        private readonly Dictionary<LobbyKind, bool> _runningCardCanRequestSkip = new Dictionary<LobbyKind, bool>();
+
+        // ── Pucklympics overlays (top-right) ────────────────────────
+        private UITK.VisualElement _pucklympicsScoreboard;
+        private UITK.Label         _pucklympicsScoreboardText;
+        private UITK.VisualElement _pucklympicsPrompt;
+        private UITK.Label         _pucklympicsPromptText;
+        private byte               _pucklympicsPromptMode;   // Pucklympics.Prompt*; 0 = hidden
+
+        // ── Parkour "CTRL R to respawn" prompt ──────────────────────
+        private UITK.VisualElement _parkourRespawnPrompt;
+        public bool ParkourRespawnPromptVisible => _parkourRespawnPrompt != null
+            && _parkourRespawnPrompt.style.display == UITK.DisplayStyle.Flex;
+
+        // Close the UI when an activity starts (set from the network
+        // callback, acted on in Update on the main thread).
+        private volatile bool _activityStartUiClosePending;
+        private byte _lastObservedActivityMask;
 
         // ── Invite popup (sibling of darts challenge popup) ─────────
         private UITK.VisualElement _lobbyInvitePopup;
@@ -150,10 +169,13 @@ namespace MyPuckMod.UI
 
         private void BuildLobbySideUI(UITK.VisualElement root)
         {
+            BuildPucklympicsScoreboard(root);
+            BuildPucklympicsPrompt(root);
             BuildLobbyInvitePopup(root);
             BuildQueuePromptPanel(root);
             BuildLeaveGamePanel(root);
             BuildRespawnTipPanel(root);
+            BuildParkourRespawnPrompt(root);
             BuildIdleSpawnPromptPanel(root);
             BuildLobbySidePanel(root);
 
@@ -172,6 +194,9 @@ namespace MyPuckMod.UI
             OpenWorldNetworkSync.OnActiveActivityChanged += RefreshLobbyUI;
             OpenWorldNetworkSync.OnActiveActivityChanged -= RefreshQueuePrompt;
             OpenWorldNetworkSync.OnActiveActivityChanged += RefreshQueuePrompt;
+            _lastObservedActivityMask = OpenWorldNetworkSync.ActiveActivityMask;
+            OpenWorldNetworkSync.OnActiveActivityChanged -= QueueUiCloseOnActivityStart;
+            OpenWorldNetworkSync.OnActiveActivityChanged += QueueUiCloseOnActivityStart;
 
             // Leave-game prompt: driven by the per-frame PollQueueAreaPresence
             // (main thread) plus ActivityHud.OnStateChanged for instant
@@ -458,6 +483,7 @@ namespace MyPuckMod.UI
             _runningPlayersLabels.Clear();
             _runningModeLabels.Clear();
             _runningCardCanKick.Clear();
+            _runningCardCanRequestSkip.Clear();
 
             var snaps = OpenWorldNetworkSync.LobbySnapshots;
             int openCount = snaps != null ? snaps.Length : 0;
@@ -632,7 +658,9 @@ namespace MyPuckMod.UI
             // arrives after this card was built triggers a rebuild.
             bool canKick = LiveCardCanKick(kind);
             _runningCardCanKick[kind] = canKick;
-            if (selfParticipating || canKick)
+            bool canRequestSkip = LiveCardCanRequestPucklympicsSkip(kind, hasDetail, detail);
+            _runningCardCanRequestSkip[kind] = canRequestSkip;
+            if (selfParticipating || canKick || canRequestSkip)
             {
                 var actionRow = new UITK.VisualElement();
                 actionRow.style.flexDirection = UITK.FlexDirection.Row;
@@ -649,6 +677,13 @@ namespace MyPuckMod.UI
                     AddLobbyAction(actionRow, "KICK",
                         Danger, new Color(Danger.r * 0.35f, Danger.g * 0.2f, Danger.b * 0.2f, 1f),
                         () => ShowLobbyKickPickerModal(kind));
+
+                // Pucklympics host: skip the current event outright, or
+                // start a vote among the competitors.
+                if (canRequestSkip)
+                    AddLobbyAction(actionRow, detail.PromptMode == Pucklympics.PromptHostSkip ? "SKIP EVENT" : "START SKIP VOTE",
+                        Accent, new Color(Accent.r * 0.25f, Accent.g * 0.25f, Accent.b * 0.25f, 1f),
+                        () => SendLobbyAction(14, LobbyKind.Pucklympics, 0));
 
                 if (isAdmin)
                     AddLobbyAction(actionRow, "CANCEL",
@@ -670,6 +705,8 @@ namespace MyPuckMod.UI
         /// </summary>
         private void RefreshRunningActivityDetail()
         {
+            RefreshPucklympicsScoreboard();
+            RefreshPucklympicsPrompt();
             if (_lobbyList == null) return;
             var rows = OpenWorldNetworkSync.RunningActivities
                        ?? System.Array.Empty<OpenWorldNetworkSync.RunningActivitySnapshot>();
@@ -698,6 +735,12 @@ namespace MyPuckMod.UI
             for (int i = 0; i < rows.Length; i++)
             {
                 var kind = (LobbyKind)rows[i].Kind;
+                if (_runningCardCanRequestSkip.TryGetValue(kind, out var wasSkip)
+                    && wasSkip != LiveCardCanRequestPucklympicsSkip(kind, true, rows[i]))
+                {
+                    RefreshLobbyUI();
+                    return;
+                }
                 if (_runningCardCanKick.TryGetValue(kind, out var was) && was != LiveCardCanKick(kind))
                 {
                     RefreshLobbyUI();
@@ -752,6 +795,16 @@ namespace MyPuckMod.UI
         // Find the running-activity detail row for a kind.  Returns a
         // zeroed snapshot (and false) when none has arrived yet, so
         // callers can render empty defaults without null checks.
+        // The Pucklympics host gets a SKIP / START SKIP VOTE button while
+        // the server says one is available (PromptMode host-skip / vote).
+        private bool LiveCardCanRequestPucklympicsSkip(LobbyKind kind, bool hasDetail,
+                                                      OpenWorldNetworkSync.RunningActivitySnapshot detail)
+        {
+            if (kind != LobbyKind.Pucklympics || !hasDetail) return false;
+            if (detail.PromptMode != Pucklympics.PromptHostSkip && detail.PromptMode != Pucklympics.PromptHostStartVote) return false;
+            return detail.HostId == ResolveLocalClientId();
+        }
+
         private static bool TryGetRunningDetail(LobbyKind kind, out OpenWorldNetworkSync.RunningActivitySnapshot detail)
         {
             var rows = OpenWorldNetworkSync.RunningActivities;
@@ -799,6 +852,15 @@ namespace MyPuckMod.UI
                     case LobbyKind.CurlingDuel:
                         OpenWorldNetworkSync.SendCommandToServer("/owp_curling_cancel");
                         break;
+                    case LobbyKind.Parkour:
+                        OpenWorldNetworkSync.SendCommandToServer("/owp_parkour_cancel");
+                        break;
+                    case LobbyKind.PuckOff:
+                        OpenWorldNetworkSync.SendCommandToServer("/owp_puckoff_cancel");
+                        break;
+                    case LobbyKind.Pucklympics:
+                        SendLobbyAction(13, kind, 0);
+                        break;
                 }
             }
             catch (Exception ex)
@@ -817,6 +879,18 @@ namespace MyPuckMod.UI
             {
                 if (snap.Members[i].ClientId == selfId) { selfIsMember = true; break; }
             }
+            // Kind-specific roster rules, mirrored from ActivityLobby so the
+            // card can show whether LAUNCH would be accepted.
+            bool puckOffCountOk = kind != LobbyKind.PuckOff || snap.Members.Length == 2 || snap.Members.Length == 4;
+            bool pucklympicsCountOk = kind != LobbyKind.Pucklympics
+                || (snap.Members.Length == 1
+                    ? Pucklympics.IsValidPlayerCount(1, snap.Members[0].ClientId)
+                    : Pucklympics.IsValidPlayerCount(snap.Members.Length));
+            bool canLaunchNow = puckOffCountOk && pucklympicsCountOk && snap.Members.Length >= kind.MinMembers();
+            // Puck Off / Pucklympics colour the roster green when it's a valid size, red otherwise.
+            Color validColor = new Color(0.3f, 0.9f, 0.4f, 1f);
+            bool rosterColored = kind == LobbyKind.PuckOff || kind == LobbyKind.Pucklympics;
+            Color rosterColor = canLaunchNow ? validColor : Danger;
 
             var card = new UITK.VisualElement();
             card.style.marginBottom = 8;
@@ -876,14 +950,14 @@ namespace MyPuckMod.UI
                 row.style.marginTop = 2;
 
                 var dot = new UITK.Label(isHost ? "★" : "•");
-                dot.style.color = isHost ? Accent : TextMuted;
+                dot.style.color = rosterColored ? rosterColor : (isHost ? Accent : TextMuted);
                 dot.style.fontSize = 11;
                 dot.style.marginRight = 6;
                 ForceUIFont(dot);
                 row.Add(dot);
 
                 var name = new UITK.Label(string.IsNullOrEmpty(m.Name) ? "Player" : m.Name);
-                name.style.color = isHost ? Accent : TextPrimary;
+                name.style.color = rosterColored ? rosterColor : (isHost ? Accent : TextPrimary);
                 name.style.fontSize = 11;
                 name.style.flexGrow = 1;
                 ForceUIFont(name);
@@ -959,10 +1033,13 @@ namespace MyPuckMod.UI
                 }
                 else
                 {
-                    AddLobbyAction(actionRow, "LAUNCH",
-                        snap.Members.Length >= kind.MinMembers() ? Accent : new Color(0.4f, 0.4f, 0.45f, 1f),
+                    string launchLabel = kind == LobbyKind.PuckOff && !puckOffCountOk ? "2 OR 4 PLAYERS"
+                        : canLaunchNow || kind == LobbyKind.Pucklympics ? "LAUNCH"
+                        : "NEED " + kind.MinMembers() + " PLAYERS";
+                    AddLobbyAction(actionRow, launchLabel,
+                        canLaunchNow ? Accent : new Color(0.4f, 0.4f, 0.45f, 1f),
                         AccentDim,
-                        () => RequestLobbyLaunch(kind));
+                        canLaunchNow ? (Action)(() => RequestLobbyLaunch(kind)) : () => { });
                 }
                 // LEAVE hands the lobby off to the next member (server-side
                 // host handoff); CANCEL disbands it for everyone.
@@ -987,7 +1064,10 @@ namespace MyPuckMod.UI
             }
             else if (snap.Members.Length < max)
             {
-                AddLobbyAction(actionRow, "JOIN", Accent, AccentDim, () => SendLobbyAction(1, kind, 0));
+                if (kind.InviteOnly())
+                    AddLobbyAction(actionRow, "INVITE ONLY", TextDim, ButtonBg, () => { });
+                else
+                    AddLobbyAction(actionRow, "JOIN", Accent, AccentDim, () => SendLobbyAction(1, kind, 0));
             }
             else
             {
@@ -1056,7 +1136,16 @@ namespace MyPuckMod.UI
         private void RequestLobbyLaunch(LobbyKind kind)
         {
             SendLobbyAction(4, kind, 0);
+            CollapseLobbyPanel();
+            SetLobbySideUIVisible(false);
             if (_isVisible) HideUI();
+        }
+
+        private void CollapseLobbyPanel()
+        {
+            _lobbyPanelExpanded = false;
+            if (_lobbyPanel != null) _lobbyPanel.style.display = UITK.DisplayStyle.None;
+            UpdateLobbyTranslate();
         }
 
         /// <summary>
@@ -1067,10 +1156,16 @@ namespace MyPuckMod.UI
         /// mode gets locked in for the lobby.  Anything else uses the
         /// generic open opcode (0) and expands the lobby pullout.
         /// </summary>
-        private void RequestLobbyHost(LobbyKind kind)
+        private void RequestLobbyHost(LobbyKind kind, int timeTrialRaceNumber = 0)
         {
             if (kind == LobbyKind.DartsDuel)    { ShowDartsModePickerModal();    return; }
-            if (kind == LobbyKind.TimeTrial)    { ShowTimeTrialModePickerModal(); return; }
+            if (kind == LobbyKind.TimeTrial)
+            {
+                // 0 = the classic Time Trial; 1-4 = League Race N.
+                _timeTrialRaceNumber = timeTrialRaceNumber;
+                ShowTimeTrialModePickerModal();
+                return;
+            }
             if (kind == LobbyKind.SkeeballDuel) { ShowSkeeballModePickerModal();  return; }
             SendLobbyAction(0, kind, 0);
             // Only expand the side pullout if F1 is already open.
@@ -1136,7 +1231,7 @@ namespace MyPuckMod.UI
             var btnRow = new UITK.VisualElement();
             btnRow.style.flexDirection = UITK.FlexDirection.Row;
 
-            var acceptBtn = MakePopupButton("ACCEPT (Y)", Accent, AccentDim);
+            var acceptBtn = MakePopupButton("ACCEPT (TAB)", Accent, AccentDim);
             acceptBtn.clicked += () => TryAcceptLobbyInvite();
             btnRow.Add(acceptBtn);
 
@@ -1217,7 +1312,7 @@ namespace MyPuckMod.UI
             if (!LobbyInvitePopupVisible) return false;
             switch (key)
             {
-                case UnityEngine.InputSystem.Key.Y:
+                case UnityEngine.InputSystem.Key.Tab:
                     TryAcceptLobbyInvite();
                     return true;
                 case UnityEngine.InputSystem.Key.N:
@@ -1400,7 +1495,7 @@ namespace MyPuckMod.UI
             bool isSpectator = false;
             try
             {
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 ulong selfId = ResolveLocalClientId();
                 if (pm != null && selfId != ulong.MaxValue)
                 {
@@ -1425,6 +1520,7 @@ namespace MyPuckMod.UI
 
             // Respawn-puck start tip — transient; auto-hide on its timer.
             TickRespawnTip();
+            TickParkourRespawnPrompt();
 
             // Idle-puck nudge — transient; auto-hide on its timer.  Stays up
             // through an F1 open (unlike the respawn tip) so its checkbox is
@@ -1604,7 +1700,9 @@ namespace MyPuckMod.UI
                 {
                     _queuePromptStatus.text = "Your lobby. " + memberCount + "/" + max
                                               + " ready. Launch when everyone's in.";
-                    bool canLaunch = memberCount >= min;
+                    bool countOk = kind != LobbyKind.Pucklympics
+                        || Pucklympics.IsValidPlayerCount(memberCount, ResolveLocalClientId());
+                    bool canLaunch = memberCount >= min && countOk;
                     AddQueuePromptButton("LAUNCH (L)",
                         canLaunch ? Accent : disabled, AccentDim,
                         () =>
@@ -1640,9 +1738,16 @@ namespace MyPuckMod.UI
             {
                 _queuePromptStatus.text = (string.IsNullOrEmpty(hostName) ? "A host" : hostName)
                                           + " has a lobby open. " + memberCount + "/" + max + ".";
-                AddQueuePromptButton("JOIN (J)", Accent, AccentDim,
-                    () => SendLobbyAction(1, kind, 0));
-                QueuePromptJoinAvailable = true;
+                if (kind.InviteOnly())
+                {
+                    _queuePromptStatus.text += " Invite-only.";
+                }
+                else
+                {
+                    AddQueuePromptButton("JOIN (J)", Accent, AccentDim,
+                        () => SendLobbyAction(1, kind, 0));
+                    QueuePromptJoinAvailable = true;
+                }
             }
             else
             {
@@ -1826,6 +1931,17 @@ namespace MyPuckMod.UI
 
             LobbyKind kind = pk.Value;
 
+            // League Races 2-4 span the whole map — there's no "outside" to warn about.
+            if (kind == LobbyKind.TimeTrial
+                && OpenWorldNetworkSync.ActiveLeagueRaceNumber >= 2 && OpenWorldNetworkSync.ActiveLeagueRaceNumber <= 4)
+            {
+                _leaveGameOutsideSinceAbs = 0f;
+                _leaveGameDismissed = false;
+                _leaveGameShownKind = kind;
+                HideLeaveGamePrompt();
+                return;
+            }
+
             // Test the SAME out-of-area boundary each game uses to drive
             // its all-players auto-cancel countdown (<Game>.IsPositionInPlayArea):
             // when a single player crosses it, prompt just them.  If we
@@ -1834,7 +1950,7 @@ namespace MyPuckMod.UI
             bool insideArea = true;
             try
             {
-                var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                var pm = GameApi.Players;
                 if (pm != null && selfId != ulong.MaxValue)
                 {
                     var p = pm.GetPlayerByClientId(selfId);
@@ -2402,6 +2518,13 @@ namespace MyPuckMod.UI
                 case "__lobby_skeeball__":  kind = LobbyKind.SkeeballDuel; return true;
                 case "__lobby_curling__":   kind = LobbyKind.CurlingDuel;  return true;
                 case "__lobby_timetrial__": kind = LobbyKind.TimeTrial;    return true;
+                case "__lobby_parkour__":   kind = LobbyKind.Parkour;      return true;
+                case "__lobby_puckoff__":   kind = LobbyKind.PuckOff;      return true;
+                case "__lobby_timetrial_race1__":
+                case "__lobby_timetrial_race2__":
+                case "__lobby_timetrial_race3__":
+                case "__lobby_timetrial_race4__":
+                                            kind = LobbyKind.TimeTrial;    return true;
                 default:                    kind = LobbyKind.DartsDuel;    return false;
             }
         }
@@ -2414,6 +2537,8 @@ namespace MyPuckMod.UI
                 case "__lobby_skeeball_stop__":  kind = LobbyKind.SkeeballDuel; return true;
                 case "__lobby_curling_stop__":   kind = LobbyKind.CurlingDuel;  return true;
                 case "__lobby_timetrial_stop__": kind = LobbyKind.TimeTrial;    return true;
+                case "__lobby_parkour_stop__":   kind = LobbyKind.Parkour;      return true;
+                case "__lobby_puckoff_stop__":   kind = LobbyKind.PuckOff;      return true;
                 default:                         kind = LobbyKind.DartsDuel;    return false;
             }
         }
@@ -2451,6 +2576,216 @@ namespace MyPuckMod.UI
                     if (_activityPills[i] != null) StyleActivityPill(_activityPills[i], i);
                 }
             }
+        }
+            // ─────────────────────────────────────────────────────────────
+        // Activity start: close the F1 UI and every prompt
+        // ─────────────────────────────────────────────────────────────
+
+        // Network callback (may run off the main thread): flag a close when
+        // any activity bit turns on.  Update performs it.
+        private void QueueUiCloseOnActivityStart()
+        {
+            byte mask = OpenWorldNetworkSync.ActiveActivityMask;
+            if ((mask & ~_lastObservedActivityMask) != 0) _activityStartUiClosePending = true;
+            _lastObservedActivityMask = mask;
+        }
+
+        private void CloseUiForActivityStart()
+        {
+            HideAnyPickerModal();
+            if (_isVisible) HideUI();
+            SetLobbySideUIVisible(false);
+            HideChallengePopup();
+            HideLobbyInvitePopup();
+            HideRecordsTooltip();
+            HideLeaveGamePrompt();
+            HideRespawnTip();
+            HideIdleSpawnPrompt();
+            if (_queuePromptPanel != null) _queuePromptPanel.style.display = UITK.DisplayStyle.None;
+            if (_parkourRespawnPrompt != null) _parkourRespawnPrompt.style.display = UITK.DisplayStyle.None;
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // Pucklympics overlays
+        // ─────────────────────────────────────────────────────────────
+
+        private UITK.VisualElement MakeTopRightOverlay(string name, float top)
+        {
+            var ve = new UITK.VisualElement { name = name };
+            ve.style.position = UITK.Position.Absolute;
+            ve.style.top = top;
+            ve.style.right = 18;
+            ve.style.width = 300;
+            ve.style.paddingLeft = 12; ve.style.paddingRight = 12;
+            ve.style.paddingTop = 9;   ve.style.paddingBottom = 9;
+            ve.style.backgroundColor = new UITK.StyleColor(PanelBg);
+            ve.style.borderTopLeftRadius = 8; ve.style.borderTopRightRadius = 8;
+            ve.style.borderBottomLeftRadius = 8; ve.style.borderBottomRightRadius = 8;
+            SetBorderColor(ve, Accent);
+            SetBorderWidth(ve, 1f);
+            ve.style.display = UITK.DisplayStyle.None;
+            ve.pickingMode = UITK.PickingMode.Ignore;
+            return ve;
+        }
+
+        private void BuildPucklympicsScoreboard(UITK.VisualElement root)
+        {
+            _pucklympicsScoreboard = MakeTopRightOverlay("OWP_PucklympicsScoreboard", 18);
+            var title = new UITK.Label("PUCKLYMPICS");
+            title.style.color = Accent;
+            title.style.fontSize = 11;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 2;
+            ForceUIFont(title);
+            _pucklympicsScoreboard.Add(title);
+
+            _pucklympicsScoreboardText = new UITK.Label();
+            _pucklympicsScoreboardText.style.color = TextPrimary;
+            _pucklympicsScoreboardText.style.fontSize = 11;
+            _pucklympicsScoreboardText.style.whiteSpace = UITK.WhiteSpace.Normal;
+            _pucklympicsScoreboardText.style.marginTop = 4;
+            ForceUIFont(_pucklympicsScoreboardText);
+            _pucklympicsScoreboard.Add(_pucklympicsScoreboardText);
+            root.Add(_pucklympicsScoreboard);
+        }
+
+        private void BuildPucklympicsPrompt(UITK.VisualElement root)
+        {
+            _pucklympicsPrompt = MakeTopRightOverlay("OWP_PucklympicsPrompt", 185);
+            _pucklympicsPromptText = new UITK.Label();
+            _pucklympicsPromptText.style.color = TextPrimary;
+            _pucklympicsPromptText.style.fontSize = 12;
+            _pucklympicsPromptText.style.whiteSpace = UITK.WhiteSpace.Normal;
+            ForceUIFont(_pucklympicsPromptText);
+            _pucklympicsPrompt.Add(_pucklympicsPromptText);
+            root.Add(_pucklympicsPrompt);
+        }
+
+        private void RefreshPucklympicsScoreboard()
+        {
+            if (_pucklympicsScoreboard == null) return;
+            if (!TryGetRunningDetail(LobbyKind.Pucklympics, out var detail))
+            {
+                _pucklympicsScoreboard.style.display = UITK.DisplayStyle.None;
+                return;
+            }
+            // The server joins standings with "  |  "; one per line here.
+            _pucklympicsScoreboardText.text = (detail.ScoreText ?? "").Replace("  |  ", "\n");
+            _pucklympicsScoreboard.style.display = UITK.DisplayStyle.Flex;
+            _pucklympicsScoreboard.BringToFront();
+        }
+
+        // Competitor-only TAB prompt: "ready for the next event" or "vote to skip".
+        private void RefreshPucklympicsPrompt()
+        {
+            if (_pucklympicsPrompt == null) return;
+            _pucklympicsPromptMode = 0;
+            if (!TryGetRunningDetail(LobbyKind.Pucklympics, out var detail))
+            {
+                _pucklympicsPrompt.style.display = UITK.DisplayStyle.None;
+                return;
+            }
+            ulong self = ResolveLocalClientId();
+            bool competing = detail.PlayerIds != null && Array.IndexOf(detail.PlayerIds, self) >= 0;
+            byte mode = detail.PromptMode;
+            if (!competing || (mode != Pucklympics.PromptReady && mode != Pucklympics.PromptVote))
+            {
+                _pucklympicsPrompt.style.display = UITK.DisplayStyle.None;
+                return;
+            }
+            _pucklympicsPromptMode = mode;
+            _pucklympicsPromptText.text = detail.PromptText ?? "";
+            _pucklympicsPrompt.style.display = UITK.DisplayStyle.Flex;
+            _pucklympicsPrompt.BringToFront();
+        }
+
+        private bool TryHandlePucklympicsPromptHotkey(UnityEngine.InputSystem.Keyboard keyboard)
+        {
+            if (keyboard == null || IsChatOpen() || _isCapturing) return false;
+            if (_pucklympicsPromptMode == 0 || !keyboard.tabKey.wasPressedThisFrame) return false;
+            byte op;
+            if (_pucklympicsPromptMode == Pucklympics.PromptVote)   op = 15;   // vote skip
+            else if (_pucklympicsPromptMode == Pucklympics.PromptReady) op = 16;   // ready for next event
+            else return false;
+            OpenWorldNetworkSync.SendLobbyActionToServer(op, (byte)LobbyKind.Pucklympics, 0);
+            return true;
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // Parkour respawn prompt
+        // ─────────────────────────────────────────────────────────────
+
+        private void BuildParkourRespawnPrompt(UITK.VisualElement root)
+        {
+            _parkourRespawnPrompt = new UITK.VisualElement { name = "OWP_ParkourRespawnPrompt" };
+            var st = _parkourRespawnPrompt.style;
+            st.position = UITK.Position.Absolute;
+            st.left = new UITK.Length(50f, UITK.LengthUnit.Percent);
+            st.bottom = 140;
+            st.translate = new UITK.StyleTranslate(new UITK.Translate(new UITK.Length(-50f, UITK.LengthUnit.Percent), 0));
+            st.width = 360;
+            st.paddingLeft = 14; st.paddingRight = 14;
+            st.paddingTop = 12;  st.paddingBottom = 12;
+            st.backgroundColor = new UITK.StyleColor(PanelBg);
+            st.borderTopLeftRadius = 10; st.borderTopRightRadius = 10;
+            st.borderBottomLeftRadius = 10; st.borderBottomRightRadius = 10;
+            SetBorderColor(_parkourRespawnPrompt, Accent);
+            SetBorderWidth(_parkourRespawnPrompt, 1f);
+            st.display = UITK.DisplayStyle.None;
+            _parkourRespawnPrompt.RegisterCallback<UITK.PointerUpEvent>(e => e.StopPropagation());
+
+            var title = new UITK.Label("PARKOUR");
+            title.style.fontSize = 11;
+            title.style.color = TextDim;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.letterSpacing = 3;
+            title.style.marginBottom = 4;
+            ForceUIFont(title);
+            _parkourRespawnPrompt.Add(title);
+
+            var body = new UITK.Label("Press CTRL R to Respawn");
+            body.style.fontSize = 12;
+            body.style.color = TextPrimary;
+            ForceUIFont(body);
+            _parkourRespawnPrompt.Add(body);
+            root.Add(_parkourRespawnPrompt);
+        }
+
+        // Shown while racing Parkour and fallen below the course.
+        private void TickParkourRespawnPrompt()
+        {
+            if (_parkourRespawnPrompt == null) return;
+            var hud = UI.ActivityHud.Instance;
+            bool show = Net.ModPresence.Active && !_isVisible
+                        && hud != null && hud.IsActive && hud.ParticipantKind == LobbyKind.Parkour;
+            try
+            {
+                if (show)
+                {
+                    ulong self = ResolveLocalClientId();
+                    Player p = self != ulong.MaxValue ? GameApi.Players?.GetPlayerByClientId(self) : null;
+                    show = p != null && p.PlayerBody != null
+                           && ParkourMinigame.IsAtRespawnPromptPosition(p.PlayerBody.transform.position);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] Parkour respawn prompt update failed: " + ex.Message);
+                show = false;
+            }
+            var want = show ? UITK.DisplayStyle.Flex : UITK.DisplayStyle.None;
+            if (_parkourRespawnPrompt.style.display == want) return;
+            _parkourRespawnPrompt.style.display = want;
+            if (show) _parkourRespawnPrompt.BringToFront();
+        }
+
+        public bool TryHandleParkourRespawnHotkey(UnityEngine.InputSystem.Keyboard keyboard)
+        {
+            if (!ParkourRespawnPromptVisible || keyboard == null) return false;
+            bool ctrl = keyboard.leftCtrlKey.isPressed || keyboard.rightCtrlKey.isPressed;
+            if (!ctrl || !keyboard.rKey.wasPressedThisFrame) return false;
+            SendLobbyAction(12, LobbyKind.Parkour, 0);
+            return true;
         }
     }
 }

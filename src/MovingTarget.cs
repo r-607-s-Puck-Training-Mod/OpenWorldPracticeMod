@@ -63,7 +63,7 @@ namespace MyPuckMod
 
         // Cached delegate so we can unhook the player-body-spawn event on
         // Despawn without re-allocating a new closure each frame.
-        private System.Action<Dictionary<string, object>> _onPlayerBodySpawned;
+        private System.Action<PlayerBodySpawned> _onPlayerBodySpawned;
 
         // Per-puck debounce — keyed on puck GameObject InstanceID.  The
         // target prefab has several child MeshColliders, and a puck can
@@ -74,7 +74,8 @@ namespace MyPuckMod
         // puck immediately re-collides on the far side, ping-ponging the
         // counts up.  0.15 s is short enough that genuine consecutive hits
         // (puck rebounds back onto the target) still register.
-        private readonly Dictionary<int, float> _lastHitTimeByPuck = new Dictionary<int, float>();
+        private readonly Dictionary<EntityId, float> _lastHitTimeByPuck =
+            new Dictionary<EntityId, float>();
         private const float REHIT_IGNORE_SECONDS = 0.15f;
 
         // No-target-zone grace timer.  When the owner walks into the
@@ -114,7 +115,7 @@ namespace MyPuckMod
             // Late joiner support — apply the same ignore when new players
             // spawn their body after the target was created.
             _onPlayerBodySpawned = OnPlayerBodySpawned;
-            try { EventManager.AddEventListener("Event_Everyone_OnPlayerBodySpawned", _onPlayerBodySpawned); }
+            try { EventManager.Subscribe(_onPlayerBodySpawned); }
             catch (System.Exception ex) { Debug.LogWarning("[OWP] MovingTarget event hook failed: " + ex.Message); }
         }
 
@@ -138,23 +139,22 @@ namespace MyPuckMod
         {
             if (_onPlayerBodySpawned != null)
             {
-                try { EventManager.RemoveEventListener("Event_Everyone_OnPlayerBodySpawned", _onPlayerBodySpawned); }
+                try { EventManager.Unsubscribe(_onPlayerBodySpawned); }
                 catch { }
                 _onPlayerBodySpawned = null;
             }
         }
 
-        private void OnPlayerBodySpawned(Dictionary<string, object> msg)
+        private void OnPlayerBodySpawned(PlayerBodySpawned message)
         {
-            if (msg == null || !msg.ContainsKey("playerBody")) return;
-            var body = msg["playerBody"] as PlayerBody;
+            var body = message.PlayerBody;
             if (body == null) return;
             ApplyIgnoreCollisionForBody(body);
         }
 
         private void ApplyIgnoreCollisionForAllPlayers()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             foreach (var p in pm.GetPlayers())
             {
@@ -211,7 +211,7 @@ namespace MyPuckMod
             // respawns without bleeding old entries onto new pucks.
             if (puckComp != null)
             {
-                int pid = puckComp.gameObject.GetInstanceID();
+                EntityId pid = puckComp.gameObject.GetEntityId();
                 if (_lastHitTimeByPuck.TryGetValue(pid, out float lastT)
                     && Time.time - lastT < REHIT_IGNORE_SECONDS)
                     return;

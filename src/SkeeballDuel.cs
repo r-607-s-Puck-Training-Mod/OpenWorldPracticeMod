@@ -139,6 +139,8 @@ namespace MyPuckMod
         // (1 participant) ignores this — the solo branch in every code
         // path falls through to the time-based path regardless of mode.
         private static SkeeballGameMode _mode = SkeeballGameMode.Balls9;
+        // Skeeball MMR only moves on a full 4-player 9-ball game.
+        private static bool _skeeballMmrEligible;
 
         private class Entry
         {
@@ -275,7 +277,7 @@ namespace MyPuckMod
             }
 
             _players.Clear();
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             foreach (var id in participantIds)
             {
                 if (_players.ContainsKey(id)) continue;
@@ -289,7 +291,7 @@ namespace MyPuckMod
                 _players[id] = new Entry
                 {
                     ClientId = id,
-                    Name = p.Username != null ? p.Username.Value.ToString() : "Player",
+                    Name = p.Username != null ? p.Username.ToString() : "Player",
                     Score = 0,
                 };
             }
@@ -299,7 +301,9 @@ namespace MyPuckMod
                 return;
             }
 
+            PlayerRecords.CacheIdentities(_players.Keys);
             _mode = mode;
+            _skeeballMmrEligible = mode == SkeeballGameMode.Balls9 && _players.Count == 4;
             ShotsPerPlayer = ShotsForMode(mode);
 
             // Teleport everyone to the skeeball lane.  ActivityTeleporter
@@ -790,7 +794,7 @@ namespace MyPuckMod
 
         private static void TeleportParticipants()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
 
             // Per-spot facing toward the skeeball goal.  We don't have
@@ -835,22 +839,7 @@ namespace MyPuckMod
             if (player == null || player.PlayerBody == null) return;
             Quaternion yOnly = Quaternion.Euler(0f, rot.eulerAngles.y, 0f);
             Vector3 lifted   = pos + Vector3.up * 1f;
-            try
-            {
-                var mi = player.PlayerBody.GetType().GetMethod(
-                    "Server_Teleport",
-                    new[] { typeof(Vector3), typeof(Quaternion) });
-                if (mi != null) { mi.Invoke(player.PlayerBody, new object[] { lifted, yOnly }); return; }
-            }
-            catch { }
-            var rb = player.PlayerBody.GetComponent<Rigidbody>();
-            if (rb != null)
-            {
-                rb.position = lifted;
-                rb.rotation = yOnly;
-                rb.linearVelocity  = Vector3.zero;
-                rb.angularVelocity = Vector3.zero;
-            }
+            GameApi.TeleportPlayerBody(player.PlayerBody, lifted, yOnly);
         }
 
         /// <summary>
@@ -888,6 +877,27 @@ namespace MyPuckMod
                     Announce("Tie at " + top + ": " + string.Join(", ", winners));
             }
 
+            // MMR placements: higher score places first; equal scores tie.
+            if (_skeeballMmrEligible && sorted.Count == 4)
+            {
+                var placements = new List<ulong[]>();
+                var group = new List<ulong>();
+                int groupScore = int.MinValue;
+                foreach (var e in sorted)
+                {
+                    if (group.Count > 0 && e.Score != groupScore)
+                    {
+                        placements.Add(group.ToArray());
+                        group.Clear();
+                    }
+                    group.Add(e.ClientId);
+                    groupScore = e.Score;
+                }
+                if (group.Count > 0) placements.Add(group.ToArray());
+                foreach (string line in PlayerRecords.ApplyMmrPlacements(MmrCategory.Skeeball9Ball, placements))
+                    Announce(line);
+            }
+
             // Record everyone's individual score to the server-side PB
             // file, partitioned by mode (Balls6 / Balls9 / Balls16) so
             // each ball-count has its own leaderboard slot.
@@ -915,6 +925,12 @@ namespace MyPuckMod
         private static void FinalizeDuel()
         {
             if (_state == GlobalState.Idle) return;
+            // Natural completion → report to Pucklympics (cancels skip this).
+            if (_state == GlobalState.Ending)
+            {
+                foreach (var e in _players.Values)
+                    Pucklympics.RecordEventResult(MyPuckMod.Lobby.LobbyKind.SkeeballDuel, e.ClientId, e.Score);
+            }
             foreach (var entry in _players.Values)
             {
                 try { OpenWorldNetworkSync.SendActivityToClient(entry.ClientId, false, null, 0f); }
@@ -936,6 +952,7 @@ namespace MyPuckMod
             _players.Clear();
             _shotMiss.Clear();
             _turnOrder.Clear();
+            _skeeballMmrEligible  = false;
             _currentTurnIdx       = 0;
             _mode                 = SkeeballGameMode.Balls9; // default for the next round's chat-cmd path
             _state                = GlobalState.Idle;
@@ -952,7 +969,7 @@ namespace MyPuckMod
         // so a transient PlayerManager hiccup doesn't trip the timer.
         private static bool AllParticipantsOutOfArea()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return false;
             int resolvable = 0;
             foreach (var entry in _players.Values)
@@ -999,7 +1016,7 @@ namespace MyPuckMod
         /// </summary>
         private static void TickShotDetection()
         {
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
             float now = Time.time;
             bool turnBased = IsTurnBasedRound;

@@ -11,8 +11,7 @@ namespace MyPuckMod.Net
     ///
     /// Every <see cref="ScanIntervalSec"/> the server scans connected players
     /// and, for anyone whose body has dropped below <see cref="CatchPlaneY"/>,
-    /// zeroes their momentum and teleports them back to spawn (their vanilla
-    /// <see cref="Player.PlayerPosition"/>, falling back to the world origin).
+    /// zeroes their momentum and teleports them to the shared open-world spawn.
     ///
     /// Implemented as a Y threshold rather than a physical trigger volume so it
     /// needs no collider sizing or collision-matrix wiring (which this codebase
@@ -29,12 +28,6 @@ namespace MyPuckMod.Net
         // margin — no false positives — while still catching a fall early
         // enough to stay inside the open-world network position range.
         public const float CatchPlaneY = -25f;
-
-        // The world origin is where the platform spawns (SpawnOpenWorld places
-        // it at Vector3.zero, y=0.05).  Lifted so a caught player drops onto
-        // the platform rather than spawning inside it.  Only used when a
-        // player somehow has no PlayerPosition (spectator / odd state).
-        private static readonly Vector3 OriginSpawn = new Vector3(0f, 1.5f, 0f);
 
         // Scan cadence.  Fall recovery doesn't need per-frame response and the
         // scan walks every player, so keep it off the per-frame path.  At a
@@ -53,7 +46,7 @@ namespace MyPuckMod.Net
             if (now < _nextScanAbs) return;
             _nextScanAbs = now + ScanIntervalSec;
 
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
 
             // Defensive: this runs inside the per-frame server tick, which must
@@ -70,7 +63,7 @@ namespace MyPuckMod.Net
                 // Need a real, in-world body — skip spectators / no-body /
                 // replay players (they're not subject to falling).
                 if (p.PlayerBody == null) continue;
-                if (p.IsReplay != null && p.IsReplay.Value) continue;
+                if (p.IsReplay) continue;
 
                 Transform body = p.PlayerBody.transform;
                 if (body == null || body.position.y >= CatchPlaneY) continue;
@@ -83,10 +76,8 @@ namespace MyPuckMod.Net
         {
             try
             {
-                if (p.PlayerPosition != null && p.PlayerPosition.transform != null)
-                    PerPlayerConfigManager.TeleportToPlayerPosition(p);
-                else
-                    PerPlayerConfigManager.TeleportPlayerTo(p, OriginSpawn, Quaternion.identity);
+                if (!PerPlayerConfigManager.TeleportToOpenWorldSpawn(p))
+                    return;
 
                 // Belt-and-suspenders: a high downward fall velocity must be
                 // fully killed even if the underlying Server_Teleport leaves

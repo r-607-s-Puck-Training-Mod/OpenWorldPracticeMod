@@ -188,9 +188,9 @@ namespace MyPuckMod.Net
         private struct StickOriginals { public float Mass; public float ShaftGain; }
         private struct PuckOriginals  { public float Mass; public float Drag; public float MaxSpeed; public Vector3 StickTensor; }
 
-        private static readonly Dictionary<int, BodyOriginals>  _bodyOriginals  = new Dictionary<int, BodyOriginals>();
-        private static readonly Dictionary<int, StickOriginals> _stickOriginals = new Dictionary<int, StickOriginals>();
-        private static readonly Dictionary<int, PuckOriginals>  _puckOriginals  = new Dictionary<int, PuckOriginals>();
+        private static readonly Dictionary<EntityId, BodyOriginals>  _bodyOriginals  = new Dictionary<EntityId, BodyOriginals>();
+        private static readonly Dictionary<EntityId, StickOriginals> _stickOriginals = new Dictionary<EntityId, StickOriginals>();
+        private static readonly Dictionary<EntityId, PuckOriginals>  _puckOriginals  = new Dictionary<EntityId, PuckOriginals>();
 
         /// <summary>
         /// Apply the body-level preset values to <paramref name="body"/> (just
@@ -223,7 +223,7 @@ namespace MyPuckMod.Net
             if (puckLayer < 0) return;
             int puckBit = 1 << puckLayer;
 
-            int key = body.GetInstanceID();
+            EntityId key = body.GetEntityId();
             if (!_bodyOriginals.ContainsKey(key))
                 _bodyOriginals[key] = new BodyOriginals { GroinExcludeLayers = groinCollider.excludeLayers };
 
@@ -261,7 +261,7 @@ namespace MyPuckMod.Net
             var stickPlayer = stick.Player;
             EnsureFieldInfos();
 
-            int key = stick.GetInstanceID();
+            EntityId key = stick.GetEntityId();
             if (!_stickOriginals.ContainsKey(key))
             {
                 float origMass = stick.Rigidbody != null ? stick.Rigidbody.mass : 0f;
@@ -295,7 +295,7 @@ namespace MyPuckMod.Net
             if (puck == null || puck.Rigidbody == null) return;
             EnsureFieldInfos();
 
-            int key = puck.GetInstanceID();
+            EntityId key = puck.GetEntityId();
             if (!_puckOriginals.ContainsKey(key))
             {
                 float maxSpeed = _fieldPuckMaxSpeed != null ? (float)_fieldPuckMaxSpeed.GetValue(puck) : 0f;
@@ -336,17 +336,17 @@ namespace MyPuckMod.Net
         // PerPlayerConfigManager drop entries when the underlying object
         // goes away.
 
-        internal static void DropBodySnapshot(int instanceId)
+        internal static void DropBodySnapshot(EntityId instanceId)
         {
             _bodyOriginals.Remove(instanceId);
         }
 
-        internal static void DropStickSnapshot(int instanceId)
+        internal static void DropStickSnapshot(EntityId instanceId)
         {
             _stickOriginals.Remove(instanceId);
         }
 
-        internal static void DropPuckSnapshot(int instanceId)
+        internal static void DropPuckSnapshot(EntityId instanceId)
         {
             _puckOriginals.Remove(instanceId);
         }
@@ -362,7 +362,7 @@ namespace MyPuckMod.Net
         internal static void RestoreBodyToOriginal(PlayerBody body)
         {
             if (body == null) return;
-            if (!_bodyOriginals.TryGetValue(body.GetInstanceID(), out var orig)) return;
+            if (!_bodyOriginals.TryGetValue(body.GetEntityId(), out var orig)) return;
             var mesh = body.PlayerMesh;
             if (mesh == null || mesh.PlayerGroin == null) return;
             var groinCollider = mesh.PlayerGroin.GetComponentInChildren<Collider>();
@@ -373,7 +373,7 @@ namespace MyPuckMod.Net
         internal static void RestoreStickToOriginal(Stick stick)
         {
             if (stick == null) return;
-            if (!_stickOriginals.TryGetValue(stick.GetInstanceID(), out var orig)) return;
+            if (!_stickOriginals.TryGetValue(stick.GetEntityId(), out var orig)) return;
             EnsureFieldInfos();
             if (stick.Rigidbody != null) stick.Rigidbody.mass = orig.Mass;
             _fieldStickShaftGain?.SetValue(stick, orig.ShaftGain);
@@ -382,7 +382,7 @@ namespace MyPuckMod.Net
         internal static void RestorePuckToOriginal(Puck puck)
         {
             if (puck == null || puck.Rigidbody == null) return;
-            if (!_puckOriginals.TryGetValue(puck.GetInstanceID(), out var orig)) return;
+            if (!_puckOriginals.TryGetValue(puck.GetEntityId(), out var orig)) return;
             EnsureFieldInfos();
             puck.Rigidbody.mass          = orig.Mass;
             puck.Rigidbody.linearDamping = orig.Drag;
@@ -403,7 +403,7 @@ namespace MyPuckMod.Net
         public static void RestoreAllLiveAvatars()
         {
             if (!NetworkRoles.IsServer) return;
-            var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+            var pm = GameApi.Players;
             if (pm == null) return;
 
             foreach (var player in pm.GetPlayers())
@@ -450,7 +450,7 @@ namespace MyPuckMod.Net
     {
         // Per-instance slide-time tracker, replicating the reference's
         // FloatComponent.  Keyed by Movement instance ID.
-        private static readonly Dictionary<int, float> _slideTime = new Dictionary<int, float>();
+        private static readonly Dictionary<EntityId, float> _slideTime = new Dictionary<EntityId, float>();
 
         // Snapshot of prefab field values, captured on first non-Vanilla
         // application.  Used to restore on Vanilla switch — without this,
@@ -465,7 +465,7 @@ namespace MyPuckMod.Net
             public float ForwardsAccel, ForwardsSprintAccel, BackwardsAccel, BackwardsSprintAccel;
             public float MaxForwardsSpeed, MaxForwardsSprintSpeed, MaxBackwardsSpeed, MaxBackwardsSprintSpeed;
         }
-        private static readonly Dictionary<int, Originals> _originals = new Dictionary<int, Originals>();
+        private static readonly Dictionary<EntityId, Originals> _originals = new Dictionary<EntityId, Originals>();
 
         // Field cache for the force-restore path (RestoreInstance).  The
         // patch prefix uses Harmony's ___field bridge so we don't need
@@ -497,7 +497,7 @@ namespace MyPuckMod.Net
         internal static void RestoreInstance(Movement m)
         {
             if (m == null) return;
-            if (!_originals.TryGetValue(m.GetInstanceID(), out var orig)) return;
+            if (!_originals.TryGetValue(m.GetEntityId(), out var orig)) return;
             EnsureFields();
             _fTurnAccel?.SetValue(m, orig.TurnAccel);
             _fTurnBrakeAccel?.SetValue(m, orig.TurnBrakeAccel);
@@ -513,7 +513,7 @@ namespace MyPuckMod.Net
             _fMaxBackSprint?.SetValue(m, orig.MaxBackwardsSprintSpeed);
         }
 
-        internal static void DropSnapshot(int instanceId)
+        internal static void DropSnapshot(EntityId instanceId)
         {
             _originals.Remove(instanceId);
             _slideTime.Remove(instanceId);
@@ -529,9 +529,10 @@ namespace MyPuckMod.Net
             ref float ___maxBackwardsSpeed, ref float ___maxBackwardsSprintSpeed)
         {
             if (!NetworkRoles.IsServer) return;
-            if (__instance == null || __instance.PlayerBody == null) return;
-            int key = __instance.GetInstanceID();
-            var cfg = PlayerConfigPatches.PresetForBody(__instance.PlayerBody);
+            PlayerBody playerBody = GameApi.GetPlayerBody(__instance);
+            if (__instance == null || playerBody == null) return;
+            EntityId key = __instance.GetEntityId();
+            var cfg = PlayerConfigPatches.PresetForBody(playerBody);
 
             if (cfg == null)
             {
@@ -582,7 +583,7 @@ namespace MyPuckMod.Net
             // per tick so mid-session preset changes apply immediately,
             // but the writes are static (no speed-dependent scaling) and
             // the fwd/back accel fields are left at vanilla values.
-            if (PlayerConfigPatches.IsGoalieBody(__instance.PlayerBody))
+            if (PlayerConfigPatches.IsGoalieBody(playerBody))
             {
                 ___maxForwardsSpeed         = cfg.GoalieMaxForwardsSpeed;
                 ___maxForwardsSprintSpeed   = cfg.GoalieMaxForwardsSprintSpeed;
@@ -631,7 +632,7 @@ namespace MyPuckMod.Net
             float slideTimeLeft;
             _slideTime.TryGetValue(key, out slideTimeLeft);
 
-            if (__instance.PlayerBody.IsSliding.Value)
+            if (playerBody.IsSliding)
             {
                 ___turnAcceleration      = cfg.TurnAccelerationBase - speed * cfg.TurnAccelerationScaling;
                 ___turnBrakeAcceleration = cfg.TurnBrakeAccelerationBase - speed * cfg.TurnBrakeAccelerationScaling;
@@ -681,7 +682,7 @@ namespace MyPuckMod.Net
             public float SlideTurnMul, StopDrag, BalanceRecoveryTime, SlideDrag;
             public float StaminaRegen, SprintDrain, JumpDrain;
         }
-        private static readonly Dictionary<int, Originals> _originals = new Dictionary<int, Originals>();
+        private static readonly Dictionary<EntityId, Originals> _originals = new Dictionary<EntityId, Originals>();
 
         private static FieldInfo _fSlideTurnMul, _fStopDrag, _fBalanceRecovery, _fSlideDrag;
         private static FieldInfo _fStaminaRegen, _fSprintDrain, _fJumpDrain;
@@ -702,7 +703,7 @@ namespace MyPuckMod.Net
         internal static void RestoreInstance(PlayerBody b)
         {
             if (b == null) return;
-            if (!_originals.TryGetValue(b.GetInstanceID(), out var orig)) return;
+            if (!_originals.TryGetValue(b.GetEntityId(), out var orig)) return;
             EnsureFields();
             _fSlideTurnMul?.SetValue(b, orig.SlideTurnMul);
             _fStopDrag?.SetValue(b, orig.StopDrag);
@@ -713,7 +714,7 @@ namespace MyPuckMod.Net
             _fJumpDrain?.SetValue(b, orig.JumpDrain);
         }
 
-        internal static void DropSnapshot(int instanceId)
+        internal static void DropSnapshot(EntityId instanceId)
         {
             _originals.Remove(instanceId);
         }
@@ -727,11 +728,26 @@ namespace MyPuckMod.Net
         {
             if (!NetworkRoles.IsServer) return;
             if (__instance == null) return;
-            int key = __instance.GetInstanceID();
+            EntityId key = __instance.GetEntityId();
             var cfg = PlayerConfigPatches.PresetForBody(__instance);
 
             if (cfg == null)
             {
+                // Parkour overrides stamina below; snapshot the prefab values
+                // first so they come back once the player leaves the race.
+                if (!_originals.ContainsKey(key) && ParkourMinigame.IsParticipant(__instance.OwnerClientId))
+                {
+                    _originals[key] = new Originals
+                    {
+                        SlideTurnMul        = ___slideTurnMultiplier,
+                        StopDrag            = ___stopDrag,
+                        BalanceRecoveryTime = ___balanceRecoveryTime,
+                        SlideDrag           = ___slideDrag,
+                        StaminaRegen        = ___staminaRegenerationRate,
+                        SprintDrain         = ___sprintStaminaDrainRate,
+                        JumpDrain           = ___jumpStaminaDrain,
+                    };
+                }
                 if (_originals.TryGetValue(key, out var orig))
                 {
                     ___slideTurnMultiplier     = orig.SlideTurnMul;
@@ -742,6 +758,8 @@ namespace MyPuckMod.Net
                     ___sprintStaminaDrainRate  = orig.SprintDrain;
                     ___jumpStaminaDrain        = orig.JumpDrain;
                 }
+                ApplyParkourStamina(__instance, ref ___staminaRegenerationRate,
+                    ref ___sprintStaminaDrainRate, ref ___jumpStaminaDrain);
                 return;
             }
 
@@ -785,6 +803,10 @@ namespace MyPuckMod.Net
                 ___slideDrag = origGoalie.SlideDrag;
             }
 
+            if (ApplyParkourStamina(__instance, ref ___staminaRegenerationRate,
+                    ref ___sprintStaminaDrainRate, ref ___jumpStaminaDrain))
+                return;
+
             // Sprint stamina drain offset — adds back a fraction of the
             // drained stamina every other tick (matches StaminaPatch's
             // pattern).  Without this the SprintStaminaDrainRate field
@@ -794,13 +816,13 @@ namespace MyPuckMod.Net
             if (!SprintFrames.TryGetValue(__instance.NetworkObjectId, out frame))
                 frame = 0;
 
-            if (__instance.IsSprinting != null && __instance.IsSprinting.Value)
+            if (__instance.IsSprinting)
             {
                 frame++;
                 if (frame % 2 == 0)
                 {
-                    __instance.Stamina.Value += Time.fixedDeltaTime
-                                                * cfg.SprintStaminaDrainRateOffset * 2f;
+                    GameApi.AddStamina(__instance, Time.fixedDeltaTime
+                        * cfg.SprintStaminaDrainRateOffset * 2f);
                 }
             }
             else
@@ -808,6 +830,20 @@ namespace MyPuckMod.Net
                 frame = 0;
             }
             SprintFrames[__instance.NetworkObjectId] = frame;
+        }
+
+        /// <summary>
+        /// Parkour racers get effectively unlimited stamina: fast regen and no
+        /// sprint or jump drain.  Returns true when the override applied.
+        /// </summary>
+        private static bool ApplyParkourStamina(PlayerBody body, ref float regen, ref float sprintDrain, ref float jumpDrain)
+        {
+            if (!ParkourMinigame.IsParticipant(body.OwnerClientId)) return false;
+            regen = Mathf.Max(regen, 30f);
+            sprintDrain = 0f;
+            jumpDrain = 0f;
+            SprintFrames[body.NetworkObjectId] = 0;
+            return true;
         }
     }
 
@@ -831,7 +867,7 @@ namespace MyPuckMod.Net
     {
         // Snapshot of prefab angularForceMultiplier per VelocityLean instance.
         // Vanilla path restores from this when present.
-        private static readonly Dictionary<int, float> _originalAngular = new Dictionary<int, float>();
+        private static readonly Dictionary<EntityId, float> _originalAngular = new Dictionary<EntityId, float>();
 
         private static FieldInfo _fAngular;
         private static void EnsureFields()
@@ -843,12 +879,12 @@ namespace MyPuckMod.Net
         internal static void RestoreInstance(VelocityLean v)
         {
             if (v == null) return;
-            if (!_originalAngular.TryGetValue(v.GetInstanceID(), out var orig)) return;
+            if (!_originalAngular.TryGetValue(v.GetEntityId(), out var orig)) return;
             EnsureFields();
             _fAngular?.SetValue(v, orig);
         }
 
-        internal static void DropSnapshot(int instanceId)
+        internal static void DropSnapshot(EntityId instanceId)
         {
             _originalAngular.Remove(instanceId);
         }
@@ -861,7 +897,7 @@ namespace MyPuckMod.Net
             // VelocityLean lives on the same GameObject as PlayerBody.
             var body = __instance.GetComponent<PlayerBody>();
             if (body == null) return;
-            int key = __instance.GetInstanceID();
+            EntityId key = __instance.GetEntityId();
             var cfg = PlayerConfigPatches.PresetForBody(body);
 
             if (cfg == null)
@@ -968,7 +1004,7 @@ namespace MyPuckMod.Net
             // that path — they'd leave dead InstanceID entries behind.
             if (__instance != null)
             {
-                try { PlayerConfigPatches.DropPuckSnapshot(__instance.GetInstanceID()); }
+                try { PlayerConfigPatches.DropPuckSnapshot(__instance.GetEntityId()); }
                 catch { }
             }
         }
@@ -980,13 +1016,13 @@ namespace MyPuckMod.Net
         // Per-instance running average for the stick-speed-decay smoothing.
         // Mirrors the FloatComponent the reference attaches in Awake — we
         // store it externally so we don't have to add components per-frame.
-        private static readonly Dictionary<int, float> _runningAvg = new Dictionary<int, float>();
+        private static readonly Dictionary<EntityId, float> _runningAvg = new Dictionary<EntityId, float>();
 
         // Snapshot of prefab outputMin / outputMax / softCollisionForce.
         // Restored on Vanilla switch so the player's stick stops feeling
         // overdriven the moment they revert.
         private struct Originals { public float OutputMin, OutputMax, SoftCollisionForce; }
-        private static readonly Dictionary<int, Originals> _originals = new Dictionary<int, Originals>();
+        private static readonly Dictionary<EntityId, Originals> _originals = new Dictionary<EntityId, Originals>();
 
         private static FieldInfo _fOutputMin, _fOutputMax, _fSoftCollision;
         private static void EnsureFields()
@@ -1001,14 +1037,14 @@ namespace MyPuckMod.Net
         internal static void RestoreInstance(StickPositioner sp)
         {
             if (sp == null) return;
-            if (!_originals.TryGetValue(sp.GetInstanceID(), out var orig)) return;
+            if (!_originals.TryGetValue(sp.GetEntityId(), out var orig)) return;
             EnsureFields();
             _fOutputMin?.SetValue(sp, orig.OutputMin);
             _fOutputMax?.SetValue(sp, orig.OutputMax);
             _fSoftCollision?.SetValue(sp, orig.SoftCollisionForce);
         }
 
-        internal static void DropSnapshot(int instanceId)
+        internal static void DropSnapshot(EntityId instanceId)
         {
             _originals.Remove(instanceId);
             _runningAvg.Remove(instanceId);
@@ -1022,7 +1058,7 @@ namespace MyPuckMod.Net
             if (!NetworkRoles.IsServer) return;
             if (__instance == null || __instance.Player == null) return;
             // Goalie gating is centralized in PresetForStickPositioner.
-            int key = __instance.GetInstanceID();
+            EntityId key = __instance.GetEntityId();
             var cfg = PlayerConfigPatches.PresetForStickPositioner(__instance);
 
             if (cfg == null)
@@ -1088,11 +1124,12 @@ namespace MyPuckMod.Net
             float avg;
             _runningAvg.TryGetValue(key, out avg);
 
+            PlayerBody playerBody = __instance.PlayerBody;
             if (__instance.Stick != null && __instance.Stick.Rigidbody != null
-                && __instance.PlayerBody != null && __instance.PlayerBody.Rigidbody != null)
+                && playerBody != null && playerBody.Rigidbody != null)
             {
                 Vector3 tipVel = __instance.Stick.Rigidbody.GetPointVelocity(__instance.Stick.BladeHandlePosition);
-                Vector3 bodyVel = __instance.PlayerBody.Rigidbody.linearVelocity;
+                Vector3 bodyVel = playerBody.Rigidbody.linearVelocity;
                 float sample = (tipVel - bodyVel).magnitude;
                 avg += (sample - avg) / Mathf.Max(1, cfg.StickSpeedDecaySpan);
             }

@@ -306,9 +306,9 @@ namespace MyPuckMod
             {
                 case AnchorKind.Puck:
                     if (_anchorTf != null) return _anchorTf;
-                    var pkm = MonoBehaviourSingleton<PuckManager>.Instance;
+                    var pkm = GameApi.Find<PuckManager>();
                     if (pkm == null) return null;
-                    foreach (var puck in pkm.GetPucks())
+                    foreach (var puck in GameApi.GetPucks())
                     {
                         if (puck == null) continue;
                         if ((ushort)puck.NetworkObjectId != (ushort)_anchorId) continue;
@@ -319,7 +319,7 @@ namespace MyPuckMod
                 case AnchorKind.PlayerHead:
                     // Re-resolve every frame: the body transform is stable
                     // but cheap to fetch, and a respawn swaps the object.
-                    var pm = MonoBehaviourSingleton<PlayerManager>.Instance;
+                    var pm = GameApi.Players;
                     var player = pm != null ? pm.GetPlayerByClientId(_anchorId) : null;
                     return player != null && player.PlayerBody != null
                         ? player.PlayerBody.transform : null;

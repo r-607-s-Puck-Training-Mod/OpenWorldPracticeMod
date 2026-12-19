@@ -66,7 +66,6 @@ namespace MyPuckMod.Net
         private static StyleBackground _origMinimap;
         private static StyleLength _origHeight;
         private static StyleEnum<ScaleMode> _origScaleMode;
-        private static PlayerTeam _origTeam;
         private static Bounds _origBounds;
         private static bool _haveSnapshot;
         private static bool _hookedSquareGeom;
@@ -117,6 +116,13 @@ namespace MyPuckMod.Net
         private static Texture2D _outlineTexture;
         private static Texture2D _poiTexture;
 
+        // League Races 2-4 swap the outline layer for a per-race map
+        // (assets/LR Minimaps/Race N.png).  Falls back to outline.png when a
+        // race map is missing.  Each race is tried once per session.
+        private static readonly Dictionary<int, Texture2D> _raceOutlineTextures = new Dictionary<int, Texture2D>();
+        private static readonly HashSet<int> _raceOutlineLoadAttempts = new HashSet<int>();
+        private static int _activeLeagueRace;
+
         // ── Calibrated bounds (2-point solve) ───────────────────────────
         // The vanilla marker transform (decompiled UIMinimap.Update) is a
         // pure per-axis affine map:
@@ -138,7 +144,7 @@ namespace MyPuckMod.Net
 
         // Cached delegate for EventManager subscription so Disable can
         // unsubscribe without re-allocating a new closure.
-        private static Action<Dictionary<string, object>> _onLevelSpawned;
+        private static Action<LevelSpawned> _onLevelSpawned;
         private static bool _hookedLevelSpawn;
 
         public static void Enable()
@@ -289,6 +295,14 @@ namespace MyPuckMod.Net
         /// on every scene load and by the settings-panel toggle the moment
         /// the user clicks it (no need to re-Apply the whole minimap).
         /// </summary>
+        /// <summary>Show the outline for League Race <paramref name="raceNumber"/> (1-4); 0 restores the normal outline.</summary>
+        public static void SetLeagueRaceOutline(int raceNumber)
+        {
+            _activeLeagueRace = raceNumber >= 1 && raceNumber <= 4 ? raceNumber : 0;
+            if (_activeLeagueRace > 0) LoadRaceOutlineTexture(_activeLeagueRace);
+            if (_active) Apply();
+        }
+
         public static void ApplyPoiVisibility()
         {
             if (!_active) return;
@@ -333,7 +347,7 @@ namespace MyPuckMod.Net
             try
             {
                 if (_onLevelSpawned == null) _onLevelSpawned = OnLevelSpawned;
-                EventManager.AddEventListener("Event_Everyone_OnLevelSpawned", _onLevelSpawned);
+                EventManager.Subscribe(_onLevelSpawned);
                 _hookedLevelSpawn = true;
             }
             catch (Exception ex)
@@ -345,14 +359,14 @@ namespace MyPuckMod.Net
         private static void UnhookLevelSpawn()
         {
             if (!_hookedLevelSpawn) return;
-            try { EventManager.RemoveEventListener("Event_Everyone_OnLevelSpawned", _onLevelSpawned); }
+            try { EventManager.Unsubscribe(_onLevelSpawned); }
             catch { }
             _hookedLevelSpawn = false;
         }
 
         // Cached delegate for the base-game minimap-scale event so Disable can
         // unsubscribe without re-allocating a new closure.
-        private static Action<Dictionary<string, object>> _onMinimapScaleChanged;
+        private static Action<MinimapScaleChanged> _onMinimapScaleChanged;
         private static bool _hookedMinimapScale;
 
         // When the player drags the VANILLA Minimap Scale slider, the base
@@ -368,7 +382,7 @@ namespace MyPuckMod.Net
             try
             {
                 if (_onMinimapScaleChanged == null) _onMinimapScaleChanged = OnBaseMinimapScaleChanged;
-                EventManager.AddEventListener("Event_OnMinimapScaleChanged", _onMinimapScaleChanged);
+                EventManager.Subscribe(_onMinimapScaleChanged);
                 _hookedMinimapScale = true;
             }
             catch (Exception ex)
@@ -380,14 +394,14 @@ namespace MyPuckMod.Net
         private static void UnhookMinimapScale()
         {
             if (!_hookedMinimapScale) return;
-            try { EventManager.RemoveEventListener("Event_OnMinimapScaleChanged", _onMinimapScaleChanged); }
+            try { EventManager.Unsubscribe(_onMinimapScaleChanged); }
             catch { }
             _hookedMinimapScale = false;
         }
 
-        private static void OnBaseMinimapScaleChanged(Dictionary<string, object> _) => ApplyMinimapScale();
+        private static void OnBaseMinimapScaleChanged(MinimapScaleChanged _) => ApplyMinimapScale();
 
-        private static void OnLevelSpawned(Dictionary<string, object> _)
+        private static void OnLevelSpawned(LevelSpawned _)
         {
             // Drop cached references — a new level may have rebuilt the
             // minimap from scratch, so the old VisualElement pointers
@@ -481,7 +495,6 @@ namespace MyPuckMod.Net
                     _origScaleMode = _cachedMinimapVE.style.unityBackgroundScaleMode;
 #pragma warning restore CS0618
                 }
-                _origTeam   = minimap.Team;
                 _origBounds = minimap.Bounds;
                 _haveSnapshot = true;
             }
@@ -542,7 +555,7 @@ namespace MyPuckMod.Net
             // POI visibility is gated by ShowPoiOverlay (mod setting) via
             // Foreground.style.display, applied in ApplyPoiVisibility below.
             var tex = LoadCustomTexture();
-            var outline = LoadOutlineTexture();
+            var outline = GetActiveOutlineTexture();
             var poi = LoadPoiTexture();
             if (tex != null)
             {
@@ -592,39 +605,22 @@ namespace MyPuckMod.Net
             // Independent mod zoom, multiplied on top of the vanilla scale.
             ApplyMinimapScale();
 
-            // Lock the team-flip behaviour: vanilla UIMinimap negates every
-            // player / puck world position when the local player is on the
-            // Red team so the rink appears "their end at the bottom" — for
-            // our open-world image that just produces a mirror-flipped view.
-            // Force Team to Blue on every Apply so positions are always
-            // interpreted in raw world space regardless of which team the
-            // local player joins.
-            minimap.Team = PlayerTeam.Blue;
-
             // Marker sizing + puck-rotation cancel now run in the Harmony
             // postfix on UIMinimap.Update (30 Hz, after vanilla writes).
 
             minimap.Bounds = BuildBounds();
 
-            // Display gating.  Vanilla's UIMinimapController only flips
-            // visibility on Event_OnShowMinimapChanged / OnShowGameUI events
-            // and is a no-op in LockerRoom phase — meaning if the minimap
-            // was already shown when the player went back to the locker
-            // room, vanilla leaves it visible.  Combined with our texture
-            // override, this leaks our open-world map onto the locker-room
-            // screen.  Mirror what vanilla SHOULD have done: force-show in
-            // Play phase, force-hide in LockerRoom / main menu.
-            if (minimap.View != null)
+            // Display gating.  Since B1692 UIMinimap is a UIView that owns its
+            // own visibility (ShouldBeVisible: UIPhase.Playing + Play / Replay /
+            // Spectate, shown and hidden through its transition player), so we
+            // no longer force it visible — doing so would leak the map into
+            // team/position select.  Keep only the locker-room force-hide,
+            // which agrees with vanilla and guards against a stale display
+            // value surviving a scene change with our texture override on it.
+            if (minimap.View != null && IsInLockerRoomOrMenu())
             {
-                if (IsInLockerRoomOrMenu())
-                {
-                    if (minimap.View.style.display != DisplayStyle.None)
-                        minimap.View.style.display = DisplayStyle.None;
-                }
-                else if (minimap.View.style.display == DisplayStyle.None)
-                {
-                    minimap.View.style.display = DisplayStyle.Flex;
-                }
+                if (minimap.View.style.display != DisplayStyle.None)
+                    minimap.View.style.display = DisplayStyle.None;
             }
         }
 
@@ -638,7 +634,7 @@ namespace MyPuckMod.Net
             try
             {
                 var uiState = GlobalStateManager.UIState;
-                return uiState.Phase == UIPhase.LockerRoom;
+                return GlobalStateManager.UIPhase == UIPhase.LockerRoom;
             }
             catch
             {
@@ -715,7 +711,6 @@ namespace MyPuckMod.Net
                     // server.
                     if (minimap.View != null)
                         minimap.View.style.display = StyleKeyword.Null;
-                    minimap.Team   = _origTeam;
                     minimap.Bounds = _origBounds;
                     didRestoreSnapshot = true;
                 }
@@ -795,7 +790,6 @@ namespace MyPuckMod.Net
             _origMinimap    = default;
             _origHeight     = default;
             _origScaleMode  = default;
-            _origTeam       = default;
             _origBounds     = default;
             _haveSnapshot       = false;
             _hookedSquareGeom   = false;
@@ -823,7 +817,7 @@ namespace MyPuckMod.Net
             // Release both inline overrides so the USS cascade re-applies.
             if (_puckMapField != null)
             {
-                var puckDict = _puckMapField.GetValue(minimap) as IDictionary;
+                var puckDict = ChipRows(_puckMapField, minimap);
                 if (puckDict != null)
                 {
                     foreach (var val in puckDict.Values)
@@ -837,12 +831,13 @@ namespace MyPuckMod.Net
             // Player chips: only the wrapper had style.scale set.
             if (_playerMapField != null)
             {
-                var playerDict = _playerMapField.GetValue(minimap) as IDictionary;
+                var playerDict = ChipRows(_playerMapField, minimap);
                 if (playerDict != null)
                 {
                     foreach (var val in playerDict.Values)
                     {
-                        if (!(val is VisualElement chip)) continue;
+                        var chip = PlayerChipRoot(val);
+                        if (chip == null) continue;
                         chip.style.scale = StyleKeyword.Null;
                     }
                 }
@@ -888,15 +883,35 @@ namespace MyPuckMod.Net
             {
                 _harmony = new Harmony(HARMONY_ID);
                 var update = AccessTools.Method(typeof(UIMinimap), "Update");
-                _puckMapField   = AccessTools.Field(typeof(UIMinimap), "puckVisualElementMap");
-                _playerMapField = AccessTools.Field(typeof(UIMinimap), "playerBodyVisualElementMap");
+                // B1692 replaced the puck/player dictionaries with KeyedElementList
+                // rows; older builds' dictionary names kept as a fallback.
+                _puckMapField   = AccessTools.Field(typeof(UIMinimap), "puckRows")
+                                  ?? AccessTools.Field(typeof(UIMinimap), "puckVisualElementMap");
+                _playerMapField = AccessTools.Field(typeof(UIMinimap), "playerRows")
+                                  ?? AccessTools.Field(typeof(UIMinimap), "playerBodyVisualElementMap");
+                if (_puckMapField == null || _playerMapField == null)
+                    Debug.LogWarning("[OWP] MinimapToggle: UIMinimap puck/player rows not found — chip sizing will be vanilla.");
                 if (update == null)
                 {
                     Debug.LogWarning("[OWP] MinimapToggle: UIMinimap.Update not found — chip override disabled.");
                     return;
                 }
                 var postfix = new HarmonyMethod(typeof(MinimapToggle), nameof(UIMinimapUpdatePostfix));
-                _harmony.Patch(update, postfix: postfix);
+                var teamTranspiler = new HarmonyMethod(typeof(MinimapToggle), nameof(LocalTeamTranspiler));
+                _harmony.Patch(update, postfix: postfix, transpiler: teamTranspiler);
+                if (_localTeamCallsRewritten != 1)
+                    Debug.LogWarning("[OWP] MinimapToggle: expected 1 UIView.LocalTeam read in UIMinimap.Update, rewrote "
+                                     + _localTeamCallsRewritten + " — Red/unassigned players may see a mirrored minimap.");
+
+                // B1692: UIMinimap.Render (run whenever the view is marked dirty —
+                // every puck/player/stick spawn, every minimap setting change)
+                // re-writes the "Minimap" element's scale to the raw vanilla
+                // MinimapScale.  Re-compose our multiplier on top afterwards.
+                var render = AccessTools.Method(typeof(UIMinimap), "Render");
+                if (render != null)
+                    _harmony.Patch(render, postfix: new HarmonyMethod(typeof(MinimapToggle), nameof(UIMinimapRenderPostfix)));
+                else
+                    Debug.LogWarning("[OWP] MinimapToggle: UIMinimap.Render not found — the mod's minimap zoom may reset on minimap refreshes.");
             }
             catch (Exception ex)
             {
@@ -912,6 +927,79 @@ namespace MyPuckMod.Net
             _harmony = null;
         }
 
+        // The chip collections have changed shape across builds; read them all
+        // through the non-generic IDictionary view:
+        //   pre-b1117 : Dictionary<_, VisualElement>
+        //   b1117     : Dictionary<PlayerBody, (VisualElement Root, VisualElement Body)>
+        //   B1692     : KeyedElementList<Puck> / KeyedElementList<PlayerBody, PlayerRow>,
+        //               whose Rows property is backed by a Dictionary<TKey, TRow>.
+        private static IDictionary ChipRows(FieldInfo field, UIMinimap minimap)
+        {
+            if (field == null || minimap == null) return null;
+            object holder = field.GetValue(minimap);
+            if (holder == null) return null;
+            if (holder is IDictionary direct) return direct;
+            var rowsProp = holder.GetType().GetProperty("Rows", BindingFlags.Public | BindingFlags.Instance);
+            return rowsProp?.GetValue(holder) as IDictionary;
+        }
+
+        // B1692's PlayerRow is a private record struct (Root, Body, PlayerElement,
+        // NumberLabel); Root is the wrapper we scale.
+        private static PropertyInfo _playerRowRootProp;
+
+        private static VisualElement PlayerChipRoot(object val)
+        {
+            if (val == null) return null;
+            if (val is VisualElement ve) return ve;                                        // pre-b1117
+            if (val is System.ValueTuple<VisualElement, VisualElement> t) return t.Item1;  // b1117 (Root, Body)
+            var type = val.GetType();
+            if (_playerRowRootProp == null || _playerRowRootProp.DeclaringType != type)
+                _playerRowRootProp = type.GetProperty("Root", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            return _playerRowRootProp?.GetValue(val) as VisualElement;                     // B1692 PlayerRow
+        }
+
+        // B1692's UIMinimap.Update reads UIView.LocalTeam once per tick and, for
+        // anything but Blue (Red, or None before team select), negates every
+        // world position and adds 180° to every heading: vanilla's "your end at
+        // the bottom" view.  Against our fixed open-world image that mirrors
+        // every dot through the origin.  Before B1692 we pinned
+        // UIMinimap.Team = Blue; that field is gone, so swap the read instead.
+        private static int _localTeamCallsRewritten;
+
+        // ReSharper disable once UnusedMember.Global
+        public static IEnumerable<CodeInstruction> LocalTeamTranspiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var getter = AccessTools.PropertyGetter(typeof(UIView), "LocalTeam");
+            var replacement = AccessTools.Method(typeof(MinimapToggle), nameof(MinimapLocalTeam));
+            _localTeamCallsRewritten = 0;
+            foreach (var ins in instructions)
+            {
+                if (getter != null && ins.Calls(getter))
+                {
+                    // Static no-arg getter → static no-arg method: same stack shape,
+                    // and mutating in place keeps any labels/blocks on the instruction.
+                    ins.opcode = System.Reflection.Emit.OpCodes.Call;
+                    ins.operand = replacement;
+                    _localTeamCallsRewritten++;
+                }
+                yield return ins;
+            }
+        }
+
+        public static PlayerTeam MinimapLocalTeam()
+        {
+            if (_active) return PlayerTeam.Blue;
+            var local = PlayerRegistry.LocalPlayer;
+            return local ? local.Team : PlayerTeam.None;
+        }
+
+        // ReSharper disable once UnusedMember.Global
+        public static void UIMinimapRenderPostfix()
+        {
+            if (!_active) return;
+            ApplyMinimapScale();
+        }
+
         // ReSharper disable once UnusedMember.Global
         public static void UIMinimapUpdatePostfix(UIMinimap __instance)
         {
@@ -925,7 +1013,7 @@ namespace MyPuckMod.Net
             // centering and pushed the dot up-and-left.
             if (_puckMapField != null)
             {
-                var puckDict = _puckMapField.GetValue(__instance) as IDictionary;
+                var puckDict = ChipRows(_puckMapField, __instance);
                 if (puckDict != null)
                 {
                     foreach (var val in puckDict.Values)
@@ -944,12 +1032,13 @@ namespace MyPuckMod.Net
             // that's exactly what we want to see.
             if (_playerMapField != null)
             {
-                var playerDict = _playerMapField.GetValue(__instance) as IDictionary;
+                var playerDict = ChipRows(_playerMapField, __instance);
                 if (playerDict != null)
                 {
                     foreach (var val in playerDict.Values)
                     {
-                        if (!(val is VisualElement chip)) continue;
+                        var chip = PlayerChipRoot(val);
+                        if (chip == null) continue;
                         chip.style.scale = new StyleScale(new Scale(new Vector2(PLAYER_CHIP_SCALE, PLAYER_CHIP_SCALE)));
                     }
                 }
@@ -961,6 +1050,51 @@ namespace MyPuckMod.Net
 
         private static Texture2D LoadOutlineTexture()
             => LoadAssetTexture("outline.png", "OWP_MinimapOutline", ref _outlineTexture);
+
+        private static Texture2D GetActiveOutlineTexture()
+        {
+            if (_activeLeagueRace > 0)
+            {
+                var race = LoadRaceOutlineTexture(_activeLeagueRace);
+                if (race != null) return race;
+            }
+            return LoadOutlineTexture();
+        }
+
+        private static Texture2D LoadRaceOutlineTexture(int raceNumber)
+        {
+            if (_raceOutlineTextures.TryGetValue(raceNumber, out var cached)) return cached;
+            if (!_raceOutlineLoadAttempts.Add(raceNumber)) return null;
+
+            string rel = Path.Combine("LR Minimaps", "Race " + raceNumber + ".png");
+            string path = ModAssets.ResolvePath(rel);
+            if (path == null)
+            {
+                Debug.LogWarning("[OWP] League Race minimap not found: " + rel + ". Using outline.png.");
+                return null;
+            }
+            try
+            {
+                var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                tex.name = "OWP_LeagueRace" + raceNumber + "MinimapOutline";
+                tex.hideFlags = HideFlags.HideAndDontSave;
+                if (!tex.LoadImage(File.ReadAllBytes(path)))
+                {
+                    UnityEngine.Object.Destroy(tex);
+                    Debug.LogWarning("[OWP] League Race minimap failed to decode: " + path + ". Using outline.png.");
+                    return null;
+                }
+                _raceOutlineTextures[raceNumber] = tex;
+                Debug.Log("[OWP] League Race " + raceNumber + " minimap loaded from " + path
+                          + " (" + tex.width + "x" + tex.height + ").");
+                return tex;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] Loading League Race " + raceNumber + " minimap failed: " + ex.Message);
+                return null;
+            }
+        }
 
         private static Texture2D LoadPoiTexture()
             => LoadAssetTexture("poi_overlay.png", "OWP_MinimapPoi", ref _poiTexture);

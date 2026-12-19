@@ -144,9 +144,9 @@ namespace MyPuckMod
             // build on ShouldRenderVisuals exactly like the dart markers.
             var inst = PuckAttackBehaviour.Instance;
             if (NetworkRoles.ShouldRenderVisuals && inst != null)
-                inst.ApplyPropSpawnClientSide(propId, PropType.SkeeballGlow,
+                inst.ApplyPropSpawnClientSide(propId, Net.PropType.SkeeballGlow,
                     pos, rot, glowDia, (ulong)points);
-            OpenWorldNetworkSync.BroadcastPropSpawn(propId, PropType.SkeeballGlow,
+            OpenWorldNetworkSync.BroadcastPropSpawn(propId, Net.PropType.SkeeballGlow,
                 pos, rot, glowDia, (ulong)points);
 
             ScheduleGlowDespawn(propId, GlowLingerSec);

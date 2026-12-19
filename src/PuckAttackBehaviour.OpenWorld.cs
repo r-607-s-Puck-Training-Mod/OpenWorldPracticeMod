@@ -140,6 +140,11 @@ namespace MyPuckMod
             // The client still spawns it for visuals.
             GameObject platformsObj  = SpawnServerSideObject(platformsPrefab,  spawnPos, spawnRot);
             GameObject platformTObj  = SpawnServerSideObject(platformTPrefab,  spawnPos, spawnRot);
+            // League Race routes: hidden server copies whose gate bounds
+            // drive the overhead-gate polling in TimeTrial.
+            SpawnLeagueRaceServerPrefab(leagueRace2Prefab, "Race2Prefab");
+            SpawnLeagueRaceServerPrefab(leagueRace3Prefab, "Race3Prefab");
+            SpawnLeagueRaceServerPrefab(leagueRace4Prefab, "Race4Prefab");
             // Dartboard minigame — used to live inside the platform prefab so
             // it rode along automatically; now an independent prefab with the
             // artist's authored transform.  Preserve that transform on
@@ -171,6 +176,7 @@ namespace MyPuckMod
             // non-collision dressing prefab — see SpawnSkeeballZonesServer
             // for why we need a server-side hidden copy of it).
             SpawnSkeeballZonesServer();
+            LeagueRaceTracks.ConfigureServerWorld(openWorldServerObjects);
 
             // Diagnostic: server-side anchors vs. player teleport targets.
             // If the prefab transforms don't land near TimeTrialsA/B_Body,
@@ -427,6 +433,9 @@ namespace MyPuckMod
             foreach (var col in obj.GetComponentsInChildren<Collider>(true))
             {
                 if (col == null) continue;
+                // League Race gates also live in platformnc; their bounds are
+                // what the race polling measures, so keep them.
+                if (LeagueRaceTracks.IsLeagueRaceGateObject(col.transform)) continue;
                 Destroy(col);
                 strippedColliders++;
             }
@@ -977,6 +986,14 @@ namespace MyPuckMod
                     radius = Mathf.Sqrt(maxR2) + 4f;
                     return;
                 }
+                case MyPuckMod.Lobby.LobbyKind.Parkour:
+                    center = ParkourMinigame.SpawnPosition;
+                    radius = 5f;
+                    return;
+                case MyPuckMod.Lobby.LobbyKind.PuckOff:
+                    center = PuckOff.QueueCenter;
+                    radius = 10f;
+                    return;
                 default:
                     center = Vector3.zero;
                     radius = 0f;
@@ -1364,11 +1381,12 @@ namespace MyPuckMod
                 Destroy(streetLightsObject);
                 streetLightsObject = null;
             }
+            LeagueRaceTracks.ClearClientWorld();
 
             Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
             if (scoreboard != null)
             {
-                scoreboard.TurnOff();
+                GameApi.SetScoreboardVisible(scoreboard, false);
                 Debug.Log("Scoreboard turned off for Open World");
             }
 
@@ -1380,9 +1398,13 @@ namespace MyPuckMod
             Quaternion spawnRot = Quaternion.identity;
 
             GameObject platformObj   = SpawnClientSideObject(platformPrefab,   spawnPos, spawnRot);
+            SetGlassOpacity(platformObj);
             GameObject platformNCObj = SpawnClientSideObject(platformNCPrefab, spawnPos, spawnRot);
             GameObject platformsObj  = SpawnClientSideObject(platformsPrefab,  spawnPos, spawnRot);
             GameObject platformTObj  = SpawnClientSideObject(platformTPrefab,  spawnPos, spawnRot);
+            SpawnLeagueRaceClientPrefab(leagueRace2Prefab, "Race2Prefab");
+            SpawnLeagueRaceClientPrefab(leagueRace3Prefab, "Race3Prefab");
+            SpawnLeagueRaceClientPrefab(leagueRace4Prefab, "Race4Prefab");
             // Dartboard visual half — preserve the prefab transform so it
             // appears where the artist placed it, not at world origin.
             GameObject dartBoardClientObj = SpawnClientSideObjectPreserveTransform(dartBoardPrefab);
@@ -1415,6 +1437,11 @@ namespace MyPuckMod
                 ResolveSlotFallback(MyPuckMod.Lobby.LobbyKind.TimeTrial, out ttCenter, out ttRadius);
                 QueueAreaRegistry.Register(MyPuckMod.Lobby.LobbyKind.TimeTrial,
                     obj: null, fallbackCenter: ttCenter, fallbackRadius: ttRadius);
+            }
+            foreach (var kind in new[] { MyPuckMod.Lobby.LobbyKind.Parkour, MyPuckMod.Lobby.LobbyKind.PuckOff })
+            {
+                ResolveSlotFallback(kind, out Vector3 center, out float radius);
+                QueueAreaRegistry.Register(kind, obj: null, fallbackCenter: center, fallbackRadius: radius);
             }
             // Standalone screen prefab — preserve the prefab's authored
             // transform (the creator positions it inside the theatre area, so
@@ -1472,6 +1499,9 @@ namespace MyPuckMod
             // it).  Self-gates on the SnowEnabled config, so off by default.
             SpawnSnow();
 
+            // Index the League Race routes (all hidden until a race is live).
+            LeagueRaceTracks.ConfigureClientWorld(openWorldClientObjects);
+
             // Bump reflection probes + pixel light count for the open world
             // and remember the originals so /rinkreturn can restore them.
             QualitySettingsTweak.EnableForOpenWorld();
@@ -1492,6 +1522,84 @@ namespace MyPuckMod
         /// TheatreVideoScreen prefab, which the artist positions in-place
         /// inside the theatre area.
         /// </summary>
+        private GameObject SpawnLeagueRaceServerPrefab(GameObject prefab, string instanceName)
+        {
+            if (prefab == null)
+            {
+                Debug.LogWarning("[OWP] League race prefab missing: " + instanceName);
+                return null;
+            }
+            GameObject obj = Instantiate(prefab);
+            obj.name = instanceName;
+            openWorldServerObjects.Add(obj);
+            foreach (var r in obj.GetComponentsInChildren<Renderer>(true))
+                if (r != null) r.enabled = false;
+            return obj;
+        }
+
+        private GameObject SpawnLeagueRaceClientPrefab(GameObject prefab, string instanceName)
+        {
+            if (prefab == null)
+            {
+                Debug.LogWarning("[OWP] League race visual prefab missing: " + instanceName);
+                return null;
+            }
+            GameObject obj = SpawnClientSideObjectPreserveTransform(prefab);
+            if (obj != null) obj.name = instanceName;
+            return obj;
+        }
+
+        // The platform's glass panes ship opaque; make them 40% see-through.
+        private static void SetGlassOpacity(GameObject platform)
+        {
+            if (platform == null) return;
+            int renderers = 0, materials = 0;
+            foreach (var t in platform.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == null || t.name.IndexOf("glass", System.StringComparison.OrdinalIgnoreCase) < 0) continue;
+                Renderer r = t.GetComponent<Renderer>() ?? t.GetComponentInChildren<Renderer>(true);
+                if (r == null) continue;
+                bool any = false;
+                foreach (var m in r.sharedMaterials)
+                {
+                    if (m == null) continue;
+                    bool set = SetMaterialAlpha(m, "_Color", 0.4f);
+                    set |= SetMaterialAlpha(m, "_BaseColor", 0.4f);
+                    set |= SetMaterialAlpha(m, "_TintColor", 0.4f);
+                    if (!set)
+                    {
+                        Debug.LogWarning("[OWP] Glass opacity: material '" + m.name + "' has no supported color property; alpha was not changed.");
+                        continue;
+                    }
+                    if (m.HasProperty("_Surface"))  m.SetFloat("_Surface", 1f);   // URP: Transparent
+                    if (m.HasProperty("_Mode"))     m.SetFloat("_Mode", 3f);      // Built-in: Transparent
+                    if (m.HasProperty("_SrcBlend")) m.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                    if (m.HasProperty("_DstBlend")) m.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+                    if (m.HasProperty("_ZWrite"))   m.SetFloat("_ZWrite", 0f);
+                    m.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+                    m.EnableKeyword("_ALPHABLEND_ON");
+                    m.DisableKeyword("_ALPHATEST_ON");
+                    m.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent;
+                    materials++;
+                    any = true;
+                }
+                if (any) renderers++;
+            }
+            if (renderers == 0)
+                Debug.LogWarning("[OWP] Glass opacity: no glass renderer was found under the spawned platform.");
+            else
+                Debug.Log("[OWP] Set 40% opacity on " + materials + " glass material(s) across " + renderers + " renderer(s).");
+        }
+
+        private static bool SetMaterialAlpha(Material material, string property, float alpha)
+        {
+            if (!material.HasProperty(property)) return false;
+            Color c = material.GetColor(property);
+            c.a = alpha;
+            material.SetColor(property, c);
+            return true;
+        }
+
         private GameObject SpawnClientSideObjectPreserveTransform(GameObject prefab)
         {
             if (prefab == null) return null;
@@ -1596,6 +1704,10 @@ namespace MyPuckMod
             foreach (var mf in root.GetComponentsInChildren<MeshFilter>(true))
             {
                 if (mf == null || mf.sharedMesh == null) continue;
+                // Unity 6.6 (B1692) refuses RecalculateBounds on non-readable
+                // meshes and LOGS an error per mesh instead of throwing, so the
+                // catch below never sees it: thousands of errors per load.
+                if (!mf.sharedMesh.isReadable) continue;
                 // Cheap, idempotent — Mesh.RecalculateBounds rewrites the AABB
                 // from the vertex buffer.  Safe to call on a bundled mesh; the
                 // bundle's mesh is owned by this load, not the prefab asset.
@@ -1787,9 +1899,13 @@ namespace MyPuckMod
                 QueueAreaServerObj = null;
                 CheckPointServerObj = null;
                 FinishLineServerObj = null;
+                LeagueRaceTracks.ClearServerWorld();
                 // Auto-cancel any in-flight time trial so it doesn't
                 // dangle with destroyed gates / disconnected runners.
                 try { TimeTrial.ForceCancel(); } catch { }
+                try { ParkourMinigame.ForceCancel(); } catch { }
+                try { PuckOff.ForceCancel(); } catch { }
+                try { Pucklympics.ForceCancel(); } catch { }
                 // Same for skeeball — its zone triggers are inside the
                 // platformnc server-side copy that's about to be destroyed.
                 try { SkeeballDuel.ForceCancel(); } catch { }
@@ -1883,6 +1999,7 @@ namespace MyPuckMod
                 Destroy(streetLightsObject);
                 streetLightsObject = null;
             }
+            LeagueRaceTracks.ClearClientWorld();
 
             // Re-enable the base-game directional lights + scoreboard that
             // ApplyOpenWorldClientSide turned off on entry.  This lives here
@@ -1899,7 +2016,7 @@ namespace MyPuckMod
             Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
             if (scoreboard != null)
             {
-                scoreboard.TurnOn();
+                GameApi.SetScoreboardVisible(scoreboard, true);
                 Debug.Log("Scoreboard turned back on");
             }
 
@@ -1953,6 +2070,7 @@ namespace MyPuckMod
                 Destroy(streetLightsObject);
                 streetLightsObject = null;
             }
+            LeagueRaceTracks.ClearClientWorld();
 
             // Same reason as in ApplyReturnClientSide: detach the video
             // screen before the platform GOs go away.
@@ -1967,7 +2085,7 @@ namespace MyPuckMod
             AreaRegistry.Clear();
 
             Scoreboard scoreboard = Object.FindFirstObjectByType<Scoreboard>();
-            if (scoreboard != null) scoreboard.TurnOn();
+            if (scoreboard != null) GameApi.SetScoreboardVisible(scoreboard, true);
 
             AudioEnvironmentTweaks.Restore();
             QualitySettingsTweak.Restore();
@@ -2132,10 +2250,10 @@ namespace MyPuckMod
                 return;
             }
 
-            if (enabled)
-                minimap.Show();
-            else
-                minimap.Hide();
+            if (minimap.View != null)
+                minimap.View.style.display = enabled
+                    ? UnityEngine.UIElements.DisplayStyle.Flex
+                    : UnityEngine.UIElements.DisplayStyle.None;
         }
     }
 }

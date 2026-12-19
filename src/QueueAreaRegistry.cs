@@ -111,6 +111,9 @@ namespace MyPuckMod
             Register(LobbyKind.TimeTrial, null,
                 fallbackCenter: centroid,
                 fallbackRadius: Mathf.Sqrt(maxR2) + 4f);
+
+            Register(LobbyKind.Parkour, null, fallbackCenter: ParkourMinigame.SpawnPosition, fallbackRadius: 5f);
+            Register(LobbyKind.PuckOff, null, fallbackCenter: PuckOff.QueueCenter, fallbackRadius: 10f);
         }
 
         /// <summary>

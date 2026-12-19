@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using HarmonyLib;
 using UnityEngine;
 
 namespace MyPuckMod.Net
@@ -16,7 +18,7 @@ namespace MyPuckMod.Net
     ///     scoreboard and our own platform are explicitly skipped.
     ///
     ///   * <see cref="DisableColliders"/> — runs server-side once.  Layer
-    ///     based: any collider on the "Boards" or "Ice" Unity layer gets
+    ///     based: any collider on the "Barrier" or "Ice" Unity layer gets
     ///     turned off (excluding our own platform).  Goal trigger / post
     ///     colliders go too so the puck doesn't ricochet off the invisible
     ///     net frame.
@@ -30,6 +32,19 @@ namespace MyPuckMod.Net
         private static readonly List<Collider> _disabledColliders = new List<Collider>();
         private static readonly List<Cloth>    _disabledCloths    = new List<Cloth>();
 
+        // B1692 crowd: CrowdManager instantiates "Crowd Member" PlayerMesh
+        // prefabs under its own (manager-scene) transform, one per
+        // CrowdPosition in the level's spectator booths, so they sit outside
+        // the Level hierarchy. Members are deactivated outright (other mods
+        // patch RegisterCrowdPosition and may touch their renderers), the
+        // manager is paused so it stops driving their animators, and members
+        // registered while suppressed are deactivated as they spawn.
+        private static readonly List<GameObject> _hiddenCrowdMembers = new List<GameObject>();
+        private static CrowdManager _pausedCrowdManager;
+        private static bool _crowdSuppressed;
+        private static Harmony _crowdHarmony;
+        private static FieldInfo _crowdMemberMapField;
+
         // ── Public API ─────────────────────────────────────────────────
 
         /// <summary>Hide every base-game renderer that makes the arena visible.</summary>
@@ -39,7 +54,7 @@ namespace MyPuckMod.Net
 
             // Build the skip set once: everything that belongs to OUR
             // open-world platform spawn list.
-            HashSet<int> ownIds = BuildOwnInstanceIdSet(
+            HashSet<EntityId> ownIds = BuildOwnInstanceIdSet(
                 PuckAttackBehaviour.openWorldServerObjects,
                 PuckAttackBehaviour.openWorldClientObjects);
 
@@ -88,15 +103,102 @@ namespace MyPuckMod.Net
                 TryHideRenderer(r, ownIds);
             }
 
+            // 4. Crowd members (outside the Level hierarchy, see field notes).
+            int crowd = HideCrowd();
+
             int delta = _hiddenRenderers.Count - hiddenBefore;
             Debug.Log("[OWP] ArenaHider: hid " + delta + " arena renderer(s) (+ "
-                      + _disabledCloths.Count + " net cloth(s)).");
+                      + _disabledCloths.Count + " net cloth(s), " + crowd + " crowd member(s)) under root '"
+                      + (arenaRoot != null ? arenaRoot.name : "none") + "'.");
         }
 
-        private static void TryHideRenderer(Renderer r, HashSet<int> ownIds)
+        private static int HideCrowd()
+        {
+            EnsureCrowdPatch();
+            _crowdSuppressed = true;
+
+            var mgr = UnityEngine.Object.FindAnyObjectByType<CrowdManager>();
+            if (mgr != null && mgr.enabled)
+            {
+                mgr.enabled = false;
+                _pausedCrowdManager = mgr;
+            }
+
+            int hidden = 0;
+            foreach (var member in UnityEngine.Object.FindObjectsByType<CrowdMember>(FindObjectsInactive.Exclude))
+                if (HideCrowdMember(member)) hidden++;
+            return hidden;
+        }
+
+        private static bool HideCrowdMember(CrowdMember member)
+        {
+            if (member == null) return false;
+            var go = member.gameObject;
+            if (!go.activeSelf) return false;
+            go.SetActive(false);
+            _hiddenCrowdMembers.Add(go);
+            return true;
+        }
+
+        private static void RestoreCrowd(out int members)
+        {
+            members = 0;
+            _crowdSuppressed = false;
+            foreach (var go in _hiddenCrowdMembers)
+                if (go != null) { go.SetActive(true); members++; }
+            _hiddenCrowdMembers.Clear();
+
+            if (_pausedCrowdManager != null) _pausedCrowdManager.enabled = true;
+            _pausedCrowdManager = null;
+        }
+
+        private static void EnsureCrowdPatch()
+        {
+            if (_crowdHarmony != null) return;
+            try
+            {
+                var target = AccessTools.Method(typeof(CrowdManager), "RegisterCrowdPosition");
+                _crowdMemberMapField = AccessTools.Field(typeof(CrowdManager), "crowdPositionMemberMap");
+                if (target == null || _crowdMemberMapField == null)
+                {
+                    Debug.LogWarning("[OWP] ArenaHider: CrowdManager.RegisterCrowdPosition / crowdPositionMemberMap not found; late-spawned crowd won't be hidden.");
+                    return;
+                }
+                _crowdHarmony = new Harmony("openworldpractice.arenahider.crowd");
+                _crowdHarmony.Patch(target, postfix: new HarmonyMethod(typeof(ArenaHider), nameof(RegisterCrowdPositionPostfix)));
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[OWP] ArenaHider: crowd patch failed: " + ex.Message);
+                _crowdHarmony = null;
+            }
+        }
+
+        private static void RegisterCrowdPositionPostfix(CrowdManager __instance, CrowdPosition position)
+        {
+            if (!_crowdSuppressed || _crowdMemberMapField == null || position == null) return;
+            try
+            {
+                var map = _crowdMemberMapField.GetValue(__instance) as Dictionary<CrowdPosition, CrowdMember>;
+                if (map != null && map.TryGetValue(position, out var member))
+                    HideCrowdMember(member);
+            }
+            catch { }
+        }
+
+        /// <summary>Removes the crowd patch (mod disable).</summary>
+        public static void Unpatch()
+        {
+            if (_crowdHarmony == null) return;
+            try { _crowdHarmony.UnpatchSelf(); }
+            catch (Exception ex) { Debug.LogWarning("[OWP] ArenaHider: crowd unpatch failed: " + ex.Message); }
+            _crowdHarmony = null;
+        }
+
+        private static void TryHideRenderer(Renderer r, HashSet<EntityId> ownIds)
         {
             if (r == null || !r.enabled) return;
-            if (ownIds.Contains(r.gameObject.GetInstanceID())) return;
+            if (ownIds.Contains(r.gameObject.GetEntityId())) return;
             if (IsExemptRenderer(r)) return;
             if (_hiddenRenderers.Contains(r)) return;
 
@@ -165,56 +267,87 @@ namespace MyPuckMod.Net
             => s.StartsWith(token, StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
-        /// Disable colliders on the "Boards" and "Ice" Unity layers across
+        /// Disable colliders on the "Barrier" and "Ice" Unity layers across
         /// the whole scene, plus all goal frame/post/net colliders.  Skip
         /// our own platform colliders so the player still has ground.
         /// </summary>
         public static void DisableColliders()
         {
-            int boardsLayer = LayerMask.NameToLayer("Boards");
+            int barrierLayer = BarrierLayer();
             int iceLayer    = LayerMask.NameToLayer("Ice");
 
-            HashSet<int> ownIds = BuildOwnInstanceIdSet(
+            HashSet<EntityId> ownIds = BuildOwnInstanceIdSet(
                 PuckAttackBehaviour.openWorldServerObjects,
                 PuckAttackBehaviour.openWorldClientObjects);
 
             int disabledBefore = _disabledColliders.Count;
+            int layerPass = 0, rootPass = 0, goalPass = 0;
 
-            // 1. Layer-based pass — most reliable way to find boards / ice.
+            // 1. Layer-based pass — the reliable way to find the boards / ice
+            //    floor (b1117 renamed the "Boards" collision layer to "Barrier").
             foreach (var c in UnityEngine.Object.FindObjectsByType<Collider>(FindObjectsSortMode.None))
             {
                 if (c == null || !c.enabled) continue;
-                if (ownIds.Contains(c.gameObject.GetInstanceID())) continue;
+                if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
 
                 int layer = c.gameObject.layer;
                 bool onTargetLayer =
-                    (boardsLayer >= 0 && layer == boardsLayer) ||
-                    (iceLayer    >= 0 && layer == iceLayer);
+                    (barrierLayer >= 0 && layer == barrierLayer) ||
+                    (iceLayer     >= 0 && layer == iceLayer);
                 if (!onTargetLayer) continue;
 
                 c.enabled = false;
                 _disabledColliders.Add(c);
+                layerPass++;
             }
 
-            // 2. Goal frames / posts / net triggers — even on layers we don't
-            //    target above, the puck shouldn't bounce off invisible nets.
+            // 2. Arena-root hierarchy pass — the layer pass misses any wall
+            //    collider NOT on the Barrier/Ice layer: the glass / plexiglass
+            //    panels, bench / penalty-box shells, or any rink piece left on
+            //    the Default layer.  Puck.OnCollisionDeferred lumps every
+            //    non-Barrier, non-"Goal Post" surface into the "Ice" audio
+            //    branch, so the game never tags these — but they're still solid
+            //    and live under the same arena root HideRenderers already walks.
+            //    Since HideRenderers made them invisible, an un-disabled one is
+            //    exactly the "invisible wall you run into".  Mirror the renderer
+            //    walk: disable every collider under the arena root.
+            Transform arenaRoot = FindArenaRoot();
+            if (arenaRoot != null)
+            {
+                foreach (var c in arenaRoot.GetComponentsInChildren<Collider>(true))
+                {
+                    if (c == null || !c.enabled) continue;
+                    if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
+                    if (_disabledColliders.Contains(c)) continue;
+
+                    c.enabled = false;
+                    _disabledColliders.Add(c);
+                    rootPass++;
+                }
+            }
+
+            // 3. Goal frames / posts / net triggers — Goal hierarchies can sit
+            //    outside the arena root, so scan them explicitly too.
             foreach (var goal in UnityEngine.Object.FindObjectsByType<Goal>(FindObjectsSortMode.None))
             {
                 if (goal == null) continue;
                 foreach (var c in goal.GetComponentsInChildren<Collider>(true))
                 {
                     if (c == null || !c.enabled) continue;
-                    if (ownIds.Contains(c.gameObject.GetInstanceID())) continue;
+                    if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
                     if (_disabledColliders.Contains(c)) continue;
 
                     c.enabled = false;
                     _disabledColliders.Add(c);
+                    goalPass++;
                 }
             }
 
             int delta = _disabledColliders.Count - disabledBefore;
-            Debug.Log("[OWP] ArenaHider: disabled " + delta
-                      + " arena collider(s) (Boards/Ice/Goal).");
+            Debug.Log("[OWP] ArenaHider: disabled " + delta + " arena collider(s) — "
+                      + layerPass + " by layer (Barrier/Ice), " + rootPass
+                      + " under arena root, " + goalPass + " goal. Layers: "
+                      + SummarizeLayers(_disabledColliders, disabledBefore));
         }
 
         /// <summary>Reverse both <see cref="HideRenderers"/> and <see cref="DisableColliders"/>.</summary>
@@ -232,15 +365,17 @@ namespace MyPuckMod.Net
             _hiddenRenderers.Clear();
             _disabledColliders.Clear();
             _disabledCloths.Clear();
+            RestoreCrowd(out int crowd);
 
             Debug.Log("[OWP] ArenaHider: restored " + rs + " renderer(s), "
-                      + cs + " collider(s), " + cls + " cloth(s).");
+                      + cs + " collider(s), " + cls + " cloth(s), " + crowd + " crowd member(s).");
         }
 
         /// <summary>
         /// Belt-and-suspenders sweep: scan the whole scene for any disabled
-        /// Boards/Ice-layer colliders (and any disabled Goal-child colliders)
-        /// and re-enable them, ignoring our own open-world platform GameObjects.
+        /// Barrier/Ice-layer colliders (plus any disabled arena-root and
+        /// Goal-child colliders) and re-enable them, ignoring our own
+        /// open-world platform GameObjects.
         /// Catches the cases where <see cref="RestoreAll"/>'s tracking list got
         /// cleared by a scene transition between <see cref="DisableColliders"/>
         /// and the eventual restore — without this, players /rinkreturn back
@@ -248,34 +383,49 @@ namespace MyPuckMod.Net
         /// </summary>
         public static void ForceRestoreRinkColliders()
         {
-            int boardsLayer = LayerMask.NameToLayer("Boards");
+            int barrierLayer = BarrierLayer();
             int iceLayer    = LayerMask.NameToLayer("Ice");
 
-            HashSet<int> ownIds = BuildOwnInstanceIdSet(
+            HashSet<EntityId> ownIds = BuildOwnInstanceIdSet(
                 PuckAttackBehaviour.openWorldServerObjects,
                 PuckAttackBehaviour.openWorldClientObjects);
 
             int reEnabled = 0;
 
-            // 1. Layer-based pass — re-enable anything on Boards/Ice that we
+            // 1. Layer-based pass — re-enable anything on Barrier/Ice that we
             //    didn't author and that happens to be disabled.
             foreach (var c in UnityEngine.Object.FindObjectsByType<Collider>(FindObjectsSortMode.None))
             {
                 if (c == null) continue;
                 if (c.enabled) continue;
-                if (ownIds.Contains(c.gameObject.GetInstanceID())) continue;
+                if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
 
                 int layer = c.gameObject.layer;
                 bool onTargetLayer =
-                    (boardsLayer >= 0 && layer == boardsLayer) ||
-                    (iceLayer    >= 0 && layer == iceLayer);
+                    (barrierLayer >= 0 && layer == barrierLayer) ||
+                    (iceLayer     >= 0 && layer == iceLayer);
                 if (!onTargetLayer) continue;
 
                 c.enabled = true;
                 reEnabled++;
             }
 
-            // 2. Goal-rooted colliders — same logic but checks the Goal
+            // 2. Arena-root hierarchy pass — re-enable any disabled collider
+            //    under the rink root (glass / bench / Default-layer walls the
+            //    layer pass above can't see).  Mirrors DisableColliders' root pass.
+            Transform arenaRoot = FindArenaRoot();
+            if (arenaRoot != null)
+            {
+                foreach (var c in arenaRoot.GetComponentsInChildren<Collider>(true))
+                {
+                    if (c == null || c.enabled) continue;
+                    if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
+                    c.enabled = true;
+                    reEnabled++;
+                }
+            }
+
+            // 3. Goal-rooted colliders — same logic but checks the Goal
             //    hierarchy explicitly since posts/triggers can live on layers
             //    we don't target above.
             foreach (var goal in UnityEngine.Object.FindObjectsByType<Goal>(FindObjectsSortMode.None))
@@ -285,7 +435,7 @@ namespace MyPuckMod.Net
                 {
                     if (c == null) continue;
                     if (c.enabled) continue;
-                    if (ownIds.Contains(c.gameObject.GetInstanceID())) continue;
+                    if (ownIds.Contains(c.gameObject.GetEntityId())) continue;
                     c.enabled = true;
                     reEnabled++;
                 }
@@ -315,6 +465,16 @@ namespace MyPuckMod.Net
 
         private static Transform FindArenaRoot()
         {
+            // B1692: the arena is the "Level Default" scene object carrying the
+            // Level component. Banners, the four hanging speaker rigs,
+            // spectator booths, hangar, lights and scoreboards are its direct
+            // children; "Rink" is just one sibling, so the name heuristic below
+            // (which picked "Rink") left the rest visible. Its only colliders
+            // are the rink boards/ice and the goals, the same set the layer and
+            // goal passes already handle.
+            var level = UnityEngine.Object.FindAnyObjectByType<Level>();
+            if (level != null) return level.transform;
+
             Transform best = null;
             float bestScore = float.MinValue;
 
@@ -359,10 +519,49 @@ namespace MyPuckMod.Net
 
         // ── Helpers ────────────────────────────────────────────────────
 
-        private static HashSet<int> BuildOwnInstanceIdSet(
+        // The rink-wall layer has been renamed back and forth across builds:
+        // "Boards" (<= b897) -> "Barrier" (b1117 .. B1231) -> "Boards" (B1692).
+        // NameToLayer returns -1 for an unknown name, which would make the
+        // layer pass silently miss every wall, so take whichever exists.
+        private static int BarrierLayer()
+        {
+            int layer = LayerMask.NameToLayer("Boards");
+            return layer >= 0 ? layer : LayerMask.NameToLayer("Barrier");
+        }
+
+        // Compact "layerName xN" summary of the colliders added to the set on
+        // this call (from startIndex onward).  Surfaces which Unity layers the
+        // arena walls actually live on — the fast way to spot a stray wall on
+        // an untargeted layer (e.g. a Default-layer glass panel, or a future
+        // layer rename like Boards -> Barrier) straight from Puck.log.
+        private static string SummarizeLayers(List<Collider> colliders, int startIndex)
+        {
+            var counts = new Dictionary<string, int>();
+            for (int i = Mathf.Max(0, startIndex); i < colliders.Count; i++)
+            {
+                var c = colliders[i];
+                if (c == null) continue;
+                string ln = LayerMask.LayerToName(c.gameObject.layer);
+                if (string.IsNullOrEmpty(ln)) ln = "layer#" + c.gameObject.layer;
+                counts[ln] = counts.TryGetValue(ln, out var n) ? n + 1 : 1;
+            }
+            if (counts.Count == 0) return "(none)";
+
+            var sb = new System.Text.StringBuilder();
+            bool first = true;
+            foreach (var kv in counts)
+            {
+                if (!first) sb.Append(", ");
+                sb.Append(kv.Key).Append(" x").Append(kv.Value);
+                first = false;
+            }
+            return sb.ToString();
+        }
+
+        private static HashSet<EntityId> BuildOwnInstanceIdSet(
             params List<GameObject>[] lists)
         {
-            var ids = new HashSet<int>();
+            var ids = new HashSet<EntityId>();
             if (lists == null) return ids;
 
             foreach (var list in lists)
@@ -372,7 +571,7 @@ namespace MyPuckMod.Net
                 {
                     if (go == null) continue;
                     foreach (var t in go.GetComponentsInChildren<Transform>(true))
-                        ids.Add(t.gameObject.GetInstanceID());
+                        ids.Add(t.gameObject.GetEntityId());
                 }
             }
             return ids;
